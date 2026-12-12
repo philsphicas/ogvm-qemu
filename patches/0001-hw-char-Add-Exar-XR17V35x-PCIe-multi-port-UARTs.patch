@@ -1,0 +1,2245 @@
+From 41516b98a17e4771eb09595deec9c58e4fad9c69 Mon Sep 17 00:00:00 2001
+From: Phil Sphicas <46357247+philsphicas@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:18:18 -0800
+Subject: [PATCH] hw/char: Add Exar XR17V35x PCIe multi-port UARTs
+
+Model the Exar (MaxLinear) XR17V358 octal PCI Express UART, alone
+(xr17v358) or with an XR17V354 or XR17V358 on its expansion interface
+(xr17v4358, xr17v8358: 12 and 16 ports on one PCI function, as on many
+multi-port serial cards and console servers). QEMU's pci-serial devices
+stop at four ports, and software written for these cards expects all of
+a card's ports on one function.
+
+Each channel is a 16550-compatible UART with the Exar extensions that
+Linux's exar_serial driver relies on: 256-byte FIFOs, the fractional
+divisor (DLD) behind LCR[7], the enhanced function register at 0x09,
+programmable trigger tables, FIFO level counters, and the device
+configuration registers mirrored at 0x80 of every channel (global
+interrupt status, sampling mode, sleep, reset, DVID/DREV, REGB and the
+MPIO registers used by gpio-exar). The PCI configuration space matches
+the hardware: class 0x070002, revision 3, no subsystem IDs, MSI at 0x50,
+power management at 0x78, PCI Express at 0x80 and a Virtual Channel
+capability at 0x100.
+
+Modem inputs follow the chardev: TIOCM lines from a host serial port,
+otherwise CTS, DSR and DCD while the chardev is open. A port's chardev
+can be replaced with chardev-change while the guest runs, and the modem
+inputs then follow the new one.
+
+Tested with Linux 6.6 and 6.18 (exar_serial and gpio_exar) on q35/KVM
+and on arm virt/TCG, comparing sysfs and /proc/tty/driver/serial with a
+physical XR17V8358 card.
+---
+ docs/system/device-emulation.rst |    1 +
+ docs/system/devices/xr17v35x.rst |   48 +
+ hw/char/Kconfig                  |    5 +
+ hw/char/meson.build              |    1 +
+ hw/char/trace-events             |    5 +
+ hw/char/xr17v35x.c               | 1724 ++++++++++++++++++++++++++++++
+ tests/qtest/meson.build          |    1 +
+ tests/qtest/xr17v35x-test.c      |  348 ++++++
+ 8 files changed, 2133 insertions(+)
+ create mode 100644 docs/system/devices/xr17v35x.rst
+ create mode 100644 hw/char/xr17v35x.c
+ create mode 100644 tests/qtest/xr17v35x-test.c
+
+diff --git a/docs/system/device-emulation.rst b/docs/system/device-emulation.rst
+index f19777411..82ed80cfb 100644
+--- a/docs/system/device-emulation.rst
++++ b/docs/system/device-emulation.rst
+@@ -99,3 +99,4 @@ Emulated Devices
+    devices/canokey.rst
+    devices/usb-u2f.rst
+    devices/igb.rst
++   devices/xr17v35x.rst
+diff --git a/docs/system/devices/xr17v35x.rst b/docs/system/devices/xr17v35x.rst
+new file mode 100644
+index 000000000..02f74e614
+--- /dev/null
++++ b/docs/system/devices/xr17v35x.rst
+@@ -0,0 +1,48 @@
++Exar XR17V35x PCI Express multi-port UARTs
++==========================================
++
++The ``xr17v358``, ``xr17v4358`` and ``xr17v8358`` devices model the Exar
++(now MaxLinear) XR17V358 octal PCI Express UART, alone or with an XR17V354 or
++XR17V358 attached to its expansion interface. They present 8, 12 or 16
++16550-compatible serial ports on a single PCI function, as found on many
++multi-port serial cards and console servers. Linux drives them with the
++``exar_serial`` driver (``CONFIG_SERIAL_8250_EXAR``) and exposes the
++multipurpose I/O pins through ``gpio_exar``.
++
++Each port connects to a character device with the ``chardev1`` to
++``chardev16`` properties. Ports without a character device behave like
++unconnected lines. For example, to give a guest a 16-port card whose first
++two ports are listening sockets::
++
++    -chardev socket,id=port1,path=port1.sock,server=on,wait=off
++    -chardev socket,id=port2,path=port2.sock,server=on,wait=off
++    -device xr17v8358,chardev1=port1,chardev2=port2
++
++The device uses MSI when the guest enables it, and INTx otherwise. The ``msi``
++property (``on``, ``off`` or ``auto``) controls whether the MSI capability is
++offered.
++
++Model details
++-------------
++
++Each port has the 256-byte transmit and receive FIFOs, fractional baud rate
++divisor, programmable trigger levels and FIFO level counters of the real
++device. The ports of the main device run from a 125 MHz clock, and those on
++the expansion interface from 62.5 MHz. The device configuration registers
++(global interrupt status, sampling mode, sleep, per-channel reset, device
++identification, EEPROM control and MPIO) are mirrored in every channel's
++register window. The 32-bit FIFO data windows are supported.
++
++Modem status inputs follow the character device. A host serial port passes
++its CTS, DSR, DCD and RI lines through. With any other character device, CTS,
++DSR and DCD are asserted while the character device is open (for a socket,
++while a peer is connected), so a guest can tell an attached port from an idle
++one. A port's character device can be replaced while the guest runs with the
++``chardev-change`` QMP command; the modem status inputs then follow the new
++one. Transmission is not paced at the programmed rate.
++
++Not modelled: the general-purpose timer/counter, MPIO and wake-up interrupts,
++the EEPROM (the subsystem IDs read as zero, as on a board without one), IrDA,
++automatic RS-485 direction control, software flow control and special
++character detection, and multidrop mode. Their registers read back what was
++written.
+diff --git a/hw/char/Kconfig b/hw/char/Kconfig
+index 4b73a803b..ea127c051 100644
+--- a/hw/char/Kconfig
++++ b/hw/char/Kconfig
+@@ -78,3 +78,8 @@ config GOLDFISH_TTY
+ 
+ config SHAKTI_UART
+     bool
++
++config XR17V35X
++    bool
++    default y if PCI_DEVICES
++    depends on PCI_EXPRESS
+diff --git a/hw/char/meson.build b/hw/char/meson.build
+index 175083438..3770d1baa 100644
+--- a/hw/char/meson.build
++++ b/hw/char/meson.build
+@@ -16,6 +16,7 @@ system_ss.add(when: 'CONFIG_SERIAL_ISA', if_true: files('serial-isa.c'))
+ system_ss.add(when: 'CONFIG_SERIAL_MM', if_true: files('serial-mm.c'))
+ system_ss.add(when: 'CONFIG_SERIAL_PCI', if_true: files('serial-pci.c'))
+ system_ss.add(when: 'CONFIG_SERIAL_PCI_MULTI', if_true: files('serial-pci-multi.c'))
++system_ss.add(when: 'CONFIG_XR17V35X', if_true: files('xr17v35x.c'))
+ system_ss.add(when: 'CONFIG_SHAKTI_UART', if_true: files('shakti_uart.c'))
+ system_ss.add(when: 'CONFIG_VIRTIO_SERIAL', if_true: files('virtio-console.c'))
+ system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen_console.c'))
+diff --git a/hw/char/trace-events b/hw/char/trace-events
+index 59e1f734a..e210f7b40 100644
+--- a/hw/char/trace-events
++++ b/hw/char/trace-events
+@@ -125,3 +125,8 @@ xen_console_unrealize(unsigned int idx) "idx %u"
+ xen_console_realize(unsigned int idx, const char *chrdev) "idx %u chrdev %s"
+ xen_console_device_create(unsigned int idx) "idx %u"
+ xen_console_device_destroy(unsigned int idx) "idx %u"
++
++# xr17v35x.c
++xr17v35x_read(uint64_t addr, uint8_t value) "addr 0x%04" PRIx64 " value 0x%02x"
++xr17v35x_write(uint64_t addr, uint64_t value) "addr 0x%04" PRIx64 " value 0x%02" PRIx64
++xr17v35x_params(unsigned port, int speed, int parity, int data_bits, int stop_bits) "port %u speed %d parity %c data %d stop %d"
+diff --git a/hw/char/xr17v35x.c b/hw/char/xr17v35x.c
+new file mode 100644
+index 000000000..d4d9e9199
+--- /dev/null
++++ b/hw/char/xr17v35x.c
+@@ -0,0 +1,1724 @@
++/*
++ * Exar (MaxLinear) XR17V35x PCI Express multi-port UARTs
++ *
++ * Models the XR17V358 octal UART, alone or with a second XR17V354 or
++ * XR17V358 attached to its expansion interface (PCI device IDs 0x4358 and
++ * 0x8358, 12 and 16 ports on one PCI function).
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Each channel is a 16550-compatible UART with 256-byte FIFOs and the
++ * Exar enhanced registers: fractional divisor (DLD), feature control
++ * (FCTR), enhanced function (EFR), FIFO level counters and programmable
++ * trigger levels. The device configuration registers (global interrupt
++ * status, clock modes, sleep, reset, device ID, EEPROM control and MPIO)
++ * are mirrored at offset 0x80 of every channel's 1 KiB window.
++ *
++ * Reference: "XR17V358 High Performance Octal PCI Express UART", rev. 1.0.6.
++ *
++ * Not modelled: the 16-bit timer/counter, MPIO interrupts, sleep and
++ * wake-up interrupts, IrDA, auto RS-485 direction control, software
++ * (Xon/Xoff) flow control and special character detection, multidrop
++ * mode, and the EEPROM. The corresponding registers read back what was
++ * written. Transmission is not paced at the programmed rate.
++ *
++ * Modem inputs: a channel whose chardev supports the serial TIOCM ioctls
++ * (a host serial port) mirrors the host's CTS, DSR, DCD and RI lines.
++ * For any other chardev, CTS, DSR and DCD are asserted while the chardev
++ * is open (for example, while a client is connected to a socket), so the
++ * guest can tell a "cabled" port from an idle one.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "chardev/char-fe.h"
++#include "chardev/char-serial.h"
++#include "hw/pci/pci_device.h"
++#include "hw/pci/pcie.h"
++#include "hw/pci/msi.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define PCI_VENDOR_ID_EXAR              0x13a8
++
++#define XR_BAR_SIZE                     0x4000
++#define XR_DIE_SIZE                     0x2000
++#define XR_CHANNEL_SHIFT                10
++#define XR_MAX_DIES                     2
++#define XR_CHANNELS_PER_DIE             8
++#define XR_MAX_PORTS                    (XR_MAX_DIES * XR_CHANNELS_PER_DIE)
++#define XR_FIFO_SIZE                    256
++
++#define XR_MASTER_CLOCK                 125000000
++#define XR_SLAVE_CLOCK                  62500000
++
++/* UART channel registers */
++#define XR_RHR          0x00
++#define XR_IER          0x01
++#define XR_ISR          0x02
++#define XR_LCR          0x03
++#define XR_MCR          0x04
++#define XR_LSR          0x05
++#define XR_MSR          0x06
++#define XR_SPR          0x07
++#define XR_FCTR         0x08
++#define XR_EFR          0x09
++#define XR_TXCNT        0x0a
++#define XR_RXCNT        0x0b
++#define XR_XOFF1        0x0c
++#define XR_XOFF2        0x0d
++#define XR_XON1         0x0e
++#define XR_XON2         0x0f
++
++/* Device configuration registers */
++#define XR_INT0         0x80
++#define XR_INT1         0x81
++#define XR_INT2         0x82
++#define XR_INT3         0x83
++#define XR_TIMERCNTL    0x84
++#define XR_REGA         0x85
++#define XR_TIMERLSB     0x86
++#define XR_TIMERMSB     0x87
++#define XR_8XMODE       0x88
++#define XR_4XMODE       0x89
++#define XR_RESET        0x8a
++#define XR_SLEEP        0x8b
++#define XR_DREV         0x8c
++#define XR_DVID         0x8d
++#define XR_REGB         0x8e
++#define XR_MPIOINT_LO   0x8f
++#define XR_MPIOLVL_LO   0x90
++#define XR_MPIO3T_LO    0x91
++#define XR_MPIOINV_LO   0x92
++#define XR_MPIOSEL_LO   0x93
++#define XR_MPIOOD_LO    0x94
++#define XR_MPIOINT_HI   0x95
++#define XR_MPIOLVL_HI   0x96
++#define XR_MPIO3T_HI    0x97
++#define XR_MPIOINV_HI   0x98
++#define XR_MPIOSEL_HI   0x99
++#define XR_MPIOOD_HI    0x9a
++
++#define XR_FIFO_DATA        0x100   /* 0x100-0x1ff: RX FIFO / TX FIFO */
++#define XR_FIFO_STATUS      0x200   /* 0x200-0x3ff: LSR and data pairs */
++
++#define LCR_DLAB        0x80
++#define LCR_BREAK       0x40
++
++#define IER_RDI         0x01
++#define IER_THRI        0x02
++#define IER_RLSI        0x04
++#define IER_MSI         0x08
++#define IER_LEGACY      0x0f
++#define IER_ENHANCED    0xe0
++
++#define ISR_NO_INT      0x01
++#define ISR_RLSI        0x06
++#define ISR_RDI         0x04
++#define ISR_CTI         0x0c
++#define ISR_THRI        0x02
++#define ISR_MSI         0x00
++#define ISR_FIFO        0xc0
++
++#define FCR_FE          0x01
++#define FCR_RFR         0x02
++#define FCR_XFR         0x04
++#define FCR_LEGACY      0xc9
++#define FCR_ENHANCED    0x30
++
++#define MCR_DTR         0x01
++#define MCR_RTS         0x02
++#define MCR_OP1         0x04    /* auto flow control selects DTR/DSR */
++#define MCR_OP2         0x08    /* send char immediate */
++#define MCR_LOOP        0x10
++#define MCR_LEGACY      0x1f
++#define MCR_PRESCALER   0x80
++#define MCR_ENHANCED    0xe0
++
++#define LSR_DR          0x01
++#define LSR_OE          0x02
++#define LSR_PE          0x04
++#define LSR_FE          0x08
++#define LSR_BI          0x10
++#define LSR_THRE        0x20
++#define LSR_TEMT        0x40
++#define LSR_FIFOE       0x80
++#define LSR_ERRORS      (LSR_OE | LSR_PE | LSR_FE | LSR_BI)
++
++#define MSR_DCTS        0x01
++#define MSR_DDSR        0x02
++#define MSR_TERI        0x04
++#define MSR_DDCD        0x08
++#define MSR_CTS         0x10
++#define MSR_DSR         0x20
++#define MSR_RI          0x40
++#define MSR_DCD         0x80
++
++/* MSR write (requires EFR[4]) */
++#define MSRW_RX_DISABLE 0x04
++#define MSRW_TX_DISABLE 0x08
++
++#define EFR_ECB         0x10
++#define EFR_AUTO_CTS    0x80
++
++#define REGB_SIMULTANEOUS   0x01
++#define REGB_NO_WAKEUP      0x02
++#define REGB_INT_DISABLE    0x04
++#define REGB_EE_ERROR       0x08
++#define REGB_WRITABLE       0x77
++
++#define INT_CODE_NONE   0
++#define INT_CODE_RX     1
++#define INT_CODE_RXTO   2
++#define INT_CODE_TX     3
++#define INT_CODE_MSR    4
++
++#define TYPE_XR17V35X   "xr17v35x"
++OBJECT_DECLARE_TYPE(XR17V35xState, XR17V35xClass, XR17V35X)
++
++typedef struct XR17V35xDie XR17V35xDie;
++
++typedef struct XR17V35xUART {
++    XR17V35xDie *die;
++    unsigned channel;           /* within the die */
++    CharBackend chr;
++    QEMUTimer *rx_timeout_timer;
++    QEMUTimer *modem_poll_timer;
++    guint watch_tag;
++    int poll_msl;               /* -1: no TIOCM support, 1: polling */
++    uint64_t char_time_ns;
++    uint64_t rx_timeout_ns;
++    QEMUSerialSetParams params;
++
++    uint16_t divider;
++    uint8_t dld;
++    uint8_t ier;
++    uint8_t fcr;
++    uint8_t lcr;
++    uint8_t mcr;
++    uint8_t msr_in;             /* MSR[7:4] */
++    uint8_t msr_delta;          /* MSR[3:0] */
++    uint8_t msr_w;
++    uint8_t spr;
++    uint8_t fctr;
++    uint8_t efr;
++    uint8_t txtrg;
++    uint8_t rxtrg;
++    uint8_t xoff1, xoff2, xon1, xon2;
++    uint8_t lsr_err;            /* sticky LSR[4:1] */
++    bool lsr_ipending;
++    bool thr_ipending;
++    bool timeout_ipending;
++    bool break_on;
++    bool connected;
++
++    uint8_t rx_data[XR_FIFO_SIZE];
++    uint8_t rx_flags[XR_FIFO_SIZE];
++    uint32_t rx_head;
++    uint32_t rx_count;
++    uint32_t rx_errors;
++    uint8_t tx_data[XR_FIFO_SIZE];
++    uint32_t tx_head;
++    uint32_t tx_count;
++} XR17V35xUART;
++
++struct XR17V35xDie {
++    XR17V35xState *dev;
++    unsigned index;
++    unsigned nr_channels;
++    uint32_t clock;
++    uint8_t dvid;
++
++    uint8_t mode8x;
++    uint8_t mode4x;
++    uint8_t sleep;
++    uint8_t regb;
++    uint8_t timercntl;
++    uint8_t timerlsb;
++    uint8_t timermsb;
++    uint16_t mpioint;
++    uint16_t mpiolvl;
++    uint16_t mpio3t;
++    uint16_t mpioinv;
++    uint16_t mpiosel;
++    uint16_t mpiood;
++
++    XR17V35xUART uart[XR_CHANNELS_PER_DIE];
++};
++
++struct XR17V35xState {
++    PCIDevice parent_obj;
++
++    MemoryRegion bar;
++    XR17V35xDie die[XR_MAX_DIES];
++    bool irq_level;
++    OnOffAuto msi;
++};
++
++struct XR17V35xClass {
++    PCIDeviceClass parent_class;
++
++    unsigned slave_channels;    /* 0: no expansion device */
++    uint8_t slave_dvid;
++};
++
++static void xr_update_irq(XR17V35xUART *u);
++static void xr_tx_kick(XR17V35xUART *u);
++
++static unsigned xr_port(XR17V35xUART *u)
++{
++    return u->die->index * XR_CHANNELS_PER_DIE + u->channel;
++}
++
++static bool xr_fifo_enabled(XR17V35xUART *u)
++{
++    return u->fcr & FCR_FE;
++}
++
++static unsigned xr_fifo_capacity(XR17V35xUART *u)
++{
++    return xr_fifo_enabled(u) ? XR_FIFO_SIZE : 1;
++}
++
++static unsigned xr_rx_trigger(XR17V35xUART *u)
++{
++    static const uint8_t table[3][4] = {
++        { 1, 4, 8, 14 },
++        { 8, 16, 24, 28 },
++        { 8, 16, 56, 60 },
++    };
++    unsigned sel = u->fcr >> 6;
++
++    switch (u->fctr >> 6) {
++    case 3:
++        return MAX(u->rxtrg, 1);
++    default:
++        return table[u->fctr >> 6][sel];
++    }
++}
++
++static unsigned xr_tx_trigger(XR17V35xUART *u)
++{
++    static const uint8_t table[3][4] = {
++        { 1, 1, 1, 1 },
++        { 16, 8, 24, 30 },
++        { 8, 16, 32, 56 },
++    };
++    unsigned sel = (u->fcr >> 4) & 3;
++
++    switch (u->fctr >> 6) {
++    case 3:
++        return MAX(u->txtrg, 1);
++    default:
++        return table[u->fctr >> 6][sel];
++    }
++}
++
++/* The interrupt identification of the highest priority pending source. */
++static uint8_t xr_isr_code(XR17V35xUART *u)
++{
++    if ((u->ier & IER_RLSI) && u->lsr_ipending) {
++        return ISR_RLSI;
++    }
++    if ((u->ier & IER_RDI) && u->rx_count &&
++        (!xr_fifo_enabled(u) || u->rx_count >= xr_rx_trigger(u))) {
++        return ISR_RDI;
++    }
++    if ((u->ier & IER_RDI) && u->timeout_ipending) {
++        return ISR_CTI;
++    }
++    if ((u->ier & IER_THRI) && u->thr_ipending) {
++        return ISR_THRI;
++    }
++    if ((u->ier & IER_MSI) && u->msr_delta) {
++        return ISR_MSI;
++    }
++    return ISR_NO_INT;
++}
++
++static uint8_t xr_int_code(XR17V35xUART *u)
++{
++    switch (xr_isr_code(u)) {
++    case ISR_RLSI:
++    case ISR_RDI:
++        return INT_CODE_RX;
++    case ISR_CTI:
++        return INT_CODE_RXTO;
++    case ISR_THRI:
++        return INT_CODE_TX;
++    case ISR_MSI:
++        return INT_CODE_MSR;
++    default:
++        return INT_CODE_NONE;
++    }
++}
++
++static bool xr_die_pending(XR17V35xDie *die)
++{
++    if (die->regb & REGB_INT_DISABLE) {
++        return false;
++    }
++    for (unsigned i = 0; i < die->nr_channels; i++) {
++        if (xr_isr_code(&die->uart[i]) != ISR_NO_INT) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void xr_device_update_irq(XR17V35xState *s)
++{
++    PCIDevice *pci = PCI_DEVICE(s);
++    bool level = false;
++
++    for (unsigned i = 0; i < XR_MAX_DIES; i++) {
++        level |= xr_die_pending(&s->die[i]);
++    }
++
++    if (msi_enabled(pci)) {
++        /* MSI is edge triggered: signal each new assertion. */
++        if (level && !s->irq_level) {
++            msi_notify(pci, 0);
++        }
++    } else {
++        pci_set_irq(pci, level);
++    }
++    s->irq_level = level;
++}
++
++static void xr_update_irq(XR17V35xUART *u)
++{
++    xr_device_update_irq(u->die->dev);
++}
++
++static void xr_update_params(XR17V35xUART *u)
++{
++    uint32_t bit = 1u << u->channel;
++    unsigned sampling = 16;
++    unsigned div16 = u->divider * 16 + (u->dld & 0x0f);
++    double clock = u->die->clock;
++    double speed;
++    QEMUSerialSetParams ssp;
++    int frame;
++
++    if (u->mcr & MCR_PRESCALER) {
++        clock /= 4;
++    }
++    if (u->die->mode4x & bit) {
++        sampling = 4;
++    } else if (u->die->mode8x & bit) {
++        sampling = 8;
++    }
++    speed = div16 ? clock * 16 / ((double)sampling * div16) : 3500;
++
++    ssp.data_bits = (u->lcr & 0x03) + 5;
++    ssp.stop_bits = (u->lcr & 0x04) ? 2 : 1;
++    if (!(u->lcr & 0x08)) {
++        ssp.parity = 'N';
++    } else {
++        ssp.parity = (u->lcr & 0x10) ? 'E' : 'O';
++    }
++    ssp.speed = speed;
++    frame = 1 + ssp.data_bits + (ssp.parity != 'N') + ssp.stop_bits;
++
++    u->char_time_ns = NANOSECONDS_PER_SECOND / speed * frame;
++    /* Four characters plus 12 bits */
++    u->rx_timeout_ns = 4 * u->char_time_ns +
++                       NANOSECONDS_PER_SECOND / speed * 12;
++
++    /* Software sets the divisor with DLAB set; apply settings once done. */
++    if (!(u->lcr & LCR_DLAB) && memcmp(&ssp, &u->params, sizeof(ssp))) {
++        u->params = ssp;
++        qemu_chr_fe_ioctl(&u->chr, CHR_IOCTL_SERIAL_SET_PARAMS, &ssp);
++        trace_xr17v35x_params(xr_port(u), ssp.speed, ssp.parity,
++                              ssp.data_bits, ssp.stop_bits);
++    }
++}
++
++/* Modem status inputs */
++
++static uint8_t xr_external_inputs(XR17V35xUART *u)
++{
++    int flags;
++    uint8_t in = 0;
++
++    if (u->poll_msl >= 0 &&
++        qemu_chr_fe_ioctl(&u->chr, CHR_IOCTL_SERIAL_GET_TIOCM,
++                          &flags) != -ENOTSUP) {
++        in |= (flags & CHR_TIOCM_CTS) ? MSR_CTS : 0;
++        in |= (flags & CHR_TIOCM_DSR) ? MSR_DSR : 0;
++        in |= (flags & CHR_TIOCM_CAR) ? MSR_DCD : 0;
++        in |= (flags & CHR_TIOCM_RI) ? MSR_RI : 0;
++        return in;
++    }
++    u->poll_msl = -1;
++    return u->connected ? (MSR_CTS | MSR_DSR | MSR_DCD) : 0;
++}
++
++static uint8_t xr_loopback_inputs(XR17V35xUART *u)
++{
++    uint8_t in = 0;
++
++    in |= (u->mcr & MCR_RTS) ? MSR_CTS : 0;
++    in |= (u->mcr & MCR_DTR) ? MSR_DSR : 0;
++    in |= (u->mcr & MCR_OP1) ? MSR_RI : 0;
++    in |= (u->mcr & MCR_OP2) ? MSR_DCD : 0;
++    return in;
++}
++
++static bool xr_cts(XR17V35xUART *u)
++{
++    return u->msr_in & ((u->mcr & MCR_OP1) ? MSR_DSR : MSR_CTS);
++}
++
++static void xr_set_inputs(XR17V35xUART *u, uint8_t in)
++{
++    uint8_t changed = in ^ u->msr_in;
++
++    if (!changed) {
++        return;
++    }
++    u->msr_delta |= (changed >> 4) & (MSR_DCTS | MSR_DDSR | MSR_DDCD);
++    if ((u->msr_in & MSR_RI) && !(in & MSR_RI)) {
++        u->msr_delta |= MSR_TERI;
++    }
++    u->msr_in = in;
++    xr_update_irq(u);
++    if ((u->efr & EFR_AUTO_CTS) && xr_cts(u)) {
++        xr_tx_kick(u);
++    }
++}
++
++static void xr_refresh_inputs(XR17V35xUART *u)
++{
++    if (u->mcr & MCR_LOOP) {
++        xr_set_inputs(u, xr_loopback_inputs(u));
++    } else {
++        xr_set_inputs(u, xr_external_inputs(u));
++    }
++}
++
++static void xr_modem_poll(void *opaque)
++{
++    XR17V35xUART *u = opaque;
++
++    xr_refresh_inputs(u);
++    if (u->poll_msl > 0) {
++        timer_mod(u->modem_poll_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  NANOSECONDS_PER_SECOND / 100);
++    }
++}
++
++static void xr_update_polling(XR17V35xUART *u)
++{
++    if (u->poll_msl < 0) {
++        return;
++    }
++    if ((u->ier & IER_MSI) && !(u->mcr & MCR_LOOP)) {
++        if (u->poll_msl == 0) {
++            u->poll_msl = 1;
++            xr_modem_poll(u);
++        }
++    } else {
++        u->poll_msl = 0;
++        timer_del(u->modem_poll_timer);
++    }
++}
++
++static void xr_update_tiocm(XR17V35xUART *u)
++{
++    int flags;
++
++    if (u->poll_msl < 0 ||
++        qemu_chr_fe_ioctl(&u->chr, CHR_IOCTL_SERIAL_GET_TIOCM, &flags)) {
++        return;
++    }
++    flags &= ~(CHR_TIOCM_RTS | CHR_TIOCM_DTR);
++    flags |= (u->mcr & MCR_RTS) ? CHR_TIOCM_RTS : 0;
++    flags |= (u->mcr & MCR_DTR) ? CHR_TIOCM_DTR : 0;
++    qemu_chr_fe_ioctl(&u->chr, CHR_IOCTL_SERIAL_SET_TIOCM, &flags);
++}
++
++/* Receive FIFO */
++
++static void xr_rx_flush(XR17V35xUART *u)
++{
++    u->rx_head = 0;
++    u->rx_count = 0;
++    u->rx_errors = 0;
++    u->timeout_ipending = false;
++    timer_del(u->rx_timeout_timer);
++}
++
++static void xr_rx_arm_timeout(XR17V35xUART *u)
++{
++    if (u->rx_count && xr_fifo_enabled(u)) {
++        timer_mod(u->rx_timeout_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + u->rx_timeout_ns);
++    } else {
++        timer_del(u->rx_timeout_timer);
++    }
++}
++
++static void xr_rx_timeout(void *opaque)
++{
++    XR17V35xUART *u = opaque;
++
++    if (u->rx_count) {
++        u->timeout_ipending = true;
++        xr_update_irq(u);
++    }
++}
++
++static void xr_rx_push(XR17V35xUART *u, uint8_t data, uint8_t flags)
++{
++    unsigned tail;
++
++    if (u->msr_w & MSRW_RX_DISABLE) {
++        return;
++    }
++    if (u->rx_count >= xr_fifo_capacity(u)) {
++        u->lsr_err |= LSR_OE;
++        u->lsr_ipending = true;
++        xr_update_irq(u);
++        return;
++    }
++    tail = (u->rx_head + u->rx_count) % XR_FIFO_SIZE;
++    u->rx_data[tail] = data;
++    u->rx_flags[tail] = flags;
++    u->rx_count++;
++    if (flags) {
++        u->rx_errors++;
++        /* Errors are reported on receipt and again when at the top. */
++        u->lsr_ipending = true;
++        if (u->rx_count == 1) {
++            u->lsr_err |= flags;
++        }
++    }
++    xr_rx_arm_timeout(u);
++    xr_update_irq(u);
++}
++
++static uint8_t xr_rx_pop(XR17V35xUART *u)
++{
++    uint8_t data = 0;
++
++    if (u->rx_count) {
++        data = u->rx_data[u->rx_head];
++        if (u->rx_flags[u->rx_head]) {
++            u->rx_errors--;
++        }
++        u->rx_head = (u->rx_head + 1) % XR_FIFO_SIZE;
++        u->rx_count--;
++        if (u->rx_count && u->rx_flags[u->rx_head]) {
++            u->lsr_err |= u->rx_flags[u->rx_head];
++            u->lsr_ipending = true;
++        }
++    }
++    u->timeout_ipending = false;
++    xr_rx_arm_timeout(u);
++    xr_update_irq(u);
++    if (!(u->mcr & MCR_LOOP)) {
++        qemu_chr_fe_accept_input(&u->chr);
++    }
++    return data;
++}
++
++/* Transmit FIFO */
++
++static void xr_tx_flush(XR17V35xUART *u)
++{
++    u->tx_head = 0;
++    u->tx_count = 0;
++}
++
++static void xr_tx_drop(XR17V35xUART *u, unsigned n)
++{
++    unsigned old = u->tx_count;
++    unsigned trigger = xr_fifo_enabled(u) ? xr_tx_trigger(u) : 1;
++
++    u->tx_head = (u->tx_head + n) % XR_FIFO_SIZE;
++    u->tx_count -= n;
++    if (old >= trigger && u->tx_count < trigger) {
++        u->thr_ipending = true;
++    }
++    if (!u->tx_count) {
++        u->thr_ipending = true;
++    }
++}
++
++static gboolean xr_tx_watch(void *do_not_use, GIOCondition cond, void *opaque)
++{
++    XR17V35xUART *u = opaque;
++
++    u->watch_tag = 0;
++    xr_tx_kick(u);
++    return G_SOURCE_REMOVE;
++}
++
++static void xr_tx_kick(XR17V35xUART *u)
++{
++    bool sent = false;
++
++    while (u->tx_count && !u->watch_tag) {
++        unsigned len = MIN(u->tx_count, XR_FIFO_SIZE - u->tx_head);
++        int ret;
++
++        if (u->msr_w & MSRW_TX_DISABLE) {
++            break;
++        }
++        if ((u->efr & EFR_AUTO_CTS) && !xr_cts(u)) {
++            break;
++        }
++        if (u->mcr & MCR_LOOP) {
++            uint8_t data = u->tx_data[u->tx_head];
++
++            xr_tx_drop(u, 1);
++            xr_rx_push(u, data, 0);
++            sent = true;
++            continue;
++        }
++        if (!qemu_chr_fe_backend_connected(&u->chr)) {
++            xr_tx_drop(u, len);
++            sent = true;
++            continue;
++        }
++        ret = qemu_chr_fe_write(&u->chr, &u->tx_data[u->tx_head], len);
++        if (ret > 0) {
++            xr_tx_drop(u, ret);
++            sent = true;
++            continue;
++        }
++        if (ret == 0 || errno == EAGAIN) {
++            u->watch_tag = qemu_chr_fe_add_watch(&u->chr, G_IO_OUT | G_IO_HUP,
++                                                 xr_tx_watch, u);
++            if (u->watch_tag) {
++                break;
++            }
++        }
++        /* The backend cannot take the data: lose it, like a cut line. */
++        xr_tx_drop(u, len);
++        sent = true;
++    }
++    if (sent) {
++        xr_update_irq(u);
++    }
++}
++
++static void xr_thr_write(XR17V35xUART *u, uint8_t data)
++{
++    bool immediate = (u->mcr & MCR_OP2) && !(u->mcr & MCR_LOOP);
++
++    if (u->tx_count >= xr_fifo_capacity(u)) {
++        if (xr_fifo_enabled(u)) {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "xr17v35x: port %u: transmit FIFO overrun\n",
++                          xr_port(u));
++            u->thr_ipending = false;
++            xr_update_irq(u);
++            return;
++        }
++        /* Without FIFOs, a new character replaces the held one. */
++        u->tx_data[(u->tx_head + u->tx_count - 1) % XR_FIFO_SIZE] = data;
++    } else if (immediate) {
++        /* Send Char Immediate: ahead of everything queued; self-clearing. */
++        u->tx_head = (u->tx_head + XR_FIFO_SIZE - 1) % XR_FIFO_SIZE;
++        u->tx_data[u->tx_head] = data;
++        u->tx_count++;
++    } else {
++        u->tx_data[(u->tx_head + u->tx_count) % XR_FIFO_SIZE] = data;
++        u->tx_count++;
++    }
++    if (immediate) {
++        u->mcr &= ~MCR_OP2;
++    }
++    u->thr_ipending = false;
++    xr_update_irq(u);
++    xr_tx_kick(u);
++}
++
++/* Registers */
++
++static uint8_t xr_lsr(XR17V35xUART *u)
++{
++    uint8_t lsr = u->lsr_err;
++
++    if (u->rx_count) {
++        lsr |= LSR_DR;
++    }
++    if (!u->tx_count) {
++        lsr |= LSR_THRE | LSR_TEMT;
++    }
++    if (u->rx_errors && xr_fifo_enabled(u)) {
++        lsr |= LSR_FIFOE;
++    }
++    return lsr;
++}
++
++static void xr_uart_reset(XR17V35xUART *u)
++{
++    if (u->watch_tag) {
++        g_source_remove(u->watch_tag);
++        u->watch_tag = 0;
++    }
++    if (u->break_on) {
++        int off = 0;
++
++        u->break_on = false;
++        qemu_chr_fe_ioctl(&u->chr, CHR_IOCTL_SERIAL_SET_BREAK, &off);
++    }
++    u->divider = 1;
++    u->dld = 0;
++    u->ier = 0;
++    u->fcr = 0;
++    u->lcr = 0;
++    u->mcr = 0;
++    u->msr_w = 0;
++    u->spr = 0xff;
++    u->fctr = 0;
++    u->efr = 0;
++    u->txtrg = 0;
++    u->rxtrg = 0;
++    u->xoff1 = u->xoff2 = u->xon1 = u->xon2 = 0;
++    u->lsr_err = 0;
++    u->lsr_ipending = false;
++    u->thr_ipending = false;
++    xr_rx_flush(u);
++    xr_tx_flush(u);
++    if (u->poll_msl > 0) {
++        u->poll_msl = 0;
++    }
++    timer_del(u->modem_poll_timer);
++    u->msr_in = xr_external_inputs(u);
++    u->msr_delta = 0;
++    memset(&u->params, 0, sizeof(u->params));
++    xr_update_params(u);
++}
++
++static uint8_t xr_uart_read(XR17V35xUART *u, unsigned reg)
++{
++    uint8_t ret = 0, code;
++
++    switch (reg) {
++    case XR_RHR:
++        ret = (u->lcr & LCR_DLAB) ? u->divider & 0xff : xr_rx_pop(u);
++        break;
++    case XR_IER:
++        ret = (u->lcr & LCR_DLAB) ? u->divider >> 8 : u->ier;
++        break;
++    case XR_ISR:
++        if (u->lcr & LCR_DLAB) {
++            ret = u->dld;
++            break;
++        }
++        code = xr_isr_code(u);
++        if (code == ISR_THRI) {
++            u->thr_ipending = false;
++            xr_update_irq(u);
++        }
++        ret = code | (xr_fifo_enabled(u) ? ISR_FIFO : 0);
++        break;
++    case XR_LCR:
++        ret = u->lcr;
++        break;
++    case XR_MCR:
++        ret = u->mcr;
++        break;
++    case XR_LSR:
++        ret = xr_lsr(u);
++        if (u->lsr_err || u->lsr_ipending) {
++            u->lsr_err = 0;
++            u->lsr_ipending = false;
++            xr_update_irq(u);
++        }
++        break;
++    case XR_MSR:
++        if (!(u->mcr & MCR_LOOP) && u->poll_msl >= 0) {
++            xr_refresh_inputs(u);
++        }
++        ret = u->msr_in | u->msr_delta;
++        if (u->msr_delta) {
++            u->msr_delta = 0;
++            xr_update_irq(u);
++        }
++        break;
++    case XR_SPR:
++        ret = u->spr;
++        break;
++    case XR_FCTR:
++        ret = u->fctr;
++        break;
++    case XR_EFR:
++        ret = u->efr;
++        break;
++    case XR_TXCNT:
++        ret = MIN(u->tx_count, 0xff);
++        break;
++    case XR_RXCNT:
++        ret = MIN(u->rx_count, 0xff);
++        break;
++    default:
++        /* XCHAR (Xon/Xoff received flags) and write-only registers */
++        break;
++    }
++    return ret;
++}
++
++static void xr_fcr_write(XR17V35xUART *u, uint8_t val)
++{
++    uint8_t mask = FCR_LEGACY | ((u->efr & EFR_ECB) ? FCR_ENHANCED : 0);
++
++    if (!(val & FCR_FE)) {
++        /* Other bits are only programmed together with FCR[0]. */
++        if (xr_fifo_enabled(u)) {
++            u->fcr &= ~FCR_FE;
++            xr_rx_flush(u);
++            xr_tx_flush(u);
++            u->thr_ipending = true;
++        }
++    } else {
++        if (!xr_fifo_enabled(u)) {
++            val |= FCR_RFR | FCR_XFR;
++        }
++        u->fcr = (u->fcr & ~mask) | (val & mask);
++        if (val & FCR_RFR) {
++            xr_rx_flush(u);
++        }
++        if (val & FCR_XFR) {
++            xr_tx_flush(u);
++            u->thr_ipending = true;
++        }
++    }
++    xr_update_irq(u);
++}
++
++static void xr_uart_write(XR17V35xUART *u, unsigned reg, uint8_t val)
++{
++    uint8_t old, mask;
++
++    switch (reg) {
++    case XR_RHR:
++        if (u->lcr & LCR_DLAB) {
++            u->divider = (u->divider & 0xff00) | val;
++            xr_update_params(u);
++        } else {
++            xr_thr_write(u, val);
++        }
++        break;
++    case XR_IER:
++        if (u->lcr & LCR_DLAB) {
++            u->divider = (u->divider & 0x00ff) | (val << 8);
++            xr_update_params(u);
++            break;
++        }
++        old = u->ier;
++        mask = IER_LEGACY | ((u->efr & EFR_ECB) ? IER_ENHANCED : 0);
++        u->ier = (u->ier & ~mask) | (val & mask);
++        /*
++         * Like other 16550 models, enabling the THR interrupt while the
++         * transmitter is empty raises it again.
++         */
++        if ((u->ier ^ old) & IER_THRI) {
++            u->thr_ipending = (u->ier & IER_THRI) && !u->tx_count;
++        }
++        xr_update_polling(u);
++        xr_update_irq(u);
++        break;
++    case XR_ISR:
++        if (u->lcr & LCR_DLAB) {
++            u->dld = val;
++            xr_update_params(u);
++        } else {
++            xr_fcr_write(u, val);
++        }
++        break;
++    case XR_LCR:
++        u->lcr = val;
++        if (!!(val & LCR_BREAK) != u->break_on) {
++            int on = !!(val & LCR_BREAK);
++
++            u->break_on = on;
++            if (!(u->mcr & MCR_LOOP)) {
++                qemu_chr_fe_ioctl(&u->chr, CHR_IOCTL_SERIAL_SET_BREAK, &on);
++            }
++        }
++        xr_update_params(u);
++        break;
++    case XR_MCR:
++        old = u->mcr;
++        mask = MCR_LEGACY | ((u->efr & EFR_ECB) ? MCR_ENHANCED : 0);
++        u->mcr = (u->mcr & ~mask) | (val & mask);
++        if ((old ^ u->mcr) & MCR_PRESCALER) {
++            xr_update_params(u);
++        }
++        if (!(u->mcr & MCR_LOOP) &&
++            ((old ^ u->mcr) & (MCR_RTS | MCR_DTR | MCR_LOOP))) {
++            xr_update_tiocm(u);
++        }
++        xr_update_polling(u);
++        xr_refresh_inputs(u);
++        if ((old ^ u->mcr) & MCR_LOOP) {
++            xr_tx_kick(u);
++        }
++        break;
++    case XR_MSR:
++        if (u->efr & EFR_ECB) {
++            old = u->msr_w;
++            u->msr_w = val;
++            if ((old & MSRW_TX_DISABLE) && !(val & MSRW_TX_DISABLE)) {
++                xr_tx_kick(u);
++            }
++        }
++        break;
++    case XR_SPR:
++        u->spr = val;
++        break;
++    case XR_FCTR:
++        u->fctr = val;
++        xr_update_irq(u);
++        break;
++    case XR_EFR:
++        old = u->efr;
++        u->efr = val;
++        if ((old & EFR_AUTO_CTS) && !(val & EFR_AUTO_CTS)) {
++            xr_tx_kick(u);
++        }
++        break;
++    case XR_TXCNT:
++        u->txtrg = val;
++        break;
++    case XR_RXCNT:
++        u->rxtrg = val;
++        xr_update_irq(u);
++        break;
++    case XR_XOFF1:
++        u->xoff1 = val;
++        break;
++    case XR_XOFF2:
++        u->xoff2 = val;
++        break;
++    case XR_XON1:
++        u->xon1 = val;
++        break;
++    case XR_XON2:
++        u->xon2 = val;
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "xr17v35x: port %u: write to read-only register 0x%x\n",
++                      xr_port(u), reg);
++        break;
++    }
++}
++
++/* Device configuration registers */
++
++static uint16_t xr_mpio_level(XR17V35xDie *die)
++{
++    /* Nothing drives the MPIO pins: inputs read low before inversion. */
++    uint16_t input = die->mpioinv;
++
++    return (die->mpiosel & input) | (~die->mpiosel & die->mpiolvl);
++}
++
++static uint8_t xr_config_read(XR17V35xDie *die, unsigned reg)
++{
++    uint32_t codes = 0;
++
++    switch (reg) {
++    case XR_INT0:
++        for (unsigned i = 0; i < die->nr_channels; i++) {
++            if (xr_isr_code(&die->uart[i]) != ISR_NO_INT) {
++                codes |= 1u << i;
++            }
++        }
++        return codes;
++    case XR_INT1:
++    case XR_INT2:
++    case XR_INT3:
++        for (unsigned i = 0; i < die->nr_channels; i++) {
++            codes |= xr_int_code(&die->uart[i]) << (3 * i);
++        }
++        return codes >> (8 * (reg - XR_INT1));
++    case XR_TIMERCNTL:
++        return die->timercntl & 0xf0;
++    case XR_TIMERLSB:
++        return die->timerlsb;
++    case XR_TIMERMSB:
++        return die->timermsb;
++    case XR_8XMODE:
++        return die->mode8x;
++    case XR_4XMODE:
++        return die->mode4x;
++    case XR_SLEEP:
++        return die->sleep;
++    case XR_DREV:
++        return PCI_DEVICE_GET_CLASS(die->dev)->revision;
++    case XR_DVID:
++        return die->dvid;
++    case XR_REGB:
++        /* No EEPROM is attached; EEDO reads low. */
++        return (die->regb & 0x07) | REGB_EE_ERROR;
++    case XR_MPIOINT_LO:
++        return die->mpioint;
++    case XR_MPIOLVL_LO:
++        return xr_mpio_level(die);
++    case XR_MPIO3T_LO:
++        return die->mpio3t;
++    case XR_MPIOINV_LO:
++        return die->mpioinv;
++    case XR_MPIOSEL_LO:
++        return die->mpiosel;
++    case XR_MPIOOD_LO:
++        return die->mpiood;
++    case XR_MPIOINT_HI:
++        return die->mpioint >> 8;
++    case XR_MPIOLVL_HI:
++        return xr_mpio_level(die) >> 8;
++    case XR_MPIO3T_HI:
++        return die->mpio3t >> 8;
++    case XR_MPIOINV_HI:
++        return die->mpioinv >> 8;
++    case XR_MPIOSEL_HI:
++        return die->mpiosel >> 8;
++    case XR_MPIOOD_HI:
++        return die->mpiood >> 8;
++    default:
++        return 0;
++    }
++}
++
++static void xr_set_lo(uint16_t *reg, uint8_t val)
++{
++    *reg = (*reg & 0xff00) | val;
++}
++
++static void xr_set_hi(uint16_t *reg, uint8_t val)
++{
++    *reg = (*reg & 0x00ff) | (val << 8);
++}
++
++static void xr_config_write(XR17V35xDie *die, unsigned channel, unsigned reg,
++                            uint8_t val)
++{
++    /* A channel only controls its own bit at 0x88-0x8b. */
++    uint8_t bit = 1u << channel;
++
++    switch (reg) {
++    case XR_TIMERCNTL:
++        die->timercntl = val;
++        if (val & 0x0f) {
++            qemu_log_mask(LOG_UNIMP, "xr17v35x: timer/counter command 0x%x\n",
++                          val & 0x0f);
++        }
++        break;
++    case XR_TIMERLSB:
++        die->timerlsb = val;
++        break;
++    case XR_TIMERMSB:
++        die->timermsb = val;
++        break;
++    case XR_8XMODE:
++        die->mode8x = (die->mode8x & ~bit) | (val & bit);
++        xr_update_params(&die->uart[channel]);
++        break;
++    case XR_4XMODE:
++        die->mode4x = (die->mode4x & ~bit) | (val & bit);
++        xr_update_params(&die->uart[channel]);
++        break;
++    case XR_RESET:
++        if (val & bit) {
++            xr_uart_reset(&die->uart[channel]);
++            xr_update_irq(&die->uart[channel]);
++        }
++        break;
++    case XR_SLEEP:
++        die->sleep = (die->sleep & ~bit) | (val & bit);
++        break;
++    case XR_REGB:
++        die->regb = val & REGB_WRITABLE;
++        xr_device_update_irq(die->dev);
++        break;
++    case XR_MPIOINT_LO:
++        xr_set_lo(&die->mpioint, val);
++        break;
++    case XR_MPIOLVL_LO:
++        xr_set_lo(&die->mpiolvl, val);
++        break;
++    case XR_MPIO3T_LO:
++        xr_set_lo(&die->mpio3t, val);
++        break;
++    case XR_MPIOINV_LO:
++        xr_set_lo(&die->mpioinv, val);
++        break;
++    case XR_MPIOSEL_LO:
++        xr_set_lo(&die->mpiosel, val);
++        break;
++    case XR_MPIOOD_LO:
++        xr_set_lo(&die->mpiood, val);
++        break;
++    case XR_MPIOINT_HI:
++        xr_set_hi(&die->mpioint, val);
++        break;
++    case XR_MPIOLVL_HI:
++        xr_set_hi(&die->mpiolvl, val);
++        break;
++    case XR_MPIO3T_HI:
++        xr_set_hi(&die->mpio3t, val);
++        break;
++    case XR_MPIOINV_HI:
++        xr_set_hi(&die->mpioinv, val);
++        break;
++    case XR_MPIOSEL_HI:
++        xr_set_hi(&die->mpiosel, val);
++        break;
++    case XR_MPIOOD_HI:
++        xr_set_hi(&die->mpiood, val);
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "xr17v35x: write to read-only register 0x%x\n", reg);
++        break;
++    }
++}
++
++static void xr_config_reset(XR17V35xDie *die)
++{
++    die->mode8x = 0;
++    die->mode4x = 0;
++    die->sleep = 0;
++    die->regb = 0;
++    die->timercntl = 0;
++    die->timerlsb = 0;
++    die->timermsb = 0;
++    die->mpioint = 0;
++    die->mpiolvl = 0;
++    die->mpio3t = 0;
++    die->mpioinv = 0;
++    die->mpiosel = 0xffff;
++    die->mpiood = 0;
++}
++
++/* BAR 0 */
++
++static XR17V35xDie *xr_decode(XR17V35xState *s, hwaddr addr,
++                              unsigned *channel, unsigned *reg)
++{
++    XR17V35xDie *die = &s->die[addr / XR_DIE_SIZE];
++
++    *channel = (addr % XR_DIE_SIZE) >> XR_CHANNEL_SHIFT;
++    *reg = addr & ((1u << XR_CHANNEL_SHIFT) - 1);
++    return *channel < die->nr_channels ? die : NULL;
++}
++
++static uint64_t xr_mmio_read(void *opaque, hwaddr addr, unsigned size)
++{
++    XR17V35xState *s = opaque;
++    unsigned channel, reg;
++    XR17V35xDie *die = xr_decode(s, addr, &channel, &reg);
++    XR17V35xUART *u;
++    uint8_t ret = 0;
++
++    if (!die) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "xr17v35x: read of unimplemented offset 0x%" HWADDR_PRIx
++                      "\n", addr);
++        return 0;
++    }
++    u = &die->uart[channel];
++
++    if (reg < 0x10) {
++        ret = xr_uart_read(u, reg);
++    } else if (reg >= XR_INT0 && reg <= XR_MPIOOD_HI) {
++        ret = xr_config_read(die, reg);
++    } else if (reg >= XR_FIFO_STATUS) {
++        /* Pairs of the character's LSR then the character itself. */
++        ret = (reg & 1) ? xr_rx_pop(u) : xr_lsr(u);
++    } else if (reg >= XR_FIFO_DATA) {
++        ret = xr_rx_pop(u);
++    } else {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "xr17v35x: read of reserved offset 0x%" HWADDR_PRIx "\n",
++                      addr);
++    }
++    trace_xr17v35x_read(addr, ret);
++    return ret;
++}
++
++static void xr_mmio_write(void *opaque, hwaddr addr, uint64_t val,
++                          unsigned size)
++{
++    XR17V35xState *s = opaque;
++    unsigned channel, reg;
++    XR17V35xDie *die = xr_decode(s, addr, &channel, &reg);
++
++    trace_xr17v35x_write(addr, val);
++    if (!die) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "xr17v35x: write to unimplemented offset 0x%" HWADDR_PRIx
++                      "\n", addr);
++        return;
++    }
++
++    if (reg < 0x10) {
++        if (die->regb & REGB_SIMULTANEOUS) {
++            for (unsigned i = 0; i < die->nr_channels; i++) {
++                xr_uart_write(&die->uart[i], reg, val);
++            }
++        } else {
++            xr_uart_write(&die->uart[channel], reg, val);
++        }
++    } else if (reg >= XR_INT0 && reg <= XR_MPIOOD_HI) {
++        xr_config_write(die, channel, reg, val);
++    } else if (reg >= XR_FIFO_DATA && reg < XR_FIFO_STATUS) {
++        xr_thr_write(&die->uart[channel], val);
++    } else {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "xr17v35x: write to reserved offset 0x%" HWADDR_PRIx "\n",
++                      addr);
++    }
++}
++
++static const MemoryRegionOps xr_mmio_ops = {
++    .read = xr_mmio_read,
++    .write = xr_mmio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 1,
++    },
++};
++
++/* Character backend */
++
++static int xr_can_receive(void *opaque)
++{
++    XR17V35xUART *u = opaque;
++
++    if (u->mcr & MCR_LOOP) {
++        return 0;
++    }
++    if (u->msr_w & MSRW_RX_DISABLE) {
++        return 1;
++    }
++    return xr_fifo_capacity(u) - MIN(u->rx_count, xr_fifo_capacity(u));
++}
++
++static void xr_receive(void *opaque, const uint8_t *buf, int size)
++{
++    XR17V35xUART *u = opaque;
++
++    for (int i = 0; i < size; i++) {
++        xr_rx_push(u, buf[i], 0);
++    }
++}
++
++static void xr_event(void *opaque, QEMUChrEvent event)
++{
++    XR17V35xUART *u = opaque;
++
++    switch (event) {
++    case CHR_EVENT_BREAK:
++        if (!(u->mcr & MCR_LOOP)) {
++            xr_rx_push(u, 0, LSR_BI);
++        }
++        break;
++    case CHR_EVENT_OPENED:
++    case CHR_EVENT_CLOSED:
++        u->connected = event == CHR_EVENT_OPENED;
++        if (!(u->mcr & MCR_LOOP) && u->poll_msl < 0) {
++            xr_set_inputs(u, xr_external_inputs(u));
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++/*
++ * The character device was replaced (chardev-change): bring the new backend
++ * up to date, and make the modem inputs follow it, so the guest sees carrier
++ * drop or come up as if a cable had been moved.
++ */
++static int xr_be_change(void *opaque)
++{
++    XR17V35xUART *u = opaque;
++
++    /*
++     * Forget whether the old backend passed modem lines through before
++     * registering the handlers, which replays CHR_EVENT_OPENED if the new
++     * backend is already open: the inputs are taken from it below.
++     */
++    u->poll_msl = 0;
++    timer_del(u->modem_poll_timer);
++    qemu_chr_fe_set_handlers(&u->chr, xr_can_receive, xr_receive, xr_event,
++                             xr_be_change, u, NULL, true);
++    u->connected = qemu_chr_fe_backend_open(&u->chr);
++
++    memset(&u->params, 0, sizeof(u->params));
++    xr_update_params(u);
++    if (u->break_on) {
++        int on = 1;
++
++        qemu_chr_fe_ioctl(&u->chr, CHR_IOCTL_SERIAL_SET_BREAK, &on);
++    }
++
++    if (!(u->mcr & MCR_LOOP)) {
++        xr_set_inputs(u, xr_external_inputs(u));
++        xr_update_tiocm(u);
++    }
++    xr_update_polling(u);
++
++    /* Output waiting for the old backend now goes to the new one. */
++    if (u->watch_tag) {
++        g_source_remove(u->watch_tag);
++        u->watch_tag = 0;
++    }
++    xr_tx_kick(u);
++    return 0;
++}
++
++/* Device */
++
++static void xr17v35x_realize(PCIDevice *pci, Error **errp)
++{
++    XR17V35xState *s = XR17V35X(pci);
++    XR17V35xClass *xc = XR17V35X_GET_CLASS(s);
++    Error *err = NULL;
++    int ret;
++
++    pci->config[PCI_CLASS_PROG] = 0x02;    /* 16550 compatible */
++    pci_config_set_interrupt_pin(pci->config, 1);
++    /* An Exar device without an EEPROM reports no subsystem IDs. */
++    pci_set_word(pci->config + PCI_SUBSYSTEM_VENDOR_ID, 0);
++    pci_set_word(pci->config + PCI_SUBSYSTEM_ID, 0);
++
++    for (unsigned d = 0; d < XR_MAX_DIES; d++) {
++        XR17V35xDie *die = &s->die[d];
++
++        die->dev = s;
++        die->index = d;
++        die->nr_channels = d ? xc->slave_channels : XR_CHANNELS_PER_DIE;
++        die->clock = d ? XR_SLAVE_CLOCK : XR_MASTER_CLOCK;
++        die->dvid = d ? xc->slave_dvid : 0x88;
++        for (unsigned i = 0; i < XR_CHANNELS_PER_DIE; i++) {
++            XR17V35xUART *u = &die->uart[i];
++
++            u->die = die;
++            u->channel = i;
++            if (i >= die->nr_channels) {
++                if (qemu_chr_fe_backend_connected(&u->chr)) {
++                    error_setg(errp, "chardev%u: this device has %u ports",
++                               d * XR_CHANNELS_PER_DIE + i + 1,
++                               XR_CHANNELS_PER_DIE + xc->slave_channels);
++                    return;
++                }
++                continue;
++            }
++            u->rx_timeout_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                               xr_rx_timeout, u);
++            u->modem_poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                               xr_modem_poll, u);
++            u->connected = qemu_chr_fe_backend_open(&u->chr);
++            qemu_chr_fe_set_handlers(&u->chr, xr_can_receive, xr_receive,
++                                     xr_event, xr_be_change, u, NULL, true);
++        }
++    }
++
++    memory_region_init_io(&s->bar, OBJECT(s), &xr_mmio_ops, s,
++                          "xr17v35x", XR_BAR_SIZE);
++    pci_register_bar(pci, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar);
++
++    /*
++     * Capabilities as on the real device: MSI at 0x50, power management at
++     * 0x78 and PCI Express at 0x80 (each added capability becomes the list
++     * head), then a Virtual Channel extended capability.
++     */
++    ret = pcie_endpoint_cap_init(pci, 0x80);
++    assert(ret > 0);
++    pcie_cap_flags_set_vector(pci, 1);
++
++    pci_add_capability(pci, PCI_CAP_ID_PM, 0x78, PCI_PM_SIZEOF, &error_abort);
++    pci_set_word(pci->config + 0x78 + PCI_PM_PMC,
++                 0x4800 | 3);   /* PME from D0 and D3hot, PM spec 1.2 */
++    pci_set_word(pci->config + 0x78 + PCI_PM_CTRL, PCI_PM_CTRL_NO_SOFT_RESET);
++    pci_set_word(pci->wmask + 0x78 + PCI_PM_CTRL,
++                 PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE);
++    pci_set_word(pci->w1cmask + 0x78 + PCI_PM_CTRL, PCI_PM_CTRL_PME_STATUS);
++
++    if (s->msi != ON_OFF_AUTO_OFF) {
++        ret = msi_init(pci, 0x50, 1, true, false, &err);
++        if (ret && s->msi == ON_OFF_AUTO_ON) {
++            error_propagate_prepend(errp, err, "msi=on: ");
++            return;
++        }
++        error_free(err);
++    }
++
++    pcie_add_capability(pci, PCI_EXT_CAP_ID_VC, 1, 0x100, 0x1c);
++    pci_set_long(pci->config + 0x100 + 0x14, 0x800000ff); /* VC0 enabled */
++}
++
++static void xr17v35x_write_config(PCIDevice *pci, uint32_t addr,
++                                  uint32_t val, int len)
++{
++    XR17V35xState *s = XR17V35X(pci);
++    bool msi_was_enabled = msi_enabled(pci);
++
++    pci_default_write_config(pci, addr, val, len);
++    if (msi_enabled(pci) != msi_was_enabled) {
++        /* Hand a pending interrupt over to the newly selected mechanism. */
++        pci_set_irq(pci, 0);
++        s->irq_level = false;
++        xr_device_update_irq(s);
++    }
++}
++
++static void xr17v35x_exit(PCIDevice *pci)
++{
++    XR17V35xState *s = XR17V35X(pci);
++
++    for (unsigned d = 0; d < XR_MAX_DIES; d++) {
++        for (unsigned i = 0; i < s->die[d].nr_channels; i++) {
++            XR17V35xUART *u = &s->die[d].uart[i];
++
++            if (u->watch_tag) {
++                g_source_remove(u->watch_tag);
++                u->watch_tag = 0;
++            }
++            qemu_chr_fe_deinit(&u->chr, false);
++            timer_free(u->rx_timeout_timer);
++            timer_free(u->modem_poll_timer);
++        }
++    }
++    msi_uninit(pci);
++    pcie_cap_exit(pci);
++}
++
++static void xr17v35x_reset(DeviceState *dev)
++{
++    XR17V35xState *s = XR17V35X(dev);
++
++    for (unsigned d = 0; d < XR_MAX_DIES; d++) {
++        xr_config_reset(&s->die[d]);
++        for (unsigned i = 0; i < s->die[d].nr_channels; i++) {
++            xr_uart_reset(&s->die[d].uart[i]);
++        }
++    }
++    s->irq_level = false;
++    pci_set_irq(PCI_DEVICE(s), 0);
++}
++
++static int xr_uart_post_load(void *opaque, int version_id)
++{
++    XR17V35xUART *u = opaque;
++
++    if (u->rx_head >= XR_FIFO_SIZE || u->rx_count > XR_FIFO_SIZE ||
++        u->tx_head >= XR_FIFO_SIZE || u->tx_count > XR_FIFO_SIZE ||
++        u->rx_errors > u->rx_count) {
++        return -EINVAL;
++    }
++    memset(&u->params, 0, sizeof(u->params));
++    xr_update_params(u);
++    return 0;
++}
++
++static const VMStateDescription vmstate_xr17v35x_uart = {
++    .name = "xr17v35x-uart",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load = xr_uart_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT16(divider, XR17V35xUART),
++        VMSTATE_UINT8(dld, XR17V35xUART),
++        VMSTATE_UINT8(ier, XR17V35xUART),
++        VMSTATE_UINT8(fcr, XR17V35xUART),
++        VMSTATE_UINT8(lcr, XR17V35xUART),
++        VMSTATE_UINT8(mcr, XR17V35xUART),
++        VMSTATE_UINT8(msr_in, XR17V35xUART),
++        VMSTATE_UINT8(msr_delta, XR17V35xUART),
++        VMSTATE_UINT8(msr_w, XR17V35xUART),
++        VMSTATE_UINT8(spr, XR17V35xUART),
++        VMSTATE_UINT8(fctr, XR17V35xUART),
++        VMSTATE_UINT8(efr, XR17V35xUART),
++        VMSTATE_UINT8(txtrg, XR17V35xUART),
++        VMSTATE_UINT8(rxtrg, XR17V35xUART),
++        VMSTATE_UINT8(xoff1, XR17V35xUART),
++        VMSTATE_UINT8(xoff2, XR17V35xUART),
++        VMSTATE_UINT8(xon1, XR17V35xUART),
++        VMSTATE_UINT8(xon2, XR17V35xUART),
++        VMSTATE_UINT8(lsr_err, XR17V35xUART),
++        VMSTATE_BOOL(lsr_ipending, XR17V35xUART),
++        VMSTATE_BOOL(thr_ipending, XR17V35xUART),
++        VMSTATE_BOOL(timeout_ipending, XR17V35xUART),
++        VMSTATE_BOOL(break_on, XR17V35xUART),
++        VMSTATE_UINT8_ARRAY(rx_data, XR17V35xUART, XR_FIFO_SIZE),
++        VMSTATE_UINT8_ARRAY(rx_flags, XR17V35xUART, XR_FIFO_SIZE),
++        VMSTATE_UINT32(rx_head, XR17V35xUART),
++        VMSTATE_UINT32(rx_count, XR17V35xUART),
++        VMSTATE_UINT32(rx_errors, XR17V35xUART),
++        VMSTATE_UINT8_ARRAY(tx_data, XR17V35xUART, XR_FIFO_SIZE),
++        VMSTATE_UINT32(tx_head, XR17V35xUART),
++        VMSTATE_UINT32(tx_count, XR17V35xUART),
++        VMSTATE_TIMER_PTR(rx_timeout_timer, XR17V35xUART),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_xr17v35x_die = {
++    .name = "xr17v35x-die",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8(mode8x, XR17V35xDie),
++        VMSTATE_UINT8(mode4x, XR17V35xDie),
++        VMSTATE_UINT8(sleep, XR17V35xDie),
++        VMSTATE_UINT8(regb, XR17V35xDie),
++        VMSTATE_UINT8(timercntl, XR17V35xDie),
++        VMSTATE_UINT8(timerlsb, XR17V35xDie),
++        VMSTATE_UINT8(timermsb, XR17V35xDie),
++        VMSTATE_UINT16(mpioint, XR17V35xDie),
++        VMSTATE_UINT16(mpiolvl, XR17V35xDie),
++        VMSTATE_UINT16(mpio3t, XR17V35xDie),
++        VMSTATE_UINT16(mpioinv, XR17V35xDie),
++        VMSTATE_UINT16(mpiosel, XR17V35xDie),
++        VMSTATE_UINT16(mpiood, XR17V35xDie),
++        VMSTATE_STRUCT_VARRAY_UINT32(uart, XR17V35xDie, nr_channels, 1,
++                                     vmstate_xr17v35x_uart, XR17V35xUART),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static int xr17v35x_post_load(void *opaque, int version_id)
++{
++    XR17V35xState *s = opaque;
++
++    for (unsigned d = 0; d < XR_MAX_DIES; d++) {
++        for (unsigned i = 0; i < s->die[d].nr_channels; i++) {
++            xr_tx_kick(&s->die[d].uart[i]);
++        }
++    }
++    return 0;
++}
++
++static const VMStateDescription vmstate_xr17v35x = {
++    .name = "xr17v35x",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load = xr17v35x_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(parent_obj, XR17V35xState),
++        VMSTATE_STRUCT_ARRAY(die, XR17V35xState, XR_MAX_DIES, 1,
++                             vmstate_xr17v35x_die, XR17V35xDie),
++        VMSTATE_BOOL(irq_level, XR17V35xState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++#define XR_CHARDEV(n) \
++    DEFINE_PROP_CHR("chardev" #n, XR17V35xState, \
++                    die[((n) - 1) / XR_CHANNELS_PER_DIE] \
++                    .uart[((n) - 1) % XR_CHANNELS_PER_DIE].chr)
++
++static Property xr17v35x_properties[] = {
++    XR_CHARDEV(1), XR_CHARDEV(2), XR_CHARDEV(3), XR_CHARDEV(4),
++    XR_CHARDEV(5), XR_CHARDEV(6), XR_CHARDEV(7), XR_CHARDEV(8),
++    XR_CHARDEV(9), XR_CHARDEV(10), XR_CHARDEV(11), XR_CHARDEV(12),
++    XR_CHARDEV(13), XR_CHARDEV(14), XR_CHARDEV(15), XR_CHARDEV(16),
++    DEFINE_PROP_ON_OFF_AUTO("msi", XR17V35xState, msi, ON_OFF_AUTO_AUTO),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void xr17v35x_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *pc = PCI_DEVICE_CLASS(klass);
++
++    pc->realize = xr17v35x_realize;
++    pc->exit = xr17v35x_exit;
++    pc->config_write = xr17v35x_write_config;
++    pc->vendor_id = PCI_VENDOR_ID_EXAR;
++    pc->revision = 3;
++    pc->class_id = PCI_CLASS_COMMUNICATION_SERIAL;
++    dc->vmsd = &vmstate_xr17v35x;
++    device_class_set_props(dc, xr17v35x_properties);
++    device_class_set_legacy_reset(dc, xr17v35x_reset);
++    set_bit(DEVICE_CATEGORY_INPUT, dc->categories);
++}
++
++typedef struct XR17V35xVariant {
++    const char *desc;
++    uint16_t device_id;
++    unsigned slave_channels;
++    uint8_t slave_dvid;
++} XR17V35xVariant;
++
++static const XR17V35xVariant xr17v358_variant = {
++    "Exar XR17V358 8-port PCIe UART", 0x0358, 0, 0,
++};
++
++static const XR17V35xVariant xr17v4358_variant = {
++    "Exar XR17V358 with XR17V354, 12-port PCIe UART", 0x4358, 4, 0x84,
++};
++
++static const XR17V35xVariant xr17v8358_variant = {
++    "Exar XR17V358 with XR17V358, 16-port PCIe UART", 0x8358, 8, 0x88,
++};
++
++static void xr17v35x_variant_class_init(ObjectClass *klass, void *data)
++{
++    const XR17V35xVariant *v = data;
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *pc = PCI_DEVICE_CLASS(klass);
++    XR17V35xClass *xc = XR17V35X_CLASS(klass);
++
++    pc->device_id = v->device_id;
++    xc->slave_channels = v->slave_channels;
++    xc->slave_dvid = v->slave_dvid;
++    dc->desc = v->desc;
++}
++
++static const TypeInfo xr17v35x_types[] = {
++    {
++        .name = TYPE_XR17V35X,
++        .parent = TYPE_PCI_DEVICE,
++        .instance_size = sizeof(XR17V35xState),
++        .class_size = sizeof(XR17V35xClass),
++        .class_init = xr17v35x_class_init,
++        .abstract = true,
++        .interfaces = (InterfaceInfo[]) {
++            { INTERFACE_PCIE_DEVICE },
++            { }
++        },
++    }, {
++        .name = "xr17v358",
++        .parent = TYPE_XR17V35X,
++        .class_init = xr17v35x_variant_class_init,
++        .class_data = (void *)&xr17v358_variant,
++    }, {
++        .name = "xr17v4358",
++        .parent = TYPE_XR17V35X,
++        .class_init = xr17v35x_variant_class_init,
++        .class_data = (void *)&xr17v4358_variant,
++    }, {
++        .name = "xr17v8358",
++        .parent = TYPE_XR17V35X,
++        .class_init = xr17v35x_variant_class_init,
++        .class_data = (void *)&xr17v8358_variant,
++    },
++};
++
++DEFINE_TYPES(xr17v35x_types)
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index bd41c9da5..188f4021e 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -73,6 +73,7 @@ qtests_i386 = \
+   (config_all_devices.has_key('CONFIG_HDA') ? ['intel-hda-test'] : []) +                    \
+   (config_all_devices.has_key('CONFIG_I82801B11') ? ['i82801b11-test'] : []) +             \
+   (config_all_devices.has_key('CONFIG_IOH3420') ? ['ioh3420-test'] : []) +                  \
++  (config_all_devices.has_key('CONFIG_XR17V35X') ? ['xr17v35x-test'] : []) +              \
+   (config_all_devices.has_key('CONFIG_LPC_ICH9') ? ['lpc-ich9-test'] : []) +              \
+   (config_all_devices.has_key('CONFIG_MC146818RTC') ? ['rtc-test'] : []) +                  \
+   (config_all_devices.has_key('CONFIG_USB_UHCI') ? ['usb-hcd-uhci-test'] : []) +            \
+diff --git a/tests/qtest/xr17v35x-test.c b/tests/qtest/xr17v35x-test.c
+new file mode 100644
+index 000000000..a445558d9
+--- /dev/null
++++ b/tests/qtest/xr17v35x-test.c
+@@ -0,0 +1,348 @@
++/*
++ * QTest testcase for the Exar XR17V35x PCIe multi-port UARTs
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "libqos/pci.h"
++#include "libqos/pci-pc.h"
++#include "hw/pci/pci_regs.h"
++
++#define CH(n)       ((n) * 0x400)
++#define RHR         0x00
++#define IER         0x01
++#define ISR         0x02
++#define FCR         0x02
++#define LCR         0x03
++#define MCR         0x04
++#define LSR         0x05
++#define MSR         0x06
++#define SPR         0x07
++#define FCTR        0x08
++#define EFR         0x09
++#define TXCNT       0x0a
++#define RXCNT       0x0b
++#define RXTRG       0x0b
++#define INT0        0x80
++#define INT1        0x81
++#define MODE8X      0x88
++#define DREV        0x8c
++#define DVID        0x8d
++#define MPIOSEL_LO  0x93
++#define FIFO        0x100
++#define FIFO_LSR    0x200
++
++typedef struct {
++    QTestState *qts;
++    QPCIBus *bus;
++    QPCIDevice *dev;
++    QPCIBar bar;
++} Card;
++
++static void card_start(Card *c, const char *extra)
++{
++    c->qts = qtest_initf("-machine q35 -device xr17v8358,addr=04.0%s", extra);
++    c->bus = qpci_new_pc(c->qts, NULL);
++    c->dev = qpci_device_find(c->bus, QPCI_DEVFN(4, 0));
++    g_assert(c->dev);
++    qpci_device_enable(c->dev);
++    c->bar = qpci_iomap(c->dev, 0, NULL);
++}
++
++static void card_stop(Card *c)
++{
++    g_free(c->dev);
++    qpci_free_pc(c->bus);
++    qtest_quit(c->qts);
++}
++
++static uint8_t rd(Card *c, uint64_t off)
++{
++    return qpci_io_readb(c->dev, c->bar, off);
++}
++
++static void wr(Card *c, uint64_t off, uint8_t val)
++{
++    qpci_io_writeb(c->dev, c->bar, off, val);
++}
++
++static void test_pci_config(void)
++{
++    Card c;
++    uint8_t cap;
++
++    card_start(&c, "");
++    g_assert_cmphex(qpci_config_readw(c.dev, PCI_VENDOR_ID), ==, 0x13a8);
++    g_assert_cmphex(qpci_config_readw(c.dev, PCI_DEVICE_ID), ==, 0x8358);
++    g_assert_cmphex(qpci_config_readb(c.dev, PCI_REVISION_ID), ==, 0x03);
++    g_assert_cmphex(qpci_config_readb(c.dev, PCI_CLASS_PROG), ==, 0x02);
++    g_assert_cmphex(qpci_config_readw(c.dev, PCI_CLASS_DEVICE), ==, 0x0700);
++    g_assert_cmphex(qpci_config_readw(c.dev, PCI_SUBSYSTEM_VENDOR_ID), ==, 0);
++    g_assert_cmphex(qpci_config_readw(c.dev, PCI_SUBSYSTEM_ID), ==, 0);
++    g_assert_cmphex(qpci_config_readb(c.dev, PCI_INTERRUPT_PIN), ==, 1);
++
++    /* MSI at 0x50, then power management at 0x78, then PCIe at 0x80 */
++    cap = qpci_config_readb(c.dev, PCI_CAPABILITY_LIST);
++    g_assert_cmphex(cap, ==, 0x50);
++    g_assert_cmphex(qpci_config_readb(c.dev, cap), ==, PCI_CAP_ID_MSI);
++    cap = qpci_config_readb(c.dev, cap + PCI_CAP_LIST_NEXT);
++    g_assert_cmphex(cap, ==, 0x78);
++    g_assert_cmphex(qpci_config_readb(c.dev, cap), ==, PCI_CAP_ID_PM);
++    cap = qpci_config_readb(c.dev, cap + PCI_CAP_LIST_NEXT);
++    g_assert_cmphex(cap, ==, 0x80);
++    g_assert_cmphex(qpci_config_readb(c.dev, cap), ==, PCI_CAP_ID_EXP);
++    card_stop(&c);
++}
++
++static void test_config_registers(void)
++{
++    Card c;
++
++    card_start(&c, "");
++    /* The device configuration registers are mirrored in every channel. */
++    for (int ch = 0; ch < 16; ch++) {
++        g_assert_cmphex(rd(&c, CH(ch) + DVID), ==, 0x88);
++        g_assert_cmphex(rd(&c, CH(ch) + DREV), ==, 0x03);
++        g_assert_cmphex(rd(&c, CH(ch) + SPR), ==, 0xff);
++    }
++    g_assert_cmphex(rd(&c, MPIOSEL_LO), ==, 0xff);
++
++    /* A channel only controls its own bit at 0x88-0x8b. */
++    wr(&c, CH(3) + MODE8X, 0xff);
++    g_assert_cmphex(rd(&c, CH(0) + MODE8X), ==, 0x08);
++    wr(&c, CH(0) + MODE8X, 0xff);
++    g_assert_cmphex(rd(&c, CH(5) + MODE8X), ==, 0x09);
++    /* The expansion device has its own configuration registers. */
++    g_assert_cmphex(rd(&c, CH(8) + MODE8X), ==, 0x00);
++
++    /* DLL, DLM and DLD appear with LCR[7]; DLL resets to 1. */
++    wr(&c, LCR, 0x80);
++    g_assert_cmphex(rd(&c, RHR), ==, 0x01);
++    g_assert_cmphex(rd(&c, IER), ==, 0x00);
++    wr(&c, ISR, 0x0d);
++    g_assert_cmphex(rd(&c, ISR), ==, 0x0d);
++    wr(&c, LCR, 0x03);
++    g_assert_cmphex(rd(&c, ISR), ==, 0x01);
++    card_stop(&c);
++}
++
++static void test_loopback(void)
++{
++    Card c;
++    const uint64_t ch = CH(9);
++    uint32_t word;
++
++    card_start(&c, "");
++    wr(&c, ch + EFR, 0x10);
++    wr(&c, ch + FCTR, 0xc0);            /* trigger table D */
++    wr(&c, ch + RXTRG, 100);
++    wr(&c, ch + FCR, 0x07);
++    wr(&c, ch + MCR, 0x10);             /* loopback */
++    wr(&c, ch + IER, 0x01);
++
++    for (int i = 0; i < 99; i++) {
++        wr(&c, ch + RHR, i);
++    }
++    g_assert_cmpuint(rd(&c, ch + RXCNT), ==, 99);
++    g_assert_cmpuint(rd(&c, ch + TXCNT), ==, 0);
++    g_assert_cmphex(rd(&c, ch + LSR), ==, 0x61);
++    g_assert_cmphex(rd(&c, ch + ISR), ==, 0xc1);
++    g_assert_cmphex(rd(&c, CH(8) + INT0), ==, 0x00);
++
++    /* Reaching the trigger level raises the receive interrupt. */
++    wr(&c, ch + RHR, 99);
++    g_assert_cmphex(rd(&c, ch + ISR), ==, 0xc4);
++    g_assert_cmphex(rd(&c, CH(8) + INT0), ==, 0x02);
++    g_assert_cmphex(rd(&c, CH(8) + INT1), ==, 1 << 3);
++    g_assert_cmphex(rd(&c, INT0), ==, 0x00);
++
++    /* The FIFO window returns four characters per 32-bit read. */
++    word = qpci_io_readl(c.dev, c.bar, ch + FIFO);
++    g_assert_cmphex(word, ==, 0x03020100);
++    g_assert_cmpuint(rd(&c, ch + RXCNT), ==, 96);
++    g_assert_cmphex(rd(&c, ch + ISR), ==, 0xc1);
++
++    /* LSR and data pairs */
++    g_assert_cmphex(qpci_io_readw(c.dev, c.bar, ch + FIFO_LSR), ==, 0x0461);
++    for (int i = 5; i < 100; i++) {
++        g_assert_cmpuint(rd(&c, ch + RHR), ==, i);
++    }
++    g_assert_cmphex(rd(&c, ch + LSR), ==, 0x60);
++
++    /* In loopback, MSR reflects the modem control outputs. */
++    wr(&c, ch + MCR, 0x13);
++    g_assert_cmphex(rd(&c, ch + MSR) & 0xf0, ==, 0x30);
++    card_stop(&c);
++}
++
++static void test_rx_timeout(void)
++{
++    Card c;
++
++    card_start(&c, "");
++    wr(&c, FCR, 0xc7);                  /* RX trigger 14 */
++    wr(&c, MCR, 0x10);
++    wr(&c, IER, 0x01);
++    wr(&c, RHR, 'x');
++    g_assert_cmphex(rd(&c, ISR), ==, 0xc1);
++    qtest_clock_step(c.qts, 10 * 1000 * 1000);
++    g_assert_cmphex(rd(&c, ISR), ==, 0xcc);
++    g_assert_cmphex(rd(&c, INT0), ==, 0x01);
++    g_assert_cmphex(rd(&c, INT1), ==, 2);
++    g_assert_cmpuint(rd(&c, RHR), ==, 'x');
++    g_assert_cmphex(rd(&c, ISR), ==, 0xc1);
++    card_stop(&c);
++}
++
++static void test_chardev(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("xr17v35x-test-XXXXXX", NULL);
++    g_autofree char *path = g_build_filename(dir, "sock", NULL);
++    g_autofree char *extra = g_strdup_printf(
++        ",chardev16=c -chardev socket,id=c,path=%s", path);
++    int listener = qtest_socket_server(path);
++    const uint64_t ch = CH(15);
++    char buf[8] = {};
++    int fd;
++    Card c;
++
++    card_start(&c, extra);
++    fd = accept(listener, NULL, NULL);
++    g_assert_cmpint(fd, >=, 0);
++
++    /* A connected backend presents CTS, DSR and DCD. */
++    g_assert_cmphex(rd(&c, ch + MSR) & 0xf0, ==, 0xb0);
++
++    wr(&c, ch + FCR, 0x01);
++    for (const char *p = "hello"; *p; p++) {
++        wr(&c, ch + RHR, *p);
++    }
++    g_assert_cmpint(recv(fd, buf, 5, MSG_WAITALL), ==, 5);
++    g_assert_cmpstr(buf, ==, "hello");
++    g_assert_cmphex(rd(&c, ch + LSR), ==, 0x60);
++
++    g_assert_cmpint(send(fd, "world", 5, 0), ==, 5);
++    for (int i = 0; i < 1000 && rd(&c, ch + RXCNT) < 5; i++) {
++        g_usleep(1000);
++    }
++    g_assert_cmpuint(rd(&c, ch + RXCNT), ==, 5);
++    for (const char *p = "world"; *p; p++) {
++        g_assert_cmpuint(rd(&c, ch + RHR), ==, *p);
++    }
++
++    close(fd);
++    close(listener);
++    card_stop(&c);
++    unlink(path);
++    rmdir(dir);
++}
++
++static int connect_unix(const char *path)
++{
++    struct sockaddr_un addr = { .sun_family = AF_UNIX };
++    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
++
++    g_assert_cmpint(fd, >=, 0);
++    g_strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
++    g_assert_cmpint(connect(fd, (struct sockaddr *)&addr, sizeof(addr)), ==, 0);
++    return fd;
++}
++
++/* Wait for the modem inputs to become inputs; return them and the deltas. */
++static uint8_t await_msr(Card *c, uint64_t ch, uint8_t inputs)
++{
++    uint8_t msr = rd(c, ch + MSR);
++    uint8_t delta = msr & 0x0f;
++
++    for (int i = 0; i < 1000 && (msr & 0xf0) != inputs; i++) {
++        g_usleep(1000);
++        msr = rd(c, ch + MSR);
++        delta |= msr & 0x0f;
++    }
++    g_assert_cmphex(msr & 0xf0, ==, inputs);
++    return inputs | delta;
++}
++
++static void test_chardev_change(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("xr17v35x-test-XXXXXX", NULL);
++    g_autofree char *dial = g_build_filename(dir, "dial", NULL);
++    g_autofree char *listen = g_build_filename(dir, "listen", NULL);
++    g_autofree char *extra = g_strdup_printf(
++        ",chardev16=c -chardev socket,id=c,path=%s", dial);
++    int listener = qtest_socket_server(dial);
++    const uint64_t ch = CH(15);
++    char buf[8] = {};
++    int fd, peer;
++    Card c;
++
++    card_start(&c, extra);
++    fd = accept(listener, NULL, NULL);
++    g_assert_cmpint(fd, >=, 0);
++    wr(&c, ch + FCR, 0x01);
++    wr(&c, ch + IER, 0x08);             /* modem status interrupt */
++    g_assert_cmphex(rd(&c, ch + MSR) & 0xf0, ==, 0xb0);
++    g_assert_cmphex(rd(&c, ch + ISR), ==, 0xc1);
++
++    /* Moving the cable to a listening socket drops CTS, DSR and DCD. */
++    qtest_qmp_assert_success(c.qts,
++        "{'execute': 'chardev-change', 'arguments': {'id': 'c', 'backend': "
++        "{'type': 'socket', 'data': {'addr': {'type': 'unix', 'data': "
++        "{'path': %s}}, 'server': true, 'wait': false}}}}", listen);
++    g_assert_cmpint(recv(fd, buf, 1, 0), ==, 0);
++    close(fd);
++    g_assert_cmphex(rd(&c, ch + ISR), ==, 0xc0);
++    g_assert_cmphex(rd(&c, ch + MSR), ==, 0x0b);
++    g_assert_cmphex(rd(&c, ch + ISR), ==, 0xc1);
++
++    /* A peer connecting to the new backend raises them again. */
++    peer = connect_unix(listen);
++    g_assert_cmphex(await_msr(&c, ch, 0xb0), ==, 0xbb);
++    for (const char *p = "hi"; *p; p++) {
++        wr(&c, ch + RHR, *p);
++    }
++    g_assert_cmpint(recv(peer, buf, 2, MSG_WAITALL), ==, 2);
++    g_assert_cmpmem(buf, 2, "hi", 2);
++    g_assert_cmpint(send(peer, "ok", 2, 0), ==, 2);
++    for (int i = 0; i < 1000 && rd(&c, ch + RXCNT) < 2; i++) {
++        g_usleep(1000);
++    }
++    g_assert_cmpuint(rd(&c, ch + RHR), ==, 'o');
++    g_assert_cmpuint(rd(&c, ch + RHR), ==, 'k');
++
++    /* And back to dialling out, as a reconnecting client. */
++    qtest_qmp_assert_success(c.qts,
++        "{'execute': 'chardev-change', 'arguments': {'id': 'c', 'backend': "
++        "{'type': 'socket', 'data': {'addr': {'type': 'unix', 'data': "
++        "{'path': %s}}, 'server': false, 'reconnect-ms': 100}}}}", dial);
++    g_assert_cmpint(recv(peer, buf, 1, 0), ==, 0);
++    close(peer);
++    fd = accept(listener, NULL, NULL);
++    g_assert_cmpint(fd, >=, 0);
++    /* The deltas show that the inputs dropped in between. */
++    g_assert_cmphex(await_msr(&c, ch, 0xb0), ==, 0xbb);
++    wr(&c, ch + RHR, '!');
++    g_assert_cmpint(recv(fd, buf, 1, MSG_WAITALL), ==, 1);
++    g_assert_cmpint(buf[0], ==, '!');
++
++    close(fd);
++    close(listener);
++    card_stop(&c);
++    unlink(dial);
++    unlink(listen);
++    rmdir(dir);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/xr17v35x/pci-config", test_pci_config);
++    qtest_add_func("/xr17v35x/config-registers", test_config_registers);
++    qtest_add_func("/xr17v35x/loopback", test_loopback);
++    qtest_add_func("/xr17v35x/rx-timeout", test_rx_timeout);
++    qtest_add_func("/xr17v35x/chardev", test_chardev);
++    qtest_add_func("/xr17v35x/chardev-change", test_chardev_change);
++    return g_test_run();
++}
+-- 
+2.43.0
+

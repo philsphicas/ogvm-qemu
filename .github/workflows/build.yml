@@ -1,0 +1,88 @@
+name: build
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build
+        run: OGVM_QEMU_NICE=0 scripts/container-build.sh out
+      - name: Check the build reproduces the recorded hash
+        run: cd out && sha256sum -c ../expected.sha256
+      - name: Check it runs on clean distributions
+        run: scripts/check-portable.sh out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qemu
+          path: out/
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qemu
+          path: out
+      - name: Assets
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          id=$(scripts/build-id.sh)
+          mkdir assets
+          cp "out/ogvm-qemu-$id-linux-x86_64.tar.gz" out/build-manifest.txt assets/
+          cp out/toolchain.txt assets/toolchain-packages.txt
+          # Corresponding source: this repository, the upstream QEMU tarball
+          # (which includes the sources of the firmware in share/qemu) and the
+          # Ubuntu sources of the statically linked libraries.
+          git archive --format=tar.gz --prefix="ogvm-qemu-$TAG/" -o "assets/ogvm-qemu-$TAG-source.tar.gz" "$GITHUB_SHA"
+          version=$(awk -F= '$1 == "upstream_version" { print $2 }' qemu.meta)
+          sha=$(awk -F= '$1 == "upstream_sha256" { print $2 }' qemu.meta)
+          curl -fsSL --proto '=https' -o "assets/qemu-$version.tar.xz" "https://download.qemu.org/qemu-$version.tar.xz"
+          echo "$sha  assets/qemu-$version.tar.xz" | sha256sum -c
+          scripts/deps-source.sh out/build-manifest.txt "assets/ogvm-qemu-$TAG-deps-source.tar"
+          cd assets
+          sha256sum -- * | LC_ALL=C sort -k2 >SHA256SUMS
+          cat SHA256SUMS
+          # The published archive must be the one recorded in expected.sha256.
+          grep -F -f <(cut -d' ' -f3 ../expected.sha256) SHA256SUMS | diff - ../expected.sha256
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          id=$(scripts/build-id.sh)
+          {
+            echo "ogvm's QEMU, build $id, built from commit $GITHUB_SHA."
+            echo
+            echo "ogvm-qemu-$id-linux-x86_64.tar.gz holds qemu-system-x86_64 and qemu-system-arm"
+            echo "for x86_64 Linux with glibc 2.34 or later, with their firmware and data files."
+            echo "build-manifest.txt records its inputs and the SHA256 of every file."
+            echo
+            echo "Corresponding source (GPL-2.0): qemu-*.tar.xz (upstream QEMU, including the"
+            echo "firmware sources), ogvm-qemu-$TAG-source.tar.gz (patches and build scripts),"
+            echo "ogvm-qemu-$TAG-deps-source.tar (Ubuntu sources of the statically linked"
+            echo "libraries) and toolchain-packages.txt (the toolchain's package versions)."
+            echo
+            echo '```'
+            cat assets/SHA256SUMS
+            echo '```'
+          } >notes.md
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md assets/*

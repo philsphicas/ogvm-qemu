@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Phil Sphicas <46357247+philsphicas@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 13:35:02 -0800
+Subject: [PATCH 17/17] hw/pci-bridge: Let pcie-root-port present other vendor
+ and device IDs
+
+Add x-pci-vendor-id and x-pci-device-id to pcie-root-port. When nonzero,
+the port presents them instead of Red Hat's IDs. Guests whose device
+rules match a network interface by the IDs of any device above it can
+then be given the topology they expect: an emulated NIC behind a root
+port that carries the IDs of the board's real NIC.
+---
+ hw/pci-bridge/gen_pcie_root_port.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/hw/pci-bridge/gen_pcie_root_port.c b/hw/pci-bridge/gen_pcie_root_port.c
+index 784507c..ffbeef0 100644
+--- a/hw/pci-bridge/gen_pcie_root_port.c
++++ b/hw/pci-bridge/gen_pcie_root_port.c
+@@ -37,6 +37,10 @@ struct GenPCIERootPort {
+ 
+     bool migrate_msix;
+ 
++    /* vendor and device IDs to present instead of Red Hat's, if nonzero */
++    uint16_t vendor_id;
++    uint16_t device_id;
++
+     /* additional resources to reserve */
+     PCIResReserve res_reserve;
+ };
+@@ -87,6 +91,13 @@ static void gen_rp_realize(DeviceState *dev, Error **errp)
+         return;
+     }
+ 
++    if (grp->vendor_id) {
++        pci_config_set_vendor_id(d->config, grp->vendor_id);
++    }
++    if (grp->device_id) {
++        pci_config_set_device_id(d->config, grp->device_id);
++    }
++
+     /*
+      * reserving IO space led to worse issues in 6.1, when this hunk was
+      * introduced. (see commit: 211afe5c69b59). Keep this broken for 6.1
+@@ -145,6 +156,8 @@ static Property gen_rp_props[] = {
+                                 speed, PCIE_LINK_SPEED_16),
+     DEFINE_PROP_PCIE_LINK_WIDTH("x-width", PCIESlot,
+                                 width, PCIE_LINK_WIDTH_32),
++    DEFINE_PROP_UINT16("x-pci-vendor-id", GenPCIERootPort, vendor_id, 0),
++    DEFINE_PROP_UINT16("x-pci-device-id", GenPCIERootPort, device_id, 0),
+     DEFINE_PROP_END_OF_LIST()
+ };
+ 
+-- 
+2.43.0
+

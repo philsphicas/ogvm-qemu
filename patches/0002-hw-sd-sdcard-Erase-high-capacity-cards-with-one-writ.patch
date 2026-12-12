@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Phil Sphicas <46357247+philsphicas@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 17:20:23 -0800
+Subject: [PATCH 02/16] hw/sd/sdcard: Erase high capacity cards with one
+ write-zeroes request
+
+sd_erase() writes 0xff to every 512-byte block of the erase range, one
+synchronous blk_pwrite() at a time. Guests that discard large ranges
+(mkfs.ext4 on a multi-gigabyte partition, fstrim) issue erases covering
+millions of blocks, which then take minutes and fully allocate sparse or
+qcow2 backing images. The value written also contradicts the SCR, which
+advertises DATA_STAT_AFTER_ERASE = 0 (erased blocks read as zero).
+
+High capacity (SDHC/SDXC) cards have no write protect groups, so erase
+the whole range with a single blk_pwrite_zeroes(BDRV_REQ_MAY_UNMAP),
+which is fast and lets the backend deallocate. Standard capacity cards,
+which can have write-protected groups in the range, keep the per-block
+loop.
+---
+ hw/sd/sd.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index f9bd03f..4e9ff4c 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -1096,6 +1096,20 @@ static void sd_erase(SDState *sd)
+     sd->erase_end = INVALID_ADDRESS;
+     sd->csd[14] |= 0x40;
+ 
++    if (!sdsc) {
++        /*
++         * No write protect groups: erase the range in one request. The SCR
++         * advertises DATA_STAT_AFTER_ERASE = 0, so erased blocks read zero.
++         */
++        if (sd->blk &&
++            blk_pwrite_zeroes(sd->blk, erase_start + sd_bootpart_offset(sd),
++                              erase_end - erase_start + erase_len,
++                              BDRV_REQ_MAY_UNMAP) < 0) {
++            fprintf(stderr, "sd_erase: write error on host side\n");
++        }
++        return;
++    }
++
+     memset(sd->data, 0xff, erase_len);
+     for (erase_addr = erase_start; erase_addr <= erase_end;
+          erase_addr += erase_len) {
+-- 
+2.43.0
+

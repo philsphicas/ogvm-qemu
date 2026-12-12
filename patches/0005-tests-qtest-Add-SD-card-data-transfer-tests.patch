@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Phil Sphicas <46357247+philsphicas@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 17:34:44 -0800
+Subject: [PATCH 05/16] tests/qtest: Add SD card data transfer tests
+
+Test SD card multi-block reads that span several read-ahead windows,
+multi-block writes, read-ahead coherency with writes through the card and
+to the backing image between transfers, and that erasing a range of a
+high capacity card zeroes exactly that range. The tests drive an sd-card
+on a 4 GiB (sparse, so high capacity) raw image through the NPCM7xx SD
+host controller of the kudo-bmc machine, like npcm7xx_sdhci-test.
+---
+ tests/qtest/meson.build   |   1 +
+ tests/qtest/sdcard-test.c | 208 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 209 insertions(+)
+ create mode 100644 tests/qtest/sdcard-test.c
+
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 188f402..9508eef 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -205,6 +205,7 @@ qtests_npcm7xx = \
+    'npcm7xx_pwm-test',
+    'npcm7xx_rng-test',
+    'npcm7xx_sdhci-test',
++   'sdcard-test',
+    'npcm7xx_smbus-test',
+    'npcm7xx_timer-test',
+    'npcm7xx_watchdog_timer-test',
+diff --git a/tests/qtest/sdcard-test.c b/tests/qtest/sdcard-test.c
+new file mode 100644
+index 0000000..496276a
+--- /dev/null
++++ b/tests/qtest/sdcard-test.c
+@@ -0,0 +1,208 @@
++/*
++ * QTest testcase for SD card data transfers (bulk multi-block reads and
++ * writes, read-ahead coherency and high capacity erase), through the
++ * NPCM7xx SD host controller.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "qemu/bswap.h"
++#include "libqtest.h"
++#include "libqos/sdhci-cmd.h"
++
++#define MMC_BA          0xF0842000
++#define BLK             512
++/* Larger than 2 GiB so that the card is high capacity (block addressed). */
++#define IMAGE_SIZE      (4 * GiB)
++
++#define SDHC_CMD_ERASE_WR_BLK_START (32 << 8)
++#define SDHC_CMD_ERASE_WR_BLK_END   (33 << 8)
++#define SDHC_CMD_ERASE              (38 << 8)
++
++static char *img_path;
++
++static QTestState *setup_card(void)
++{
++    uint16_t rca;
++    QTestState *qts = qtest_initf(
++        "-machine kudo-bmc "
++        "-device sd-card,drive=drive0 "
++        "-drive id=drive0,if=none,file=%s,format=raw,auto-read-only=off",
++        img_path);
++
++    qtest_writew(qts, MMC_BA + SDHC_SWRST, SDHC_RESET_ALL);
++    qtest_writew(qts, MMC_BA + SDHC_CLKCON,
++                 SDHC_CLOCK_SDCLK_EN | SDHC_CLOCK_INT_STABLE |
++                 SDHC_CLOCK_INT_EN);
++    sdhci_cmd_regs(qts, MMC_BA, 0, 0, 0, 0, SDHC_APP_CMD);
++    sdhci_cmd_regs(qts, MMC_BA, 0, 0, 0x41200000, 0, (41 << 8));
++    sdhci_cmd_regs(qts, MMC_BA, 0, 0, 0, 0, SDHC_ALL_SEND_CID);
++    sdhci_cmd_regs(qts, MMC_BA, 0, 0, 0, 0,
++                   SDHC_SEND_RELATIVE_ADDR | SDHC_CMD_RESPONSE);
++    rca = qtest_readl(qts, MMC_BA + SDHC_RSPREG0) >> 16;
++    sdhci_cmd_regs(qts, MMC_BA, 0, 0, rca << 16, 0,
++                   SDHC_SELECT_DESELECT_CARD);
++    return qts;
++}
++
++static void fill(uint8_t *buf, size_t len, uint32_t seed)
++{
++    for (size_t i = 0; i < len; i++) {
++        seed = seed * 1103515245 + 12345;
++        buf[i] = seed >> 16;
++    }
++}
++
++static void host_pwrite(const void *buf, size_t len, uint64_t blk)
++{
++    int fd = open(img_path, O_WRONLY);
++
++    g_assert(fd >= 0);
++    g_assert_cmpint(pwrite(fd, buf, len, blk * BLK), ==, len);
++    close(fd);
++}
++
++static void host_pread(void *buf, size_t len, uint64_t blk)
++{
++    int fd = open(img_path, O_RDONLY);
++
++    g_assert(fd >= 0);
++    g_assert_cmpint(pread(fd, buf, len, blk * BLK), ==, len);
++    close(fd);
++}
++
++/* READ_MULTIPLE_BLOCK of @n blocks at @blk, by PIO, then STOP. */
++static void sd_read_blocks(QTestState *qts, uint32_t blk, int n, uint8_t *buf)
++{
++    sdhci_cmd_regs(qts, MMC_BA, BLK, n, blk,
++                   SDHC_TRNS_MULTI | SDHC_TRNS_READ | SDHC_TRNS_BLK_CNT_EN,
++                   SDHC_READ_MULTIPLE_BLOCK | SDHC_CMD_DATA_PRESENT);
++    for (size_t i = 0; i < (size_t)n * BLK; i += 4) {
++        stl_le_p(buf + i, qtest_readl(qts, MMC_BA + SDHC_BDATA));
++    }
++    sdhci_cmd_regs(qts, MMC_BA, 0, 0, 0,
++                   SDHC_TRNS_MULTI | SDHC_TRNS_READ | SDHC_TRNS_BLK_CNT_EN,
++                   SDHC_STOP_TRANSMISSION);
++}
++
++/* WRITE_MULTIPLE_BLOCK of @n blocks at @blk, by PIO, then STOP. */
++static void sd_write_blocks(QTestState *qts, uint32_t blk, int n,
++                            const uint8_t *buf)
++{
++    sdhci_cmd_regs(qts, MMC_BA, BLK, n, blk,
++                   SDHC_TRNS_MULTI | SDHC_TRNS_WRITE | SDHC_TRNS_BLK_CNT_EN,
++                   SDHC_WRITE_MULTIPLE_BLOCK | SDHC_CMD_DATA_PRESENT);
++    for (size_t i = 0; i < (size_t)n * BLK; i += 4) {
++        qtest_writel(qts, MMC_BA + SDHC_BDATA, ldl_le_p(buf + i));
++    }
++    sdhci_cmd_regs(qts, MMC_BA, 0, 0, 0,
++                   SDHC_TRNS_MULTI | SDHC_TRNS_WRITE | SDHC_TRNS_BLK_CNT_EN,
++                   SDHC_STOP_TRANSMISSION);
++}
++
++/* A long multi-block read crosses several read-ahead windows. */
++static void test_multiblock_read(void)
++{
++    const int n = 400;
++    g_autofree uint8_t *pattern = g_malloc(n * BLK);
++    g_autofree uint8_t *buf = g_malloc(n * BLK);
++    QTestState *qts;
++
++    fill(pattern, n * BLK, 1);
++    host_pwrite(pattern, n * BLK, 1000);
++    qts = setup_card();
++    sd_read_blocks(qts, 1000, n, buf);
++    g_assert(!memcmp(buf, pattern, n * BLK));
++    qtest_quit(qts);
++}
++
++static void test_multiblock_write(void)
++{
++    const int n = 64;
++    g_autofree uint8_t *pattern = g_malloc(n * BLK);
++    g_autofree uint8_t *buf = g_malloc(n * BLK);
++    QTestState *qts = setup_card();
++
++    fill(pattern, n * BLK, 2);
++    sd_write_blocks(qts, 5000, n, pattern);
++    qtest_quit(qts);
++    host_pread(buf, n * BLK, 5000);
++    g_assert(!memcmp(buf, pattern, n * BLK));
++}
++
++/* Writes through the card and to the image between transfers are seen. */
++static void test_readahead_coherent(void)
++{
++    enum { n = 16 };
++    uint8_t a[n * BLK], b[2 * BLK], c[BLK], buf[n * BLK];
++    QTestState *qts;
++
++    fill(a, sizeof(a), 3);
++    fill(b, sizeof(b), 4);
++    fill(c, sizeof(c), 5);
++    host_pwrite(a, sizeof(a), 2000);
++    qts = setup_card();
++
++    sd_read_blocks(qts, 2000, n, buf);
++    g_assert(!memcmp(buf, a, sizeof(a)));
++
++    sd_write_blocks(qts, 2004, 2, b);
++    memcpy(a + 4 * BLK, b, sizeof(b));
++    sd_read_blocks(qts, 2000, n, buf);
++    g_assert(!memcmp(buf, a, sizeof(a)));
++
++    host_pwrite(c, sizeof(c), 2010);
++    memcpy(a + 10 * BLK, c, sizeof(c));
++    sd_read_blocks(qts, 2000, n, buf);
++    g_assert(!memcmp(buf, a, sizeof(a)));
++    qtest_quit(qts);
++}
++
++/* Erasing a range of a high capacity card zeroes exactly that range. */
++static void test_erase(void)
++{
++    enum { n = 32 };
++    uint8_t pattern[n * BLK], buf[n * BLK], zero[8 * BLK] = { 0 };
++    QTestState *qts;
++
++    fill(pattern, sizeof(pattern), 6);
++    host_pwrite(pattern, sizeof(pattern), 3000);
++    qts = setup_card();
++    sdhci_cmd_regs(qts, MMC_BA, 0, 0, 3008, 0,
++                   SDHC_CMD_ERASE_WR_BLK_START | SDHC_CMD_RESPONSE);
++    sdhci_cmd_regs(qts, MMC_BA, 0, 0, 3015, 0,
++                   SDHC_CMD_ERASE_WR_BLK_END | SDHC_CMD_RESPONSE);
++    sdhci_cmd_regs(qts, MMC_BA, 0, 0, 0, 0,
++                   SDHC_CMD_ERASE | SDHC_CMD_RESPONSE);
++    qtest_quit(qts);
++
++    host_pread(buf, sizeof(buf), 3000);
++    g_assert(!memcmp(buf, pattern, 8 * BLK));
++    g_assert(!memcmp(buf + 8 * BLK, zero, 8 * BLK));
++    g_assert(!memcmp(buf + 16 * BLK, pattern + 16 * BLK, 16 * BLK));
++}
++
++int main(int argc, char **argv)
++{
++    GError *error = NULL;
++    int fd, ret;
++
++    g_test_init(&argc, &argv, NULL);
++
++    fd = g_file_open_tmp("sdcard_XXXXXX", &img_path, &error);
++    g_assert_no_error(error);
++    g_assert_cmpint(ftruncate(fd, IMAGE_SIZE), ==, 0);
++    close(fd);
++
++    qtest_add_func("sdcard/multiblock_read", test_multiblock_read);
++    qtest_add_func("sdcard/multiblock_write", test_multiblock_write);
++    qtest_add_func("sdcard/readahead_coherent", test_readahead_coherent);
++    qtest_add_func("sdcard/erase", test_erase);
++    ret = g_test_run();
++
++    unlink(img_path);
++    g_free(img_path);
++    return ret;
++}
+-- 
+2.43.0
+

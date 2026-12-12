@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Phil Sphicas <46357247+philsphicas@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 17:43:04 -0800
+Subject: [PATCH 10/16] hw/sd/sdcard: Flush the backend shortly after writes
+
+SD and MMC cards have no cache flush command, so nothing ever flushes an
+SD card's block backend: whatever the guest writes, including image
+metadata such as qcow2 cluster allocations, only reaches stable storage
+when QEMU exits cleanly. If QEMU is killed or the host crashes, guest data
+the guest considers written (it even used fsync) is lost; with a qcow2
+overlay the affected blocks then read back from the backing image.
+
+Flush the backend one second (realtime) after the last write or erase.
+
+Tested by writing 4 MiB with dd conv=fsync in a guest, killing QEMU with
+SIGKILL three seconds later and reading the data back: before this
+change it read as the backing image's contents, after it the data is
+there.
+---
+ hw/sd/sd.c | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 9b60462..47319f3 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -185,6 +185,8 @@ struct SDState {
+     qemu_irq readonly_cb;
+     qemu_irq inserted_cb;
+     QEMUTimer *ocr_power_timer;
++    /* Flushes the backend shortly after writes; see sd_blk_written(). */
++    QEMUTimer *flush_timer;
+     bool enable;
+     uint8_t dat_lines;
+     bool cmd_line;
+@@ -1092,8 +1094,32 @@ static void sd_blk_read_multi(SDState *sd, uint64_t addr, uint32_t len)
+     memcpy(sd->data, sd->ra_buf, len);
+ }
+ 
++/*
++ * SD and MMC cards have no cache flush command, so nothing would ever
++ * flush the backend: data and image metadata (e.g. qcow2 cluster
++ * allocations) written by the guest only reach the disk when QEMU exits
++ * cleanly. Flush the backend shortly after the guest stops writing.
++ */
++#define SD_FLUSH_DELAY_MS 1000
++
++static void sd_flush_timer_cb(void *opaque)
++{
++    SDState *sd = opaque;
++
++    if (sd->blk && blk_flush(sd->blk) < 0) {
++        fprintf(stderr, "sd: flush error on host side\n");
++    }
++}
++
++static void sd_blk_written(SDState *sd)
++{
++    timer_mod(sd->flush_timer,
++              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + SD_FLUSH_DELAY_MS);
++}
++
+ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
+ {
++    sd_blk_written(sd);
+     sd->ra_len = 0;
+     trace_sdcard_write_block(addr, len);
+     addr += sd_bootpart_offset(sd);
+@@ -1138,6 +1164,7 @@ static void sd_erase(SDState *sd)
+     sd->erase_end = INVALID_ADDRESS;
+     sd->csd[14] |= 0x40;
+     sd->ra_len = 0;
++    sd_blk_written(sd);
+ 
+     if (!sdsc) {
+         /*
+@@ -2857,6 +2884,7 @@ static void sd_instance_init(Object *obj)
+     sd->last_cmd_name = "UNSET";
+     sd->enable = true;
+     sd->ocr_power_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sd_ocr_powerup, sd);
++    sd->flush_timer = timer_new_ms(QEMU_CLOCK_REALTIME, sd_flush_timer_cb, sd);
+ }
+ 
+ static void sd_instance_finalize(Object *obj)
+@@ -2864,6 +2892,7 @@ static void sd_instance_finalize(Object *obj)
+     SDState *sd = SDMMC_COMMON(obj);
+ 
+     timer_free(sd->ocr_power_timer);
++    timer_free(sd->flush_timer);
+ }
+ 
+ static void sd_realize(DeviceState *dev, Error **errp)
+-- 
+2.43.0
+

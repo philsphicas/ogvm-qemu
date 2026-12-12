@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Phil Sphicas <46357247+philsphicas@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 17:20:49 -0800
+Subject: [PATCH 04/16] hw/sd/sdcard: Read ahead for READ_MULTIPLE_BLOCK
+
+READ_MULTIPLE_BLOCK loads the card's data buffer one 512-byte block at a
+time, each with a synchronous blk_pread(). Sequential reads of large
+files therefore cost one host read (and its block layer overhead) per
+block.
+
+Read up to 64 KiB ahead into a buffer, bounded by the rest of a CMD23
+pre-defined block count when the host set one, and serve the following
+blocks of the transfer from it. Any write, erase or card reset drops the
+buffer, so the card never returns stale data. Single block reads are
+unchanged.
+
+With the previous patch, reading 300 MB through an SDHCI controller in a
+TCG guest went from 76 s to 25 s.
+---
+ hw/sd/sd.c | 46 +++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index d5f1d17..9b60462 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -177,6 +177,11 @@ struct SDState {
+     uint32_t data_offset;
+     size_t data_size;
+     uint8_t data[512];
++    /* READ_MULTIPLE_BLOCK read-ahead; see sd_blk_read_multi() */
++#define SD_READAHEAD_MAX (64 * KiB)
++    uint8_t ra_buf[SD_READAHEAD_MAX];
++    uint64_t ra_addr;
++    uint32_t ra_len;
+     qemu_irq readonly_cb;
+     qemu_irq inserted_cb;
+     QEMUTimer *ocr_power_timer;
+@@ -828,6 +833,7 @@ static void sd_reset(DeviceState *dev)
+     uint64_t sect;
+ 
+     trace_sdcard_reset();
++    sd->ra_len = 0;
+     if (sd->blk) {
+         blk_get_geometry(sd->blk, &sect);
+     } else {
+@@ -1051,8 +1057,44 @@ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+     }
+ }
+ 
++/*
++ * READ_MULTIPLE_BLOCK reads blocks in order, one at a time; read ahead so
++ * that a transfer costs one host read per SD_READAHEAD_MAX instead of one
++ * per block. The window is the rest of a CMD23 pre-defined block count when
++ * there is one. It only lives within one transfer (CMD18 drops it), so
++ * changes to the backing image between transfers are seen; any write or
++ * erase drops it as well.
++ */
++static void sd_blk_read_multi(SDState *sd, uint64_t addr, uint32_t len)
++{
++    uint64_t abs = addr + sd_bootpart_offset(sd);
++    uint64_t want;
++
++    if (sd->ra_len && abs >= sd->ra_addr &&
++        abs + len <= sd->ra_addr + sd->ra_len) {
++        trace_sdcard_read_block(addr, len);
++        memcpy(sd->data, sd->ra_buf + (abs - sd->ra_addr), len);
++        return;
++    }
++    want = sd->multi_blk_cnt ? (uint64_t)sd->multi_blk_cnt * len :
++                               SD_READAHEAD_MAX;
++    want = MIN(MIN(want, SD_READAHEAD_MAX), sd->size - addr);
++    want = QEMU_ALIGN_DOWN(want, len);
++    if (!sd->blk || want <= len ||
++        blk_pread(sd->blk, abs, want, sd->ra_buf, 0) < 0) {
++        sd->ra_len = 0;
++        sd_blk_read(sd, addr, len);
++        return;
++    }
++    trace_sdcard_read_block(addr, len);
++    sd->ra_addr = abs;
++    sd->ra_len = want;
++    memcpy(sd->data, sd->ra_buf, len);
++}
++
+ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
+ {
++    sd->ra_len = 0;
+     trace_sdcard_write_block(addr, len);
+     addr += sd_bootpart_offset(sd);
+     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+@@ -1095,6 +1137,7 @@ static void sd_erase(SDState *sd)
+     sd->erase_start = INVALID_ADDRESS;
+     sd->erase_end = INVALID_ADDRESS;
+     sd->csd[14] |= 0x40;
++    sd->ra_len = 0;
+ 
+     if (!sdsc) {
+         /*
+@@ -2105,6 +2148,7 @@ static sd_rsp_type_t sd_normal_command(SDState *sd, SDRequest req)
+             sd->state = sd_sendingdata_state;
+             sd->data_start = addr;
+             sd->data_offset = 0;
++            sd->ra_len = 0;     /* read-ahead lives within one transfer */
+             return sd_r1;
+ 
+         default:
+@@ -2538,7 +2582,7 @@ uint8_t sd_read_byte(SDState *sd)
+                                   sd->data_start, io_len)) {
+                 return dummy_byte;
+             }
+-            sd_blk_read(sd, sd->data_start, io_len);
++            sd_blk_read_multi(sd, sd->data_start, io_len);
+         }
+         ret = sd->data[sd->data_offset ++];
+ 
+-- 
+2.43.0
+

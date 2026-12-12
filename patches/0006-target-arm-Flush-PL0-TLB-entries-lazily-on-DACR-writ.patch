@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Phil Sphicas <46357247+philsphicas@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 17:21:10 -0800
+Subject: [PATCH 06/16] target/arm: Flush PL0 TLB entries lazily on DACR writes
+
+The TLB does not record the domain of an entry, so dacr_write() flushes
+the whole TLB. Linux kernels built with CONFIG_CPU_SW_DOMAIN_PAN (the
+default for ARMv7 without LPAE) write DACR twice around every user
+access, so every copy_{to,from}_user() discards the TLB and the jump
+cache of the vCPU, including all user mappings of the current process.
+
+DACR can only be written at PL1 or above. Flush the privileged mmu
+indexes immediately, as before, but treat the PL0 indexes (E10_0, E30_0)
+lazily: record the DACR values they were filled under, and flush them
+only when a PL0 index is about to be used under different DACR values,
+that is when the hflags are rebuilt for PL0, or before an LDRT/STRT
+family access from PL1. Writes that do not change DACR no longer flush
+at all.
+
+A Linux 6.18 (SW PAN) guest on an emulated Cortex-A9 boots to login about
+15% faster.
+---
+ target/arm/cpu.h           | 13 +++++++++++++
+ target/arm/helper.c        | 23 ++++++++++++++++++++++-
+ target/arm/helper.h        |  1 +
+ target/arm/tcg/hflags.c    |  9 +++++++++
+ target/arm/tcg/translate.c |  4 ++++
+ 5 files changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+index 39ce5ae..3dec46f 100644
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -727,6 +727,13 @@ typedef struct CPUArchState {
+     /* Optional fault info across tlb lookup. */
+     ARMMMUFaultInfo *tlb_fi;
+ 
++    /*
++     * DACR values the AArch32 PL0 (E10_0, E30_0) TLB entries were filled
++     * under; see arm_dacr_user_tlb_sync().
++     */
++    uint32_t user_tlb_dacr_ns;
++    uint32_t user_tlb_dacr_s;
++
+     /* Fields up to this point are cleared by a CPU reset */
+     struct {} end_reset_fields;
+ 
+@@ -3319,6 +3326,12 @@ void arm_register_el_change_hook(ARMCPU *cpu, ARMELChangeHookFn *hook, void
+  */
+ void arm_rebuild_hflags(CPUARMState *env);
+ 
++/*
++ * Flush the AArch32 PL0 TLB entries if DACR has changed since they were
++ * filled. Call before anything uses a PL0 mmu index.
++ */
++void arm_dacr_user_tlb_sync(CPUARMState *env);
++
+ /**
+  * aa32_vfp_dreg:
+  * Return a pointer to the Dn register within env in 32-bit mode.
+diff --git a/target/arm/helper.c b/target/arm/helper.c
+index 6787018..81726e9 100644
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -403,8 +403,29 @@ static void dacr_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
+ {
+     ARMCPU *cpu = env_archcpu(env);
+ 
++    if (raw_read(env, ri) == value) {
++        return;
++    }
+     raw_write(env, ri, value);
+-    tlb_flush(CPU(cpu)); /* Flush TLB as domain not tracked in TLB */
++    /*
++     * Domains are not tracked in the TLB. DACR can only be written at PL1
++     * and above, so flush the privileged entries now; the PL0 entries are
++     * flushed lazily by arm_dacr_user_tlb_sync() before they are next used.
++     * Linux's CPU_SW_DOMAIN_PAN writes DACR around every user access.
++     */
++    tlb_flush_by_mmuidx(CPU(cpu), ~(ARMMMUIdxBit_E10_0 | ARMMMUIdxBit_E30_0) &
++                        ((1 << NB_MMU_MODES) - 1));
++}
++
++void arm_dacr_user_tlb_sync(CPUARMState *env)
++{
++    if (env->cp15.dacr_ns != env->user_tlb_dacr_ns ||
++        env->cp15.dacr_s != env->user_tlb_dacr_s) {
++        env->user_tlb_dacr_ns = env->cp15.dacr_ns;
++        env->user_tlb_dacr_s = env->cp15.dacr_s;
++        tlb_flush_by_mmuidx(env_cpu(env),
++                            ARMMMUIdxBit_E10_0 | ARMMMUIdxBit_E30_0);
++    }
+ }
+ 
+ static void fcse_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
+diff --git a/target/arm/helper.h b/target/arm/helper.h
+index 58919b6..831a088 100644
+--- a/target/arm/helper.h
++++ b/target/arm/helper.h
+@@ -101,6 +101,7 @@ DEF_HELPER_3(set_user_reg, void, env, i32, i32)
+ DEF_HELPER_FLAGS_1(rebuild_hflags_m32_newel, TCG_CALL_NO_RWG, void, env)
+ DEF_HELPER_FLAGS_2(rebuild_hflags_m32, TCG_CALL_NO_RWG, void, env, int)
+ DEF_HELPER_FLAGS_1(rebuild_hflags_a32_newel, TCG_CALL_NO_RWG, void, env)
++DEF_HELPER_FLAGS_1(dacr_user_tlb_sync, TCG_CALL_NO_RWG, void, env)
+ DEF_HELPER_FLAGS_2(rebuild_hflags_a32, TCG_CALL_NO_RWG, void, env, int)
+ DEF_HELPER_FLAGS_2(rebuild_hflags_a64, TCG_CALL_NO_RWG, void, env, int)
+ 
+diff --git a/target/arm/tcg/hflags.c b/target/arm/tcg/hflags.c
+index f03977b..a4b69b5 100644
+--- a/target/arm/tcg/hflags.c
++++ b/target/arm/tcg/hflags.c
+@@ -160,6 +160,10 @@ static CPUARMTBFlags rebuild_hflags_a32(CPUARMState *env, int fp_el,
+     int el = arm_current_el(env);
+     uint64_t sctlr = arm_sctlr(env, el);
+ 
++    if (mmu_idx == ARMMMUIdx_E10_0 || mmu_idx == ARMMMUIdx_E30_0) {
++        arm_dacr_user_tlb_sync(env);
++    }
++
+     if (aprofile_require_alignment(env, el, sctlr)) {
+         DP_TBFLAG_ANY(flags, ALIGN_MEM, 1);
+     }
+@@ -460,6 +464,11 @@ void HELPER(rebuild_hflags_a32_newel)(CPUARMState *env)
+     env->hflags = rebuild_hflags_a32(env, fp_el, mmu_idx);
+ }
+ 
++void HELPER(dacr_user_tlb_sync)(CPUARMState *env)
++{
++    arm_dacr_user_tlb_sync(env);
++}
++
+ void HELPER(rebuild_hflags_a32)(CPUARMState *env, int el)
+ {
+     int fp_el = fp_exception_el(env, el);
+diff --git a/target/arm/tcg/translate.c b/target/arm/tcg/translate.c
+index 72899c1..d6f2b48 100644
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -226,6 +226,10 @@ static inline int get_a32_user_mem_index(DisasContext *s)
+      *  if PL2, UNPREDICTABLE (we choose to implement as if PL0)
+      *  otherwise, access as if at PL0.
+      */
++    if (!s->user && !arm_dc_feature(s, ARM_FEATURE_M)) {
++        /* The PL0 TLB entries must match the current DACR. */
++        gen_helper_dacr_user_tlb_sync(tcg_env);
++    }
+     switch (s->mmu_idx) {
+     case ARMMMUIdx_E3:
+     case ARMMMUIdx_E30_0:
+-- 
+2.43.0
+
