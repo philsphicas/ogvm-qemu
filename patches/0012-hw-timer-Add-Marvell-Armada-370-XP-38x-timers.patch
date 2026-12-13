@@ -12,9 +12,9 @@ enabled, and flag events that are cleared by writing 0. The watchdog
 registers in the global block are storage only.
 ---
  hw/timer/Kconfig        |   4 +
- hw/timer/armada_timer.c | 380 ++++++++++++++++++++++++++++++++++++++++
+ hw/timer/armada_timer.c | 383 ++++++++++++++++++++++++++++++++++++++++
  hw/timer/meson.build    |   1 +
- 3 files changed, 385 insertions(+)
+ 3 files changed, 388 insertions(+)
  create mode 100644 hw/timer/armada_timer.c
 
 diff --git a/hw/timer/Kconfig b/hw/timer/Kconfig
@@ -31,10 +31,10 @@ index c96fd5d..e41f256 100644
 +    select PTIMER
 diff --git a/hw/timer/armada_timer.c b/hw/timer/armada_timer.c
 new file mode 100644
-index 0000000..f18482c
+index 0000000..141cf5a
 --- /dev/null
 +++ b/hw/timer/armada_timer.c
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,383 @@
 +/*
 + * Marvell Armada 370/XP/38x timers.
 + *
@@ -314,7 +314,7 @@ index 0000000..f18482c
 +    ArmadaTimerState *s = ARMADA_TIMER(dev);
 +
 +    armada_unit_reset(&s->global);
-+    for (int cpu = 0; cpu < s->num_cpu; cpu++) {
++    for (int cpu = 0; cpu < AT_MAX_CPUS; cpu++) {
 +        armada_unit_reset(&s->local[cpu]);
 +    }
 +    s->wdt[0] = s->wdt[1] = 0;
@@ -340,8 +340,11 @@ index 0000000..f18482c
 +    for (int i = 0; i < AT_GLOBAL_TIMERS; i++) {
 +        sysbus_init_irq(sbd, &s->global.ctr[i].irq);
 +    }
-+    for (int cpu = 0; cpu < s->num_cpu; cpu++) {
++    /* vmstate covers every CPU's unit; those of absent CPUs stay idle. */
++    for (int cpu = 0; cpu < AT_MAX_CPUS; cpu++) {
 +        armada_unit_init(s, &s->local[cpu], AT_LOCAL_TIMERS);
++    }
++    for (int cpu = 0; cpu < s->num_cpu; cpu++) {
 +        for (int i = 0; i < AT_LOCAL_TIMERS; i++) {
 +            sysbus_init_irq(sbd, &s->local[cpu].ctr[i].irq);
 +        }

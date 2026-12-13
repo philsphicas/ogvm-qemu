@@ -8,7 +8,10 @@ TCG PC Client Platform TPM Profile: a 4-byte header (bit 7 read, bits
 5:0 transfer length minus one, then the 24-bit address 0xD4xxxx)
 followed by the data bytes. The TIS register file and command handling
 come from tpm_tis_common.c, like tpm-tis-i2c. Wait states are never
-inserted: the last header byte always reads 0x01 (ready).
+inserted: the last header byte always reads 0x01 (ready). Addresses
+beyond the five TIS localities read as 0xff and ignore writes; the TIS
+core asserts that it is never given one. A register write cut short
+takes effect when the chip select is deasserted.
 
 Tested with Linux' tpm_tis_spi driver (st,st33htpm-spi) behind an Orion
 SPI controller, with swtpm: probe, TPM2_Startup, NV define/write/read
@@ -16,8 +19,8 @@ with platform authorization and PCR policies, PCR extend.
 ---
  hw/tpm/Kconfig       |   7 ++
  hw/tpm/meson.build   |   1 +
- hw/tpm/tpm_tis_spi.c | 179 +++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 187 insertions(+)
+ hw/tpm/tpm_tis_spi.c | 207 +++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 215 insertions(+)
  create mode 100644 hw/tpm/tpm_tis_spi.c
 
 diff --git a/hw/tpm/Kconfig b/hw/tpm/Kconfig
@@ -46,22 +49,24 @@ index 6968e60..31ea1d6 100644
 +system_ss.add(when: 'CONFIG_TPM_TIS_SPI', if_true: files('tpm_tis_spi.c'))
 diff --git a/hw/tpm/tpm_tis_spi.c b/hw/tpm/tpm_tis_spi.c
 new file mode 100644
-index 0000000..8d9a51b
+index 0000000..e5eab08
 --- /dev/null
 +++ b/hw/tpm/tpm_tis_spi.c
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,207 @@
 +/*
 + * TPM TIS over SPI (TCG PC Client Platform TPM Profile, SPI interface).
 + *
 + * Each transaction is a 4-byte header (bit 7: read, bits 5:0: length - 1,
 + * then a 24-bit address 0xD4xxxx) followed by the data bytes. Wait states
 + * are never inserted: the last header byte always returns 0x01. The TIS
-+ * register file and command processing come from tpm_tis_common.c.
++ * register file and command processing come from tpm_tis_common.c; bytes
++ * outside its five localities read as 0xff and writes to them are ignored.
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
 +
 +#include "qemu/osdep.h"
++#include "qemu/log.h"
 +#include "qapi/error.h"
 +#include "hw/qdev-properties.h"
 +#include "hw/ssi/ssi.h"
@@ -99,14 +104,34 @@ index 0000000..8d9a51b
 +           (reg >= TIS_REG_XFIFO && reg <= TIS_REG_XFIFO_END + 3);
 +}
 +
-+static int tpm_tis_spi_set_cs(SSIPeripheral *ss, bool select)
++/* Whether @addr is in one of the TIS localities (0xD40000-0xD44FFF). */
++static bool tis_spi_valid(TPMStateSPI *s, uint32_t addr)
++{
++    if (addr < (TPM_TIS_NUM_LOCALITIES << TPM_TIS_LOCALITY_SHIFT)) {
++        return true;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "tpm-tis-spi: %s of invalid address 0x%x\n",
++                  s->read ? "read" : "write", addr);
++    return false;
++}
++
++/* Register writes take effect with their last byte (at most four). */
++static void tis_spi_commit(TPMStateSPI *s, uint32_t size)
++{
++    if (tis_spi_valid(s, s->addr)) {
++        tpm_tis_write_data(&s->state, s->addr, s->wval, size);
++    }
++}
++
++/* @level is the electrical level of the (active low) chip select. */
++static int tpm_tis_spi_set_cs(SSIPeripheral *ss, bool level)
 +{
 +    TPMStateSPI *s = TPM_TIS_SPI(ss);
 +
-+    /* Commit a register write that was cut short. */
-+    if (!select && s->pos > 4 && !s->read && !tis_spi_is_fifo(s->addr) &&
-+        s->pos - 4 < s->len) {
-+        tpm_tis_write_data(&s->state, s->addr, s->wval, s->pos - 4);
++    /* On deselection, commit a register write that was cut short. */
++    if (level && s->pos > 4 && !s->read && !tis_spi_is_fifo(s->addr) &&
++        s->pos - 4 < MIN(s->len, 4)) {
++        tis_spi_commit(s, s->pos - 4);
 +    }
 +    s->pos = 0;
 +    return 0;
@@ -115,7 +140,7 @@ index 0000000..8d9a51b
 +static uint32_t tpm_tis_spi_transfer(SSIPeripheral *ss, uint32_t tx)
 +{
 +    TPMStateSPI *s = TPM_TIS_SPI(ss);
-+    uint32_t i;
++    uint32_t i, addr;
 +    uint8_t rx = 0xff;
 +
 +    if (s->pos < 4) {
@@ -138,19 +163,25 @@ index 0000000..8d9a51b
 +    }
 +    s->pos++;
 +
-+    if (tis_spi_is_fifo(s->addr)) {
-+        if (s->read) {
-+            rx = tpm_tis_read_data(&s->state, s->addr, 1);
-+        } else {
-+            tpm_tis_write_data(&s->state, s->addr, tx, 1);
++    if (!s->read && !tis_spi_is_fifo(s->addr)) {
++        if (i < 4) {
++            s->wval |= tx << (8 * i);
++            if (i + 1 == MIN(s->len, 4)) {
++                tis_spi_commit(s, MIN(s->len, 4));
++            }
 +        }
-+    } else if (s->read) {
-+        rx = tpm_tis_read_data(&s->state, s->addr + i, 1);
-+    } else if (i < 4) {
-+        s->wval |= tx << (8 * i);
-+        if (i + 1 == MIN(s->len, 4)) {
-+            tpm_tis_write_data(&s->state, s->addr, s->wval, MIN(s->len, 4));
-+        }
++        return rx;
++    }
++
++    /* FIFO transfers stay at their address; others advance. */
++    addr = tis_spi_is_fifo(s->addr) ? s->addr : s->addr + i;
++    if (!tis_spi_valid(s, addr)) {
++        return rx;
++    }
++    if (s->read) {
++        rx = tpm_tis_read_data(&s->state, addr, 1);
++    } else {
++        tpm_tis_write_data(&s->state, addr, tx, 1);
 +    }
 +    return rx;
 +}

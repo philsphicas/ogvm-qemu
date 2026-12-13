@@ -101,7 +101,7 @@ no helper or QEMU package at all.
 | `qemu.meta` | Upstream QEMU version and tarball SHA256. |
 | `patches/` | The patch series. |
 | `toolchain/Dockerfile` | The pinned toolchain: Ubuntu 22.04 by digest, packages from one dated `snapshot.ubuntu.com` snapshot. |
-| `scripts/build.sh` | Builds from the committed inputs. It runs inside the container without network. It patches, configures, builds, runs the XR17V35x and SD card qtests, and packages the archive. |
+| `scripts/build.sh` | Builds from the committed inputs. It runs inside the container without network. It patches, configures, builds, runs the qtests that the patches add (XR17V35x, SD card, DACR and `armada388`), and packages the archive. |
 | `scripts/container-build.sh` | Fetches and verifies the upstream tarball, then runs `build.sh` in the toolchain container. |
 | `scripts/build-id.sh` | Prints the build id. |
 | `scripts/check-portable.sh` | The clean-distribution check described above. |

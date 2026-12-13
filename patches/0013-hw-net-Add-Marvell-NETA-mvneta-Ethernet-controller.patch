@@ -8,15 +8,16 @@ management, as driven by Linux' mvneta: eight RX and eight TX descriptor
 rings with the occupied/non-occupied and pending/sent counters, per-CPU
 interrupt cause and mask registers with the PCPX2Q CPU map, Marvell
 header and FCS on receive, and IPv4 header and IPv4/IPv6 TCP/UDP
-checksum generation on transmit. The MAC reports a 1 Gbit/s full duplex
-link (use a fixed-link). Not modelled: the hardware buffer manager,
-address filtering, link state changes and frames larger than one RX
-buffer.
+checksum generation on transmit. Each TX queue assembles its own
+frames, as a queue can run out of pending descriptors part way through
+one. The MAC reports a 1 Gbit/s full duplex link (use a fixed-link). Not
+modelled: the hardware buffer manager, address filtering, link state
+changes and frames larger than one RX buffer.
 ---
  hw/net/Kconfig     |   3 +
  hw/net/meson.build |   1 +
- hw/net/mvneta.c    | 543 +++++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 547 insertions(+)
+ hw/net/mvneta.c    | 570 +++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 574 insertions(+)
  create mode 100644 hw/net/mvneta.c
 
 diff --git a/hw/net/Kconfig b/hw/net/Kconfig
@@ -41,10 +42,10 @@ index 00a9e9d..7740185 100644
 +system_ss.add(when: 'CONFIG_MVNETA', if_true: files('mvneta.c'))
 diff --git a/hw/net/mvneta.c b/hw/net/mvneta.c
 new file mode 100644
-index 0000000..1db30f6
+index 0000000..1cd8a56
 --- /dev/null
 +++ b/hw/net/mvneta.c
-@@ -0,0 +1,543 @@
+@@ -0,0 +1,570 @@
 +/*
 + * Marvell NETA (mvneta) Gigabit Ethernet controller, Armada 370/38x.
 + *
@@ -143,6 +144,13 @@ index 0000000..1db30f6
 +    uint32_t count_b;       /* RX: non-occupied, TX: sent */
 +} MvnetaQueue;
 +
++/* A frame being assembled from a TX queue's descriptors. */
++typedef struct MvnetaTxFrame {
++    uint8_t data[MVNETA_MAX_FRAME];
++    uint32_t len;
++    uint32_t cmd;           /* command of the frame's first descriptor */
++} MvnetaTxFrame;
++
 +struct MvnetaState {
 +    SysBusDevice parent_obj;
 +
@@ -159,9 +167,8 @@ index 0000000..1db30f6
 +    uint32_t txq_enabled;
 +    uint32_t new_mask[MVNETA_MAX_CPUS];
 +
-+    uint8_t frame[MVNETA_MAX_FRAME];
-+    uint32_t frame_len;
-+    uint32_t frame_cmd;     /* command of the frame's first descriptor */
++    /* A queue may stop part way through a frame: each has its own. */
++    MvnetaTxFrame txf[MVNETA_NQ];
 +};
 +
 +static int mvneta_cpu(MvnetaState *s)
@@ -251,6 +258,7 @@ index 0000000..1db30f6
 +static void mvneta_tx(MvnetaState *s, int q)
 +{
 +    MvnetaQueue *tq = &s->txq[q];
++    MvnetaTxFrame *f = &s->txf[q];
 +    uint32_t n = q_count(tq->size);
 +
 +    if (!(s->txq_enabled & BIT(q)) || !tq->base || !n) {
@@ -269,30 +277,29 @@ index 0000000..1db30f6
 +
 +        if (cmd & TXCMD_F_DESC) {
 +            /* Checksum and padding requests are in the first descriptor. */
-+            s->frame_len = 0;
-+            s->frame_cmd = cmd;
++            f->len = 0;
++            f->cmd = cmd;
 +        }
-+        if (s->frame_len + len <= sizeof(s->frame)) {
-+            dma_memory_read(&address_space_memory, buf,
-+                            s->frame + s->frame_len, len,
++        if (f->len + len <= sizeof(f->data)) {
++            dma_memory_read(&address_space_memory, buf, f->data + f->len, len,
 +                            MEMTXATTRS_UNSPECIFIED);
-+            s->frame_len += len;
++            f->len += len;
 +        } else {
-+            s->frame_len = sizeof(s->frame) + 1;    /* oversize: drop */
++            f->len = sizeof(f->data) + 1;           /* oversize: drop */
 +        }
-+        if ((cmd & TXCMD_L_DESC) && s->frame_len <= sizeof(s->frame)) {
-+            cmd = s->frame_cmd | (cmd & TXCMD_Z_PAD);
-+            if ((cmd & TXCMD_Z_PAD) && s->frame_len < ETH_ZLEN) {
-+                memset(s->frame + s->frame_len, 0, ETH_ZLEN - s->frame_len);
-+                s->frame_len = ETH_ZLEN;
++        if ((cmd & TXCMD_L_DESC) && f->len <= sizeof(f->data)) {
++            cmd = f->cmd | (cmd & TXCMD_Z_PAD);
++            if ((cmd & TXCMD_Z_PAD) && f->len < ETH_ZLEN) {
++                memset(f->data + f->len, 0, ETH_ZLEN - f->len);
++                f->len = ETH_ZLEN;
 +            }
 +            if (cmd & TXCMD_IP_CSUM) {
-+                mvneta_ip_csum(s->frame, s->frame_len, cmd);
++                mvneta_ip_csum(f->data, f->len, cmd);
 +            }
 +            if (!(cmd & TXCMD_L4_CSUM_NOT)) {
-+                mvneta_l4_csum(s->frame, s->frame_len, cmd);
++                mvneta_l4_csum(f->data, f->len, cmd);
 +            }
-+            qemu_send_packet(qemu_get_queue(s->nic), s->frame, s->frame_len);
++            qemu_send_packet(qemu_get_queue(s->nic), f->data, f->len);
 +        }
 +        tq->idx = (tq->idx + 1) % n;
 +        tq->count_a--;
@@ -419,6 +426,7 @@ index 0000000..1db30f6
 +    case TXQ_BASE(0) ... TXQ_BASE(MVNETA_NQ - 1):
 +        s->regs[addr / 4] = s->txq[q].base = val;
 +        mvneta_queue_reset(&s->txq[q]);
++        s->txf[q].len = 0;
 +        break;
 +    case TXQ_SIZE(0) ... TXQ_SIZE(MVNETA_NQ - 1):
 +        s->regs[addr / 4] = s->txq[q].size = val;
@@ -492,10 +500,10 @@ index 0000000..1db30f6
 +    for (int q = 0; q < MVNETA_NQ; q++) {
 +        memset(&s->rxq[q], 0, sizeof(s->rxq[q]));
 +        memset(&s->txq[q], 0, sizeof(s->txq[q]));
++        s->txf[q].len = 0;
 +    }
 +    s->rxq_enabled = s->txq_enabled = 0;
 +    memset(s->new_mask, 0, sizeof(s->new_mask));
-+    s->frame_len = 0;
 +    /* Like a bootloader would leave it: the driver reads the MAC from here. */
 +    s->regs[MAC_ADDR_HIGH / 4] = ldl_be_p(mac);
 +    s->regs[MAC_ADDR_LOW / 4] = lduw_be_p(mac + 4);
@@ -544,10 +552,31 @@ index 0000000..1db30f6
 +    }
 +};
 +
-+static const VMStateDescription vmstate_mvneta = {
-+    .name = TYPE_MVNETA,
++static int mvneta_txf_post_load(void *opaque, int version_id)
++{
++    MvnetaTxFrame *f = opaque;
++
++    /* Past the buffer: a dropped oversize frame. */
++    return f->len > sizeof(f->data) + 1 ? -EINVAL : 0;
++}
++
++static const VMStateDescription vmstate_mvneta_txf = {
++    .name = "mvneta-tx-frame",
 +    .version_id = 1,
 +    .minimum_version_id = 1,
++    .post_load = mvneta_txf_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(cmd, MvnetaTxFrame),
++        VMSTATE_UINT32(len, MvnetaTxFrame),
++        VMSTATE_UINT8_ARRAY(data, MvnetaTxFrame, MVNETA_MAX_FRAME),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_mvneta = {
++    .name = TYPE_MVNETA,
++    .version_id = 2,
++    .minimum_version_id = 2,
 +    .fields = (const VMStateField[]) {
 +        VMSTATE_UINT32_ARRAY(regs, MvnetaState, MVNETA_MMIO_SIZE / 4),
 +        VMSTATE_STRUCT_ARRAY(rxq, MvnetaState, MVNETA_NQ, 1,
@@ -557,9 +586,8 @@ index 0000000..1db30f6
 +        VMSTATE_UINT32(rxq_enabled, MvnetaState),
 +        VMSTATE_UINT32(txq_enabled, MvnetaState),
 +        VMSTATE_UINT32_ARRAY(new_mask, MvnetaState, MVNETA_MAX_CPUS),
-+        VMSTATE_UINT32(frame_cmd, MvnetaState),
-+        VMSTATE_UINT32(frame_len, MvnetaState),
-+        VMSTATE_UINT8_ARRAY(frame, MvnetaState, MVNETA_MAX_FRAME),
++        VMSTATE_STRUCT_ARRAY(txf, MvnetaState, MVNETA_NQ, 2,
++                             vmstate_mvneta_txf, MvnetaTxFrame),
 +        VMSTATE_END_OF_LIST()
 +    }
 +};

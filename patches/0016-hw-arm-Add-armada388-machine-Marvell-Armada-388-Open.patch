@@ -11,7 +11,8 @@ console server, enough to boot the device's unmodified, signed firmware
  - 1-2 Cortex-A9 (r4p1) with the A9 MPCore peripherals, PL310, SMP CPU
    release through the CPU reset and PMSU boot address registers
  - MPIC (per-CPU interrupts, PCIe MSI doorbells), Armada timers
- - DW 8250 UARTs, SDHCI with an SD card for the eMMC, xHCI
+ - DW 8250 UARTs (clocked from the 250 MHz TCLK), SDHCI with an SD
+   card for the eMMC, xHCI
  - Orion SPI with a TPM TIS over SPI (st33htpm) when tpm0 exists
  - three NETA controllers (net3, net4 and the switch uplink sw0)
  - MBus window decoding for the four PCIe ports; port 0 carries the
@@ -21,12 +22,18 @@ console server, enough to boot the device's unmodified, signed firmware
 
 Every other internal register is RAM-backed storage with a few reset
 values (sample-at-reset, clock gating, core divider).
+
+tests/qtest/armada388-test covers the TPM over SPI, the NETA TX queues
+and saving the machine's state.
 ---
- hw/arm/Kconfig     |  27 +++
- hw/arm/armada388.c | 488 +++++++++++++++++++++++++++++++++++++++++++++
- hw/arm/meson.build |   1 +
- 3 files changed, 516 insertions(+)
+ hw/arm/Kconfig               |  27 ++
+ hw/arm/armada388.c           | 490 +++++++++++++++++++++++++++++++++++
+ hw/arm/meson.build           |   1 +
+ tests/qtest/armada388-test.c | 230 ++++++++++++++++
+ tests/qtest/meson.build      |   3 +
+ 5 files changed, 751 insertions(+)
  create mode 100644 hw/arm/armada388.c
+ create mode 100644 tests/qtest/armada388-test.c
 
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
 index 1ecd75e..d83fefc 100644
@@ -72,10 +79,10 @@ index 1ecd75e..d83fefc 100644
 +    imply TPM_TIS_SPI
 diff --git a/hw/arm/armada388.c b/hw/arm/armada388.c
 new file mode 100644
-index 0000000..2b23020
+index 0000000..e7ecf1a
 --- /dev/null
 +++ b/hw/arm/armada388.c
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,490 @@
 +/*
 + * Minimal Marvell Armada 388 (Opengear CM8100) board model.
 + *
@@ -128,6 +135,7 @@ index 0000000..2b23020
 +#define A388_SPI0       (A388_REGS + 0x10600)
 +#define A388_SPI1       (A388_REGS + 0x10680)
 +#define A388_NUM_IRQ    192
++#define A388_TCLK       250000000
 +
 +/* Reset values for the RAM-backed register file (offsets in internal regs). */
 +static const struct {
@@ -438,10 +446,11 @@ index 0000000..2b23020
 +        }
 +    }
 +
-+    serial_mm_init(sysmem, A388_UART0, 2, irq[12], 115200, serial_hd(0),
-+                   DEVICE_LITTLE_ENDIAN);
-+    serial_mm_init(sysmem, A388_UART1, 2, irq[13], 115200, serial_hd(1),
-+                   DEVICE_LITTLE_ENDIAN);
++    /* The UARTs run from TCLK; the argument is the baud base. */
++    serial_mm_init(sysmem, A388_UART0, 2, irq[12], A388_TCLK / 16,
++                   serial_hd(0), DEVICE_LITTLE_ENDIAN);
++    serial_mm_init(sysmem, A388_UART1, 2, irq[13], A388_TCLK / 16,
++                   serial_hd(1), DEVICE_LITTLE_ENDIAN);
 +
 +    /* sdhci-pxav3: SD 3.0, 8-bit, ADMA2/SDMA, 3.3V and 1.8V. */
 +    dev = qdev_new(TYPE_SYSBUS_SDHCI);
@@ -573,6 +582,263 @@ index 490234b..577c0db 100644
  
  hw_arch += {'arm': arm_ss}
 +arm_ss.add(when: 'CONFIG_ARMADA388', if_true: files('armada388.c'))
+diff --git a/tests/qtest/armada388-test.c b/tests/qtest/armada388-test.c
+new file mode 100644
+index 0000000..89025b0
+--- /dev/null
++++ b/tests/qtest/armada388-test.c
+@@ -0,0 +1,230 @@
++/*
++ * QTest testcase for the armada388 machine: the TPM TIS over SPI behind the
++ * Orion SPI controller, NETA transmit queues, and saving the machine's state.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include <glib/gstdio.h>
++#include "qemu/bswap.h"
++#include "qemu/module.h"
++#include "qapi/qmp/qdict.h"
++#include "libqtest.h"
++#include "tpm-emu.h"
++
++#define SPI1            0xf1010680
++#define SPI_IF_CTRL     0x00
++#define SPI_DATA_OUT    0x08
++#define SPI_DATA_IN     0x0c
++
++#define TIS_ACCESS      0x0000
++#define TIS_INT_ENABLE  0x0008
++#define TIS_DID_VID     0x0f00
++
++#define NETA0           0xf1070000
++#define NETA_TXQ_CMD    0x2448
++#define NETA_TXQ_BASE(q)    (0x3c00 + 4 * (q))
++#define NETA_TXQ_SIZE(q)    (0x3c20 + 4 * (q))
++#define NETA_TXQ_UPDATE(q)  (0x3c60 + 4 * (q))
++#define TXD_L4_CSUM_NOT     (1u << 31)
++#define TXD_F_DESC          (1u << 21)
++#define TXD_L_DESC          (1u << 20)
++
++static uint8_t spi_xfer(QTestState *qts, uint8_t tx)
++{
++    qtest_writel(qts, SPI1 + SPI_DATA_OUT, tx);
++    return qtest_readl(qts, SPI1 + SPI_DATA_IN);
++}
++
++/* Select the TPM (chip select 0), and send a transaction header. */
++static void tpm_start(QTestState *qts, bool read, uint32_t addr, int len)
++{
++    qtest_writel(qts, SPI1 + SPI_IF_CTRL, 1);
++    spi_xfer(qts, (read ? 0x80 : 0) | (len - 1));
++    spi_xfer(qts, 0xd4);
++    spi_xfer(qts, addr >> 8);
++    g_assert_cmphex(spi_xfer(qts, addr), ==, 0x01);   /* no wait states */
++}
++
++static void tpm_end(QTestState *qts)
++{
++    qtest_writel(qts, SPI1 + SPI_IF_CTRL, 0);
++}
++
++static void tpm_read(QTestState *qts, uint32_t addr, uint8_t *buf, int len)
++{
++    tpm_start(qts, true, addr, len);
++    for (int i = 0; i < len; i++) {
++        buf[i] = spi_xfer(qts, 0);
++    }
++    tpm_end(qts);
++}
++
++static uint32_t tpm_readl(QTestState *qts, uint32_t addr)
++{
++    uint8_t buf[4];
++
++    tpm_read(qts, addr, buf, 4);
++    return ldl_le_p(buf);
++}
++
++/* A write of @len bytes, of which only the first @sent are clocked out. */
++static void tpm_write(QTestState *qts, uint32_t addr, const uint8_t *buf,
++                      int len, int sent)
++{
++    tpm_start(qts, false, addr, len);
++    for (int i = 0; i < sent; i++) {
++        spi_xfer(qts, buf[i]);
++    }
++    tpm_end(qts);
++}
++
++static void test_tpm_spi(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("armada388-test-XXXXXX", NULL);
++    g_autofree char *args = NULL;
++    TPMTestState test = { .tpm_version = TPM_VERSION_2_0 };
++    GThread *thread;
++    QTestState *qts;
++    uint8_t buf[64];
++    int i;
++
++    test.addr = g_new0(SocketAddress, 1);
++    test.addr->type = SOCKET_ADDRESS_TYPE_UNIX;
++    test.addr->u.q_unix.path = g_build_filename(dir, "sock", NULL);
++    g_mutex_init(&test.data_mutex);
++    g_cond_init(&test.data_cond);
++    thread = g_thread_new(NULL, tpm_emu_ctrl_thread, &test);
++    tpm_emu_test_wait_cond(&test);
++    args = g_strdup_printf(
++        "-machine armada388 -m 256M "
++        "-chardev socket,id=chr,path=%s -tpmdev emulator,id=tpm0,chardev=chr",
++        test.addr->u.q_unix.path);
++    qts = qtest_init(args);
++
++    g_assert_cmphex(tpm_readl(qts, TIS_DID_VID), ==, 0x00011014);
++
++    /* Addresses beyond locality 4 read as 0xff and ignore writes. */
++    tpm_read(qts, 0x5000, buf, 1);
++    g_assert_cmphex(buf[0], ==, 0xff);
++    tpm_read(qts, 0x4fe0, buf, sizeof(buf));
++    for (i = 32; i < sizeof(buf); i++) {
++        g_assert_cmphex(buf[i], ==, 0xff);
++    }
++    buf[0] = 0x02;
++    tpm_write(qts, 0x5000 + TIS_ACCESS, buf, 1, 1);
++    g_assert_cmphex(tpm_readl(qts, TIS_DID_VID), ==, 0x00011014);
++
++    /* A register write cut short takes effect when the TPM is deselected. */
++    buf[0] = 0x02;                                  /* request use */
++    tpm_write(qts, TIS_ACCESS, buf, 1, 1);
++    tpm_read(qts, TIS_ACCESS, buf, 1);
++    g_assert_cmphex(buf[0] & 0x20, ==, 0x20);       /* active locality */
++    buf[0] = 0x87;
++    buf[1] = 0x00;
++    tpm_write(qts, TIS_INT_ENABLE, buf, 4, 2);
++    g_assert_cmphex(tpm_readl(qts, TIS_INT_ENABLE), ==, 0x87);
++
++    qtest_quit(qts);
++    g_thread_join(thread);
++    g_unlink(test.addr->u.q_unix.path);
++    qapi_free_SocketAddress(test.addr);
++    g_rmdir(dir);
++}
++
++/* Queue a TX descriptor for @len bytes at @buf on queue @q. */
++static void neta_tx(QTestState *qts, int q, int idx, uint32_t cmd,
++                    uint64_t buf, uint16_t len)
++{
++    uint64_t desc = 0x100000 + 0x1000 * q + 32 * idx;
++
++    qtest_writel(qts, desc, cmd | TXD_L4_CSUM_NOT);
++    qtest_writew(qts, desc + 6, len);
++    qtest_writel(qts, desc + 8, buf);
++    qtest_writel(qts, NETA0 + NETA_TXQ_UPDATE(q), 1);
++}
++
++static void neta_recv(int fd, uint8_t *buf, uint32_t len)
++{
++    uint32_t n;
++
++    g_assert_cmpint(recv(fd, &n, 4, MSG_WAITALL), ==, 4);
++    g_assert_cmpuint(ntohl(n), ==, len);
++    g_assert_cmpint(recv(fd, buf, len, MSG_WAITALL), ==, len);
++}
++
++/* Queues stopping part way through a frame do not disturb each other. */
++static void test_neta_tx_queues(void)
++{
++    uint8_t a[64], b[64], buf[64];
++    QTestState *qts;
++    int sv[2];
++
++    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv), ==, 0);
++    qts = qtest_initf("-machine armada388 -m 256M "
++                      "-nic socket,fd=%d,model=mvneta",
++                      sv[1]);
++    for (int i = 0; i < 64; i++) {
++        a[i] = i;
++        b[i] = 0x80 + i;
++    }
++    qtest_memwrite(qts, 0x200000, a, sizeof(a));
++    qtest_memwrite(qts, 0x300000, b, sizeof(b));
++    for (int q = 0; q < 2; q++) {
++        qtest_writel(qts, NETA0 + NETA_TXQ_BASE(q), 0x100000 + 0x1000 * q);
++        qtest_writel(qts, NETA0 + NETA_TXQ_SIZE(q), 16);
++    }
++    qtest_writel(qts, NETA0 + NETA_TXQ_CMD, 0x03);
++
++    /* Queue 0 has the first half of a frame when queue 1 sends one. */
++    neta_tx(qts, 0, 0, TXD_F_DESC, 0x200000, 32);
++    neta_tx(qts, 1, 0, TXD_F_DESC | TXD_L_DESC, 0x300000, 64);
++    neta_tx(qts, 0, 1, TXD_L_DESC, 0x200020, 32);
++    neta_recv(sv[0], buf, 64);
++    g_assert_cmpmem(buf, 64, b, 64);
++    neta_recv(sv[0], buf, 64);
++    g_assert_cmpmem(buf, 64, a, 64);
++
++    qtest_quit(qts);
++    close(sv[0]);
++    close(sv[1]);
++}
++
++/* The state of every device, including idle per-CPU timers, can be saved. */
++static void test_savevm(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("armada388-test-XXXXXX", NULL);
++    g_autofree char *path = g_build_filename(dir, "state", NULL);
++    g_autofree char *uri = g_strdup_printf("file:%s", path);
++    QTestState *qts = qtest_init("-machine armada388 -m 256M -smp 1");
++    const char *status = NULL;
++    QDict *rsp = NULL;
++
++    qtest_qmp_assert_success(qts,
++        "{'execute': 'migrate', 'arguments': {'uri': %s}}", uri);
++    for (int i = 0; i < 10000; i++) {
++        qobject_unref(rsp);
++        rsp = qtest_qmp(qts, "{'execute': 'query-migrate'}");
++        status = qdict_get_try_str(qdict_get_qdict(rsp, "return"), "status");
++        if (!g_strcmp0(status, "completed") || !g_strcmp0(status, "failed")) {
++            break;
++        }
++        g_usleep(1000);
++    }
++    g_assert_cmpstr(status, ==, "completed");
++    qobject_unref(rsp);
++    qtest_quit(qts);
++    g_unlink(path);
++    g_rmdir(dir);
++}
++
++int main(int argc, char **argv)
++{
++    module_call_init(MODULE_INIT_QOM);
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/armada388/tpm-spi", test_tpm_spi);
++    qtest_add_func("/armada388/neta-tx-queues", test_neta_tx_queues);
++    qtest_add_func("/armada388/savevm", test_savevm);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 019cff0..42bbd3d 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -238,6 +238,8 @@ qtests_arm = \
+   (config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['hexloader-test'] : []) + \
+   (config_all_accel.has_key('CONFIG_TCG') and
+    config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['arm-dacr-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_ARMADA388') and
++   config_all_devices.has_key('CONFIG_TPM_TIS_SPI') ? ['armada388-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_TPM_TIS_I2C') ? ['tpm-tis-i2c-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_VEXPRESS') ? ['test-arm-mptimer'] : []) + \
+   (config_all_devices.has_key('CONFIG_MICROBIT') ? ['microbit-test'] : []) + \
+@@ -359,6 +361,7 @@ qtests = {
+   'tpm-tis-swtpm-test': [io, tpmemu_files, 'tpm-tis-util.c'],
+   'tpm-tis-test': [io, tpmemu_files, 'tpm-tis-util.c'],
+   'tpm-tis-i2c-test': [io, tpmemu_files, 'qtest_aspeed.c'],
++  'armada388-test': [io, tpmemu_files],
+   'tpm-tis-device-swtpm-test': [io, tpmemu_files, 'tpm-tis-util.c'],
+   'tpm-tis-device-test': [io, tpmemu_files, 'tpm-tis-util.c'],
+   'virtio-net-failover': files('migration-helpers.c'),
 -- 
 2.43.0
 

@@ -23,11 +23,18 @@ privileged entries as before and marks the domain volatile.
 
 This is exact: no privileged entry or translation block whose permissions
 depend on a changed domain survives a DACR write.
+
+tests/qtest/arm-dacr-test checks, with both short-descriptor table
+walkers (ARMv6/v7 on a Cortex-A15, ARMv5 on an ARM926), that revoking a
+domain makes accesses to its pages fault even after they were cached.
 ---
- target/arm/cpu.h    | 18 +++++++++++++++
- target/arm/helper.c | 55 +++++++++++++++++++++++++++++++++++++++------
- target/arm/ptw.c    |  7 ++++++
- 3 files changed, 73 insertions(+), 7 deletions(-)
+ target/arm/cpu.h            |  18 +++++
+ target/arm/helper.c         |  55 +++++++++++++--
+ target/arm/ptw.c            |  17 +++++
+ tests/qtest/arm-dacr-test.c | 130 ++++++++++++++++++++++++++++++++++++
+ tests/qtest/meson.build     |   2 +
+ 5 files changed, 215 insertions(+), 7 deletions(-)
+ create mode 100644 tests/qtest/arm-dacr-test.c
 
 diff --git a/target/arm/cpu.h b/target/arm/cpu.h
 index 3dec46f..f6971a8 100644
@@ -141,30 +148,196 @@ index 81726e9..7bcb136 100644
  
  void arm_dacr_user_tlb_sync(CPUARMState *env)
 diff --git a/target/arm/ptw.c b/target/arm/ptw.c
-index 64bb687..a7de056 100644
+index 64bb687..8245c3e 100644
 --- a/target/arm/ptw.c
 +++ b/target/arm/ptw.c
-@@ -1127,6 +1127,10 @@ static bool get_phys_addr_v5(CPUARMState *env, S1Translate *ptw,
+@@ -1010,6 +1010,17 @@ static int simple_ap_to_rw_prot(CPUARMState *env, ARMMMUIdx mmu_idx, int ap)
+     return simple_ap_to_rw_prot_is_user(ap, regime_is_user(env, mmu_idx));
+ }
+ 
++/*
++ * Whether a short-descriptor walk fills the privileged EL1&0 TLB entries
++ * (E10_1, E10_1_PAN) that dacr_write() tracks by domain.
++ * get_phys_addr_nogpc() has already replaced those indexes with their
++ * stage 1 counterparts.
++ */
++static bool dacr_tracks_fill(ARMMMUIdx mmu_idx)
++{
++    return mmu_idx == ARMMMUIdx_Stage1_E1 || mmu_idx == ARMMMUIdx_Stage1_E1_PAN;
++}
++
+ static bool get_phys_addr_v5(CPUARMState *env, S1Translate *ptw,
+                              uint32_t address, MMUAccessType access_type,
+                              GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
+@@ -1127,6 +1138,9 @@ static bool get_phys_addr_v5(CPUARMState *env, S1Translate *ptw,
          goto do_fault;
      }
      result->f.phys_addr = phys_addr;
-+    if (ptw->in_mmu_idx == ARMMMUIdx_E10_1 ||
-+        ptw->in_mmu_idx == ARMMMUIdx_E10_1_PAN) {
++    if (dacr_tracks_fill(ptw->in_mmu_idx)) {
 +        arm_dacr_note_fill(env, address, domain);
 +    }
      return false;
  do_fault:
      fi->domain = domain;
-@@ -1284,6 +1288,9 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
+@@ -1284,6 +1298,9 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
      result->f.attrs.space = out_space;
      result->f.attrs.secure = arm_space_is_secure(out_space);
      result->f.phys_addr = phys_addr;
-+    if (mmu_idx == ARMMMUIdx_E10_1 || mmu_idx == ARMMMUIdx_E10_1_PAN) {
++    if (dacr_tracks_fill(mmu_idx)) {
 +        arm_dacr_note_fill(env, address, domain);
 +    }
      return false;
  do_fault:
      fi->domain = domain;
+diff --git a/tests/qtest/arm-dacr-test.c b/tests/qtest/arm-dacr-test.c
+new file mode 100644
+index 0000000..304dbae
+--- /dev/null
++++ b/tests/qtest/arm-dacr-test.c
+@@ -0,0 +1,130 @@
++/*
++ * QTest testcase for DACR writes with AArch32 short-descriptor translation:
++ * revoking a domain must take effect for the privileged TLB entries filled
++ * under the old DACR value. Covers both table walkers, the ARMv6/v7 one
++ * (Cortex-A15) and the ARMv5 one (ARM926).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "libqtest.h"
++
++/*
++ * Runs in SVC mode, from 64 KiB into a 1 MiB aligned RAM base, entered with
++ * the MMU off. Maps 16 MiB of RAM flat in domain 0 and 0x80000000 in domain
++ * 1, then reads 0x80000000 with domain 1 a client, after revoking it, after
++ * granting it again and after revoking it again, counting the data aborts.
++ * Results at base + 0x100: aborts, last DFSR, 0x600d.
++ */
++static const uint32_t code[] = {
++    0xe3a09000, /*       mov   r9, #0                    aborts         */
++    0xe3a08000, /*       mov   r8, #0                    last DFSR      */
++    0xe1a0aa2f, /*       mov   r10, pc, lsr #20                         */
++    0xe1a0aa0a, /*       mov   r10, r10, lsl #20         RAM base       */
++    0xe28a0601, /*       add   r0, r10, #0x100000        table          */
++    0xe28a180f, /*       add   r1, r10, #0xf0000         VA 0xffff0000  */
++    0xe59f20c8, /*       ldr   r2, =0xe51ff004           ldr pc, [pc, #-4] */
++    0xe5812010, /*       str   r2, [r1, #0x10]           abort vector   */
++    0xe28f20b4, /*       add   r2, pc, #(dabt - . - 8)                  */
++    0xe5812014, /*       str   r2, [r1, #0x14]                          */
++    0xe38a1b03, /*       orr   r1, r10, #0xc00                          */
++    0xe3811002, /*       orr   r1, r1, #0x2              domain 0, RW   */
++    0xe080292a, /*       add   r2, r0, r10, lsr #18                     */
++    0xe3a03010, /*       mov   r3, #16                                  */
++    0xe4821004, /* 1:    str   r1, [r2], #4              flat RAM       */
++    0xe2811601, /*       add   r1, r1, #0x100000                        */
++    0xe2533001, /*       subs  r3, r3, #1                               */
++    0x1afffffb, /*       bne   1b                                       */
++    0xe38a1b03, /*       orr   r1, r10, #0xc00                          */
++    0xe3811002, /*       orr   r1, r1, #0x2                             */
++    0xe59f3094, /*       ldr   r3, =0x3ffc                              */
++    0xe7801003, /*       str   r1, [r0, r3]              0xfff00000     */
++    0xe28a1602, /*       add   r1, r10, #0x200000                       */
++    0xe3811b03, /*       orr   r1, r1, #0xc00                           */
++    0xe3811032, /*       orr   r1, r1, #0x32             domain 1, XN   */
++    0xe2802a02, /*       add   r2, r0, #0x2000                          */
++    0xe5821000, /*       str   r1, [r2]                  0x80000000     */
++    0xee020f10, /*       mcr   p15, 0, r0, c2, c0, 0     TTBR0          */
++    0xee080f17, /*       mcr   p15, 0, r0, c8, c7, 0     TLBIALL        */
++    0xe3a01005, /*       mov   r1, #0x5                  0, 1: client   */
++    0xee031f10, /*       mcr   p15, 0, r1, c3, c0, 0     DACR           */
++    0xee111f10, /*       mrc   p15, 0, r1, c1, c0, 0                    */
++    0xe3811a02, /*       orr   r1, r1, #0x2000           high vectors   */
++    0xe3811001, /*       orr   r1, r1, #0x1              MMU on         */
++    0xee011f10, /*       mcr   p15, 0, r1, c1, c0, 0     SCTLR          */
++    0xee070f95, /*       mcr   p15, 0, r0, c7, c5, 4     ISB            */
++    0xe3a04102, /*       mov   r4, #0x80000000                          */
++    0xe5945000, /*       ldr   r5, [r4]                  fills the TLB  */
++    0xe3a01001, /*       mov   r1, #0x1                  revoke 1       */
++    0xee031f10, /*       mcr   p15, 0, r1, c3, c0, 0                    */
++    0xee070f95, /*       mcr   p15, 0, r0, c7, c5, 4                    */
++    0xe5945000, /*       ldr   r5, [r4]                  abort          */
++    0xe3a01005, /*       mov   r1, #0x5                  grant 1 again  */
++    0xee031f10, /*       mcr   p15, 0, r1, c3, c0, 0                    */
++    0xee070f95, /*       mcr   p15, 0, r0, c7, c5, 4                    */
++    0xe5945000, /*       ldr   r5, [r4]                                 */
++    0xe3a01001, /*       mov   r1, #0x1                  revoke again   */
++    0xee031f10, /*       mcr   p15, 0, r1, c3, c0, 0                    */
++    0xee070f95, /*       mcr   p15, 0, r0, c7, c5, 4                    */
++    0xe5945000, /*       ldr   r5, [r4]                  abort          */
++    0xe58a9100, /*       str   r9, [r10, #0x100]                        */
++    0xe58a8104, /*       str   r8, [r10, #0x104]                        */
++    0xe59f1018, /*       ldr   r1, =0x600d                              */
++    0xe58a1108, /*       str   r1, [r10, #0x108]                        */
++    0xeafffffe, /* 2:    b     2b                                       */
++    0xee158f10, /* dabt: mrc   p15, 0, r8, c5, c0, 0     DFSR           */
++    0xe2899001, /*       add   r9, r9, #1                               */
++    0xe25ef004, /*       subs  pc, lr, #4                skip the load  */
++    0xe51ff004, 0x00003ffc, 0x0000600d,
++};
++
++typedef struct {
++    const char *args;
++    uint32_t ram;
++} DACRTest;
++
++static void test_dacr_revoke(const void *data)
++{
++    const DACRTest *t = data;
++    uint8_t buf[sizeof(code)];
++    QTestState *qts;
++    int i;
++
++    qts = qtest_initf("%s -accel tcg -S "
++                      "-device loader,addr=0x%x,cpu-num=0",
++                      t->args, t->ram + 0x10000);
++    for (i = 0; i < ARRAY_SIZE(code); i++) {
++        stl_le_p(buf + 4 * i, code[i]);
++    }
++    qtest_memwrite(qts, t->ram + 0x10000, buf, sizeof(buf));
++    qtest_qmp_assert_success(qts, "{'execute': 'cont'}");
++
++    for (i = 0; i < 10000 && qtest_readl(qts, t->ram + 0x108) != 0x600d; i++) {
++        g_usleep(1000);
++    }
++    g_assert_cmphex(qtest_readl(qts, t->ram + 0x108), ==, 0x600d);
++    /* Both reads with domain 1 revoked abort, with a section domain fault. */
++    g_assert_cmpuint(qtest_readl(qts, t->ram + 0x100), ==, 2);
++    g_assert_cmphex(qtest_readl(qts, t->ram + 0x104) & 0x40f, ==, 0x009);
++    qtest_quit(qts);
++}
++
++static const DACRTest v6 = { "-M virt -cpu cortex-a15 -m 64M", 0x40000000 };
++static const DACRTest v5 = { "-M versatilepb -cpu arm926", 0 };
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    if (!qtest_has_accel("tcg")) {
++        return g_test_run();
++    }
++    if (qtest_has_machine("virt")) {
++        qtest_add_data_func("/dacr/revoke/v6", &v6, test_dacr_revoke);
++    }
++    if (qtest_has_machine("versatilepb")) {
++        qtest_add_data_func("/dacr/revoke/v5", &v5, test_dacr_revoke);
++    }
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 9508eef..019cff0 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -236,6 +236,8 @@ qtests_arm = \
+   (config_all_devices.has_key('CONFIG_ASPEED_SOC') ? qtests_aspeed : []) + \
+   (config_all_devices.has_key('CONFIG_NPCM7XX') ? qtests_npcm7xx : []) + \
+   (config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['hexloader-test'] : []) + \
++  (config_all_accel.has_key('CONFIG_TCG') and
++   config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['arm-dacr-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_TPM_TIS_I2C') ? ['tpm-tis-i2c-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_VEXPRESS') ? ['test-arm-mptimer'] : []) + \
+   (config_all_devices.has_key('CONFIG_MICROBIT') ? ['microbit-test'] : []) + \
 -- 
 2.43.0
 

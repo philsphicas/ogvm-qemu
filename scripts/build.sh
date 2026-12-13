@@ -60,10 +60,11 @@ mkdir "$work/build"
 	{ tail -40 "$work/build/configure.log" >&2; exit 1; }
 make -C "$work/build" -s -j"$(nproc)"
 
-QTEST_QEMU_BINARY="$work/build/qemu-system-x86_64" "$work/build/tests/qtest/xr17v35x-test" >/dev/null ||
-	{ echo "the XR17V35x qtest failed" >&2; exit 1; }
-QTEST_QEMU_BINARY="$work/build/qemu-system-arm" "$work/build/tests/qtest/sdcard-test" >/dev/null ||
-	{ echo "the SD card qtest failed" >&2; exit 1; }
+# The qtests that the patches add, as <target>:<test>.
+for qtest in x86_64:xr17v35x-test arm:sdcard-test arm:arm-dacr-test arm:armada388-test; do
+	QTEST_QEMU_BINARY="$work/build/qemu-system-${qtest%%:*}" "$work/build/tests/qtest/${qtest#*:}" >/dev/null ||
+		{ echo "qtest ${qtest#*:} failed" >&2; exit 1; }
+done
 
 # QEMU finds its data files relative to its executable (relocatable), so the
 # prefix only has to be a non-root directory.

@@ -1,4 +1,4 @@
-From 41516b98a17e4771eb09595deec9c58e4fad9c69 Mon Sep 17 00:00:00 2001
+From e8a0b5940735c06361d78d3ac13ad1a9876b84e5 Mon Sep 17 00:00:00 2001
 From: Phil Sphicas <46357247+philsphicas@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 18:18:18 -0800
 Subject: [PATCH] hw/char: Add Exar XR17V35x PCIe multi-port UARTs
@@ -35,10 +35,10 @@ physical XR17V8358 card.
  hw/char/Kconfig                  |    5 +
  hw/char/meson.build              |    1 +
  hw/char/trace-events             |    5 +
- hw/char/xr17v35x.c               | 1724 ++++++++++++++++++++++++++++++
+ hw/char/xr17v35x.c               | 1786 ++++++++++++++++++++++++++++++
  tests/qtest/meson.build          |    1 +
- tests/qtest/xr17v35x-test.c      |  348 ++++++
- 8 files changed, 2133 insertions(+)
+ tests/qtest/xr17v35x-test.c      |  488 ++++++++
+ 8 files changed, 2335 insertions(+)
  create mode 100644 docs/system/devices/xr17v35x.rst
  create mode 100644 hw/char/xr17v35x.c
  create mode 100644 tests/qtest/xr17v35x-test.c
@@ -146,10 +146,10 @@ index 59e1f734a..e210f7b40 100644
 +xr17v35x_params(unsigned port, int speed, int parity, int data_bits, int stop_bits) "port %u speed %d parity %c data %d stop %d"
 diff --git a/hw/char/xr17v35x.c b/hw/char/xr17v35x.c
 new file mode 100644
-index 000000000..d4d9e9199
+index 000000000..304d79de2
 --- /dev/null
 +++ b/hw/char/xr17v35x.c
-@@ -0,0 +1,1724 @@
+@@ -0,0 +1,1786 @@
 +/*
 + * Exar (MaxLinear) XR17V35x PCI Express multi-port UARTs
 + *
@@ -185,6 +185,7 @@ index 000000000..d4d9e9199
 +
 +#include "qemu/osdep.h"
 +#include "qemu/log.h"
++#include "qemu/main-loop.h"
 +#include "qemu/module.h"
 +#include "qemu/timer.h"
 +#include "qapi/error.h"
@@ -344,6 +345,7 @@ index 000000000..d4d9e9199
 +    CharBackend chr;
 +    QEMUTimer *rx_timeout_timer;
 +    QEMUTimer *modem_poll_timer;
++    QEMUBH *tx_bh;
 +    guint watch_tag;
 +    int poll_msl;               /* -1: no TIOCM support, 1: polling */
 +    uint64_t char_time_ns;
@@ -670,12 +672,22 @@ index 000000000..d4d9e9199
 +    }
 +}
 +
++/*
++ * Host serial lines are polled while the guest wants modem status interrupts
++ * or automatic flow control depends on them.
++ */
++static bool xr_needs_modem_poll(XR17V35xUART *u)
++{
++    return (u->ier & IER_MSI || u->efr & EFR_AUTO_CTS) &&
++           !(u->mcr & MCR_LOOP);
++}
++
 +static void xr_update_polling(XR17V35xUART *u)
 +{
 +    if (u->poll_msl < 0) {
 +        return;
 +    }
-+    if ((u->ier & IER_MSI) && !(u->mcr & MCR_LOOP)) {
++    if (xr_needs_modem_poll(u)) {
 +        if (u->poll_msl == 0) {
 +            u->poll_msl = 1;
 +            xr_modem_poll(u);
@@ -698,6 +710,14 @@ index 000000000..d4d9e9199
 +    flags |= (u->mcr & MCR_RTS) ? CHR_TIOCM_RTS : 0;
 +    flags |= (u->mcr & MCR_DTR) ? CHR_TIOCM_DTR : 0;
 +    qemu_chr_fe_ioctl(&u->chr, CHR_IOCTL_SERIAL_SET_TIOCM, &flags);
++}
++
++/* LCR[6] holds the line in break, except in loopback mode. */
++static void xr_update_break(XR17V35xUART *u)
++{
++    int on = u->break_on && !(u->mcr & MCR_LOOP);
++
++    qemu_chr_fe_ioctl(&u->chr, CHR_IOCTL_SERIAL_SET_BREAK, &on);
 +}
 +
 +/* Receive FIFO */
@@ -808,6 +828,14 @@ index 000000000..d4d9e9199
 +    }
 +}
 +
++static void xr_tx_cancel_watch(XR17V35xUART *u)
++{
++    if (u->watch_tag) {
++        g_source_remove(u->watch_tag);
++        u->watch_tag = 0;
++    }
++}
++
 +static gboolean xr_tx_watch(void *do_not_use, GIOCondition cond, void *opaque)
 +{
 +    XR17V35xUART *u = opaque;
@@ -815,6 +843,11 @@ index 000000000..d4d9e9199
 +    u->watch_tag = 0;
 +    xr_tx_kick(u);
 +    return G_SOURCE_REMOVE;
++}
++
++static void xr_tx_bh(void *opaque)
++{
++    xr_tx_kick(opaque);
 +}
 +
 +static void xr_tx_kick(XR17V35xUART *u)
@@ -918,10 +951,7 @@ index 000000000..d4d9e9199
 +
 +static void xr_uart_reset(XR17V35xUART *u)
 +{
-+    if (u->watch_tag) {
-+        g_source_remove(u->watch_tag);
-+        u->watch_tag = 0;
-+    }
++    xr_tx_cancel_watch(u);
 +    if (u->break_on) {
 +        int off = 0;
 +
@@ -952,6 +982,7 @@ index 000000000..d4d9e9199
 +    timer_del(u->modem_poll_timer);
 +    u->msr_in = xr_external_inputs(u);
 +    u->msr_delta = 0;
++    xr_update_tiocm(u);
 +    memset(&u->params, 0, sizeof(u->params));
 +    xr_update_params(u);
 +}
@@ -1099,9 +1130,7 @@ index 000000000..d4d9e9199
 +            int on = !!(val & LCR_BREAK);
 +
 +            u->break_on = on;
-+            if (!(u->mcr & MCR_LOOP)) {
-+                qemu_chr_fe_ioctl(&u->chr, CHR_IOCTL_SERIAL_SET_BREAK, &on);
-+            }
++            xr_update_break(u);
 +        }
 +        xr_update_params(u);
 +        break;
@@ -1119,6 +1148,11 @@ index 000000000..d4d9e9199
 +        xr_update_polling(u);
 +        xr_refresh_inputs(u);
 +        if ((old ^ u->mcr) & MCR_LOOP) {
++            if (u->break_on) {
++                xr_update_break(u);
++            }
++            /* Output waiting for the backend now loops back, or vice versa. */
++            xr_tx_cancel_watch(u);
 +            xr_tx_kick(u);
 +        }
 +        break;
@@ -1141,6 +1175,7 @@ index 000000000..d4d9e9199
 +    case XR_EFR:
 +        old = u->efr;
 +        u->efr = val;
++        xr_update_polling(u);
 +        if ((old & EFR_AUTO_CTS) && !(val & EFR_AUTO_CTS)) {
 +            xr_tx_kick(u);
 +        }
@@ -1494,6 +1529,17 @@ index 000000000..d4d9e9199
 +        if (!(u->mcr & MCR_LOOP) && u->poll_msl < 0) {
 +            xr_set_inputs(u, xr_external_inputs(u));
 +        }
++        /*
++         * The backend may have closed the descriptor that a pending write
++         * watch polls, so that the watch would never fire. Drop the watch
++         * and resume transmission, which loses the output like a cut line,
++         * from a bottom half: backends can send this event with their
++         * write lock held.
++         */
++        if (event == CHR_EVENT_CLOSED && u->watch_tag) {
++            xr_tx_cancel_watch(u);
++            qemu_bh_schedule(u->tx_bh);
++        }
 +        break;
 +    default:
 +        break;
@@ -1523,9 +1569,7 @@ index 000000000..d4d9e9199
 +    memset(&u->params, 0, sizeof(u->params));
 +    xr_update_params(u);
 +    if (u->break_on) {
-+        int on = 1;
-+
-+        qemu_chr_fe_ioctl(&u->chr, CHR_IOCTL_SERIAL_SET_BREAK, &on);
++        xr_update_break(u);
 +    }
 +
 +    if (!(u->mcr & MCR_LOOP)) {
@@ -1535,10 +1579,7 @@ index 000000000..d4d9e9199
 +    xr_update_polling(u);
 +
 +    /* Output waiting for the old backend now goes to the new one. */
-+    if (u->watch_tag) {
-+        g_source_remove(u->watch_tag);
-+        u->watch_tag = 0;
-+    }
++    xr_tx_cancel_watch(u);
 +    xr_tx_kick(u);
 +    return 0;
 +}
@@ -1558,6 +1599,7 @@ index 000000000..d4d9e9199
 +    pci_set_word(pci->config + PCI_SUBSYSTEM_VENDOR_ID, 0);
 +    pci_set_word(pci->config + PCI_SUBSYSTEM_ID, 0);
 +
++    /* Failed realization does not call exit(): check before allocating. */
 +    for (unsigned d = 0; d < XR_MAX_DIES; d++) {
 +        XR17V35xDie *die = &s->die[d];
 +
@@ -1571,22 +1613,13 @@ index 000000000..d4d9e9199
 +
 +            u->die = die;
 +            u->channel = i;
-+            if (i >= die->nr_channels) {
-+                if (qemu_chr_fe_backend_connected(&u->chr)) {
-+                    error_setg(errp, "chardev%u: this device has %u ports",
-+                               d * XR_CHANNELS_PER_DIE + i + 1,
-+                               XR_CHANNELS_PER_DIE + xc->slave_channels);
-+                    return;
-+                }
-+                continue;
++            if (i >= die->nr_channels &&
++                qemu_chr_fe_backend_connected(&u->chr)) {
++                error_setg(errp, "chardev%u: this device has %u ports",
++                           d * XR_CHANNELS_PER_DIE + i + 1,
++                           XR_CHANNELS_PER_DIE + xc->slave_channels);
++                return;
 +            }
-+            u->rx_timeout_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
-+                                               xr_rx_timeout, u);
-+            u->modem_poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
-+                                               xr_modem_poll, u);
-+            u->connected = qemu_chr_fe_backend_open(&u->chr);
-+            qemu_chr_fe_set_handlers(&u->chr, xr_can_receive, xr_receive,
-+                                     xr_event, xr_be_change, u, NULL, true);
 +        }
 +    }
 +
@@ -1622,6 +1655,21 @@ index 000000000..d4d9e9199
 +
 +    pcie_add_capability(pci, PCI_EXT_CAP_ID_VC, 1, 0x100, 0x1c);
 +    pci_set_long(pci->config + 0x100 + 0x14, 0x800000ff); /* VC0 enabled */
++
++    for (unsigned d = 0; d < XR_MAX_DIES; d++) {
++        for (unsigned i = 0; i < s->die[d].nr_channels; i++) {
++            XR17V35xUART *u = &s->die[d].uart[i];
++
++            u->rx_timeout_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                               xr_rx_timeout, u);
++            u->modem_poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                               xr_modem_poll, u);
++            u->tx_bh = qemu_bh_new(xr_tx_bh, u);
++            u->connected = qemu_chr_fe_backend_open(&u->chr);
++            qemu_chr_fe_set_handlers(&u->chr, xr_can_receive, xr_receive,
++                                     xr_event, xr_be_change, u, NULL, true);
++        }
++    }
 +}
 +
 +static void xr17v35x_write_config(PCIDevice *pci, uint32_t addr,
@@ -1647,13 +1695,11 @@ index 000000000..d4d9e9199
 +        for (unsigned i = 0; i < s->die[d].nr_channels; i++) {
 +            XR17V35xUART *u = &s->die[d].uart[i];
 +
-+            if (u->watch_tag) {
-+                g_source_remove(u->watch_tag);
-+                u->watch_tag = 0;
-+            }
++            xr_tx_cancel_watch(u);
 +            qemu_chr_fe_deinit(&u->chr, false);
 +            timer_free(u->rx_timeout_timer);
 +            timer_free(u->modem_poll_timer);
++            qemu_bh_delete(u->tx_bh);
 +        }
 +    }
 +    msi_uninit(pci);
@@ -1685,6 +1731,22 @@ index 000000000..d4d9e9199
 +    }
 +    memset(&u->params, 0, sizeof(u->params));
 +    xr_update_params(u);
++
++    /*
++     * Bring the destination's backend up to date with the restored outputs,
++     * and probe its modem lines again: neither the polling nor the inputs
++     * carry over. The inputs are refreshed (raising the modem status
++     * interrupt if they differ) once the machine runs.
++     */
++    u->poll_msl = 0;
++    if (!(u->mcr & MCR_LOOP)) {
++        xr_update_tiocm(u);
++    }
++    if (u->break_on) {
++        xr_update_break(u);
++    }
++    u->poll_msl = xr_needs_modem_poll(u);
++    timer_mod(u->modem_poll_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 +    return 0;
 +}
 +
@@ -1888,10 +1950,10 @@ index bd41c9da5..188f4021e 100644
    (config_all_devices.has_key('CONFIG_USB_UHCI') ? ['usb-hcd-uhci-test'] : []) +            \
 diff --git a/tests/qtest/xr17v35x-test.c b/tests/qtest/xr17v35x-test.c
 new file mode 100644
-index 000000000..a445558d9
+index 000000000..47ac45b8d
 --- /dev/null
 +++ b/tests/qtest/xr17v35x-test.c
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,488 @@
 +/*
 + * QTest testcase for the Exar XR17V35x PCIe multi-port UARTs
 + *
@@ -1900,6 +1962,7 @@ index 000000000..a445558d9
 +
 +#include "qemu/osdep.h"
 +#include "libqtest.h"
++#include "qapi/qmp/qdict.h"
 +#include "libqos/pci.h"
 +#include "libqos/pci-pc.h"
 +#include "hw/pci/pci_regs.h"
@@ -1935,14 +1998,19 @@ index 000000000..a445558d9
 +    QPCIBar bar;
 +} Card;
 +
-+static void card_start(Card *c, const char *extra)
++static void card_attach(Card *c)
 +{
-+    c->qts = qtest_initf("-machine q35 -device xr17v8358,addr=04.0%s", extra);
 +    c->bus = qpci_new_pc(c->qts, NULL);
 +    c->dev = qpci_device_find(c->bus, QPCI_DEVFN(4, 0));
 +    g_assert(c->dev);
 +    qpci_device_enable(c->dev);
 +    c->bar = qpci_iomap(c->dev, 0, NULL);
++}
++
++static void card_start(Card *c, const char *extra)
++{
++    c->qts = qtest_initf("-machine q35 -device xr17v8358,addr=04.0%s", extra);
++    card_attach(c);
 +}
 +
 +static void card_stop(Card *c)
@@ -2229,6 +2297,138 @@ index 000000000..a445558d9
 +    rmdir(dir);
 +}
 +
++/* Fill a port's transmit FIFO until the backend stops taking data. */
++static void fill_tx(Card *c, uint64_t ch)
++{
++    uint8_t buf[256];
++
++    memset(buf, 'x', sizeof(buf));
++    for (int i = 0; i < 1000 && rd(c, ch + TXCNT) < 0xff; i++) {
++        qpci_memwrite(c->dev, c->bar, ch + FIFO, buf,
++                      sizeof(buf) - rd(c, ch + TXCNT));
++    }
++    g_assert_cmpuint(rd(c, ch + TXCNT), ==, 0xff);
++}
++
++/* A peer that stops reading leaves output waiting in the transmit FIFO. */
++static void test_tx_blocked(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("xr17v35x-test-XXXXXX", NULL);
++    g_autofree char *path = g_build_filename(dir, "sock", NULL);
++    g_autofree char *extra = g_strdup_printf(
++        ",chardev15=c,chardev16=d -chardev socket,id=c,path=%s "
++        "-chardev socket,id=d,path=%s", path, path);
++    int listener = qtest_socket_server(path);
++    const uint64_t ch = CH(14), ch2 = CH(15);
++    int fd, fd2;
++    Card c;
++
++    card_start(&c, extra);
++    fd = accept(listener, NULL, NULL);
++    g_assert_cmpint(fd, >=, 0);
++    fd2 = accept(listener, NULL, NULL);
++    g_assert_cmpint(fd2, >=, 0);
++    wr(&c, ch + FCR, 0x07);
++    wr(&c, ch2 + FCR, 0x07);
++    fill_tx(&c, ch);
++    fill_tx(&c, ch2);
++
++    /* In loopback mode, the waiting output loops back. */
++    wr(&c, ch + MCR, 0x10);
++    g_assert_cmpuint(rd(&c, ch + TXCNT), ==, 0);
++    g_assert_cmpuint(rd(&c, ch + RXCNT), ==, 0xff);
++
++    /*
++     * A peer that half-closes the connection disconnects the backend; the
++     * waiting output is lost, as on a cut line, and the inputs drop.
++     */
++    g_assert_cmphex(rd(&c, ch2 + MSR) & 0xf0, ==, 0xb0);
++    shutdown(fd2, SHUT_WR);
++    for (int i = 0; i < 1000 && rd(&c, ch2 + TXCNT); i++) {
++        g_usleep(1000);
++    }
++    g_assert_cmpuint(rd(&c, ch2 + TXCNT), ==, 0);
++    g_assert_cmphex(rd(&c, ch2 + LSR) & 0x60, ==, 0x60);
++    g_assert_cmphex(rd(&c, ch2 + MSR), ==, 0x0b);
++
++    close(fd);
++    close(fd2);
++    close(listener);
++    card_stop(&c);
++    unlink(path);
++    rmdir(dir);
++}
++
++static void wait_for(QTestState *qts, const char *command, const char *done)
++{
++    for (int i = 0; i < 10000; i++) {
++        QDict *rsp = qtest_qmp(qts, "{'execute': %s}", command);
++        QDict *ret = qdict_get_qdict(rsp, "return");
++        g_autofree char *status = g_strdup(qdict_get_try_str(ret, "status"));
++
++        qobject_unref(rsp);
++        g_assert_cmpstr(status, !=, "failed");
++        if (!g_strcmp0(status, done)) {
++            return;
++        }
++        g_usleep(1000);
++    }
++    g_assert_not_reached();
++}
++
++/* After migration, the modem inputs follow the destination's backend. */
++static void test_migration(void)
++{
++    g_autofree char *dir = g_dir_make_tmp("xr17v35x-test-XXXXXX", NULL);
++    g_autofree char *dial = g_build_filename(dir, "dial", NULL);
++    g_autofree char *listen = g_build_filename(dir, "listen", NULL);
++    g_autofree char *state = g_build_filename(dir, "state", NULL);
++    g_autofree char *uri = g_strdup_printf("file:%s", state);
++    g_autofree char *extra = g_strdup_printf(
++        ",chardev16=c -chardev socket,id=c,path=%s", dial);
++    int listener = qtest_socket_server(dial);
++    const uint64_t ch = CH(15);
++    int fd, peer;
++    Card c;
++
++    card_start(&c, extra);
++    fd = accept(listener, NULL, NULL);
++    g_assert_cmpint(fd, >=, 0);
++    wr(&c, ch + FCR, 0x01);
++    wr(&c, ch + IER, 0x08);             /* modem status interrupt */
++    g_assert_cmphex(rd(&c, ch + MSR), ==, 0xb0);
++    g_assert_cmphex(rd(&c, ch + ISR), ==, 0xc1);
++    qtest_qmp_assert_success(c.qts,
++        "{'execute': 'migrate', 'arguments': {'uri': %s}}", uri);
++    wait_for(c.qts, "query-migrate", "completed");
++    card_stop(&c);
++    close(fd);
++
++    /* On the destination, nobody is connected to the port's socket. */
++    c.qts = qtest_initf("-machine q35 -device xr17v8358,addr=04.0,chardev16=c "
++                        "-chardev socket,id=c,path=%s,server=on,wait=off "
++                        "-incoming defer", listen);
++    qtest_qmp_assert_success(c.qts,
++        "{'execute': 'migrate-incoming', 'arguments': {'uri': %s}}", uri);
++    wait_for(c.qts, "query-status", "running");
++    card_attach(&c);
++    qtest_clock_step(c.qts, 1000 * 1000);
++    g_assert_cmphex(rd(&c, ch + ISR), ==, 0xc0);
++    g_assert_cmphex(rd(&c, ch + MSR), ==, 0x0b);
++
++    /* And modem status changes still raise the interrupt. */
++    peer = connect_unix(listen);
++    g_assert_cmphex(await_msr(&c, ch, 0xb0), ==, 0xbb);
++
++    close(peer);
++    close(listener);
++    card_stop(&c);
++    unlink(dial);
++    unlink(listen);
++    unlink(state);
++    rmdir(dir);
++}
++
 +int main(int argc, char **argv)
 +{
 +    g_test_init(&argc, &argv, NULL);
@@ -2238,6 +2438,8 @@ index 000000000..a445558d9
 +    qtest_add_func("/xr17v35x/rx-timeout", test_rx_timeout);
 +    qtest_add_func("/xr17v35x/chardev", test_chardev);
 +    qtest_add_func("/xr17v35x/chardev-change", test_chardev_change);
++    qtest_add_func("/xr17v35x/tx-blocked", test_tx_blocked);
++    qtest_add_func("/xr17v35x/migration", test_migration);
 +    return g_test_run();
 +}
 -- 
