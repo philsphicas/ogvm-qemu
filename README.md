@@ -3,8 +3,9 @@
 ogvm's QEMU: upstream QEMU 9.2.4 plus a small patch series, built
 reproducibly and published as a portable Linux x86_64 binary archive. ogvm
 downloads the build it pins, checks it against a SHA256 pinned in ogvm and
-installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. Nobody has to build
-QEMU to use ogvm.
+installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
+and every disk image operation with it, so hosts need no QEMU packages and
+nobody has to build QEMU to use ogvm.
 
 ## Patches
 
@@ -38,16 +39,12 @@ id's inputs only (see [Reproducible builds](#reproducible-builds)), so an id
 names exactly one set of binaries. Changing any input gives a new id. Builds
 installed under an id are never replaced.
 
-Before this repository existed, ogvm built QEMU itself and named the build
-after a digest of the patches alone. Instances pinned to such builds (for
-example `9.2.4-68f9502d33bb`) keep using the copy they have installed.
-
 ## Portability
 
 The archive runs on x86_64 Linux with glibc 2.34 or later, with no packages to
-install. It is tested on Ubuntu 22.04 and 24.04 and Debian 12 and 13; other
-distributions with glibc 2.34 or later, such as RHEL 9, should work but are
-not tested.
+install. It is tested on Ubuntu 22.04 and 24.04, Debian 12 and 13 and Azure
+Linux 3; other distributions with glibc 2.34 or later, such as RHEL 9, should
+work but are not tested.
 
 - **glibc stays dynamic** (`libc.so.6`, `libm.so.6`). A fully static glibc
   binary still loads the host's NSS modules for `getaddrinfo` (QEMU resolves
@@ -65,20 +62,37 @@ not tested.
   (ARM) VMs. The glibc build already meets the portability goal.
 
 `scripts/check-portable.sh` checks every build in fresh `ubuntu:22.04`,
-`ubuntu:24.04`, `debian:12` and `debian:13` containers. Each runs the
-archive as an unprivileged user with no network and no extra packages:
+`ubuntu:24.04`, `debian:12`, `debian:13` and Azure Linux 3
+(`mcr.microsoft.com/azurelinux/base/core:3.0`) containers. Each runs the
+extracted archive as an unprivileged user with no network and no extra
+packages:
 
 - it lists the patched devices and machines;
+- it runs `qemu-img` and `qemu-io` as ogvm does: it converts a raw image to
+  qcow2, checks it, reads its info, writes to it and copies it back out with
+  `qemu-img dd`;
 - it boots SeaBIOS from the archive's data files with a virtio NIC on user
   networking and a TCP character device that resolves `localhost`;
 - it starts the `armada388` machine;
 - it also boots under KVM where `/dev/kvm` is available.
 
-Only `qemu-system-x86_64` and `qemu-system-arm` are shipped. ogvm takes
-`qemu-img`, `qemu-io` and `qemu-bridge-helper` from the distribution. The
-binaries find their data files relative to themselves (`share/qemu`). The
-data files are the x86 and ARM firmware, option ROMs and keymaps; firmware for
-other architectures is left out.
+The archive ships what ogvm runs:
+
+- `qemu-system-x86_64` and `qemu-system-arm`, which find their data files
+  relative to themselves (`share/qemu`): the x86 and ARM firmware, option
+  ROMs and keymaps. Firmware for other architectures is left out.
+- `qemu-img` and `qemu-io`, with which ogvm creates, checks and edits the
+  instances' qcow2 disks.
+
+`qemu-bridge-helper` is not shipped. It attaches a VM to a host bridge, which
+needs `CAP_NET_ADMIN`, so it only works installed setuid root (or with that
+file capability) in a root-owned location, with the bridge ACL in
+`/etc/qemu/bridge.conf`. A copy unpacked into a user's cache can be neither,
+and installing one is the distribution's job. ogvm therefore uses the
+distribution's helper for `--nic bridge:NAME` only; its protocol (pass a TAP
+file descriptor over a socket) is stable across QEMU versions. `--nic
+tap:NAME`, on a persistent TAP the administrator creates for the user, needs
+no helper or QEMU package at all.
 
 ## Layout
 

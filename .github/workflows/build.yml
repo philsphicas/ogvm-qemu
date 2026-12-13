@@ -72,8 +72,9 @@ jobs:
           {
             echo "ogvm's QEMU, build $id, built from commit $GITHUB_SHA."
             echo
-            echo "ogvm-qemu-$id-linux-x86_64.tar.gz holds qemu-system-x86_64 and qemu-system-arm"
-            echo "for x86_64 Linux with glibc 2.34 or later, with their firmware and data files."
+            echo "ogvm-qemu-$id-linux-x86_64.tar.gz holds qemu-system-x86_64 and qemu-system-arm,"
+            echo "with their firmware and data files, and qemu-img and qemu-io, for x86_64 Linux"
+            echo "with glibc 2.34 or later."
             echo "build-manifest.txt records its inputs and the SHA256 of every file."
             echo
             echo "Corresponding source (GPL-2.0): qemu-*.tar.xz (upstream QEMU, including the"

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build ogvm's QEMU in the pinned container and install it where ogvm looks:
 #   scripts/local-build.sh
-#   -> $XDG_DATA_HOME/ogvm/qemu/<build id>/bin/qemu-system-{x86_64,arm}
+#   -> $XDG_DATA_HOME/ogvm/qemu/<build id>/bin/{qemu-system-x86_64,qemu-system-arm,qemu-img,qemu-io}
 # ogvm's `make qemu` runs this. The build is reproducible, so the result is
 # bit-identical to the published archive of the same build id; ogvm
 # downloads that archive itself when a build is missing, so building is

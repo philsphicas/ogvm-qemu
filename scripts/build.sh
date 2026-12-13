@@ -8,8 +8,9 @@
 #
 # The binaries link glibc dynamically and every other library statically, so
 # they need nothing beyond the C library of the toolchain's distribution or
-# later. Only qemu-system-x86_64 and qemu-system-arm are shipped, with the
-# firmware and data files that these two targets can load.
+# later. Shipped: qemu-system-x86_64 and qemu-system-arm, with the firmware
+# and data files that these two targets can load, and the disk image tools
+# that ogvm runs, qemu-img and qemu-io.
 set -euo pipefail
 umask 022
 # PYTHONHASHSEED: the code generators iterate over sets and dicts.
@@ -51,7 +52,7 @@ configure_args=(
 	--prefix=/opt/ogvm-qemu --target-list=x86_64-softmmu,arm-softmmu --without-default-features
 	--enable-kvm --enable-tcg --enable-slirp --enable-tpm --enable-fdt=system --enable-pixman
 	--enable-vhost-net --enable-vhost-kernel --enable-malloc-trim --enable-relocatable
-	--disable-tools --disable-guest-agent --disable-docs --disable-download --disable-werror
+	--enable-tools --disable-guest-agent --disable-docs --disable-download --disable-werror
 	--extra-cflags="-ffile-prefix-map=$work/="
 )
 mkdir "$work/build"
@@ -70,7 +71,8 @@ make -C "$work/build" -s install DESTDIR="$work/stage" >/dev/null
 stage=$work/stage/opt/ogvm-qemu
 root=$work/package/$name
 mkdir -p "$root/bin" "$root/share/doc/ogvm-qemu/licenses"
-for binary in qemu-system-x86_64 qemu-system-arm; do
+binaries="qemu-system-x86_64 qemu-system-arm qemu-img qemu-io"
+for binary in $binaries; do
 	strip --strip-all -o "$root/bin/$binary" "$stage/bin/$binary"
 done
 # Data files that qemu-system-x86_64 and qemu-system-arm can load: firmware
@@ -99,8 +101,8 @@ for package in $static_packages; do
 	cp "/usr/share/doc/$package/copyright" "$root/share/doc/ogvm-qemu/licenses/$package.copyright"
 done
 
-needed=$(readelf -d "$root/bin/qemu-system-x86_64" "$root/bin/qemu-system-arm" | awk '/NEEDED/ { print $5 }' | tr -d '[]' | sort -u | tr '\n' ' ')
-glibc=$(objdump -T "$root/bin/qemu-system-x86_64" "$root/bin/qemu-system-arm" | grep -o 'GLIBC_[0-9.]*' | sort -u -V | tail -1)
+needed=$(cd "$root/bin" && readelf -d $binaries | awk '/NEEDED/ { print $5 }' | tr -d '[]' | sort -u | tr '\n' ' ')
+glibc=$(cd "$root/bin" && objdump -T $binaries | grep -o 'GLIBC_[0-9.]*' | sort -u -V | tail -1)
 for lib in $needed; do
 	case $lib in
 	libc.so.6 | libm.so.6 | ld-linux-x86-64.so.2) ;;
