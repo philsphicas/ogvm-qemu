@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus five patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus six patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the build it
 pins, checks it against a SHA256 pinned in ogvm and
 installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
@@ -32,6 +32,7 @@ name. Keep the previous build for instances that require that board.
 | 0018 | A guarded jump-cache lookup in `helper_lookup_tb_ptr` for AArch32 with 4 KiB pages. |
 | 0019 | A per-vCPU hint for finding a translation block (TB) by physical address after a jump-cache miss. |
 | 0027 | Specialize ordinary ARM branch dispatch and I/O bookkeeping on x86_64, enlarge the ARM user-access TLB and narrow unnecessary large-page flushes. |
+| 0028 | Invalidate cached code across a large mapping when a page or range flush drops the whole MMU index. |
 
 ### ARM translation tradeoffs
 
@@ -60,12 +61,15 @@ name. Keep the previous build for instances that require that board.
   the span from the first to the last large page instead of rounding out
   to a power of two. An invalidation inside that span can still flush
   the entire TLB for that MMU index, even in a gap between mappings.
-  These TCG changes do not accelerate KVM execution.
+  This also clears the vCPU's virtual jump cache: otherwise code on a
+  different 4 KiB subpage can keep executing after the mapping changes.
+  Ordinary single-page invalidations outside the span still clear just
+  the affected jump-cache rows. These TCG changes do not accelerate KVM.
 
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-167c64244167`. The archive's full SHA256 is in
+`10.0.16-3db409a23185`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -124,9 +128,11 @@ packages:
   `virt-8.2` under multi-threaded TCG, then with `one-insn-per-tb`, then
   with single-threaded `icount`. Each run must shut down within 20 seconds
   and write exactly `PASS` to the PL011 UART. The four bytes mark a split
-  unprivileged load across log overflow and section invalidation, aliased
-  data and code remapped locally and across CPUs, self-modifying code,
-  and a Thumb instruction spanning two pages.
+  unprivileged load across log overflow and section invalidation, remapped
+  data and code, self-modifying code, and a Thumb instruction spanning two
+  pages. The remap stage covers 4 KiB aliases and executable 1 MiB sections
+  on both CPUs, including invalidation two pages away from cached code
+  and an intervening eviction of another section.
 
 The archive ships what ogvm runs:
 

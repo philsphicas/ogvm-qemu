@@ -7,6 +7,8 @@
 
     .equ UART,     0x09000000
     .equ ALIAS,    0x10000000
+    .equ EXEC_A,   0x42100000
+    .equ EXEC_B,   0x42200000
     .equ BOUNDARY, 0x43000000
     @ ARMv7 short descriptors: shareable normal memory, RW at both PLs.
     .equ SECTION,  0x11c0e
@@ -115,6 +117,25 @@ _start:
     mov     r0, #'P'
     str     r0, [r11]
 
+    @ Prime executable code in a 1 MiB section, then change its mapping.
+    @ Offset 4 hashes to jump-cache row 4; TLBI at +0x2000 normally
+    @ clears only rows 6 and 5. The entire section must be invalidated.
+    ldr     r6, =EXEC_A
+    ldr     r7, =EXEC_B
+    ldr     r8, =page_a
+    ldm     r8, {r0-r3}
+    stm     r6, {r0-r3}
+    ldr     r8, =page_b
+    ldm     r8, {r0-r3}
+    stm     r7, {r0-r3}
+    dsb     sy
+    isb
+    probe   r6, 1, 1
+    probe   r6, 1, 1
+    add     r8, r6, #0x2000
+    remap   l1+(EXEC_A>>18), r8, EXEC_B+SECTION, c7
+    probe   r6, 2, 2
+
     ldr     r0, =0x84000003           @ PSCI CPU_ON
     mov     r1, #1
     ldr     r2, =secondary
@@ -128,7 +149,10 @@ _start:
     probe   r5, 2, 2
     wait_for 1
     remap   low_pt, r4, page_b+SMALL, c3
+    add     r8, r6, #0x2000
+    remap   l1+(EXEC_A>>18), r8, EXEC_A+SECTION, c3
     signal  2
+    probe   r6, 1, 1
     probe   r4, 2, 2
     probe   r5, 2, 2
     probe   r4, 2, 2
@@ -172,6 +196,16 @@ _start:
 
 secondary:
     bl      enable_mmu
+    @ The intervening TLBI in another section (rows 8 and 7) drops
+    @ large-page tracking. It must not leave our old code in row 4.
+    ldr     r6, =EXEC_A
+    probe   r6, 2, 2
+    probe   r6, 2, 2
+    ldr     r8, =0x40008000
+    ldrt    r0, [r8], #0
+    mcr     p15, 0, r8, c8, c7, 1
+    dsb     ish
+    isb
     @ Both functions hash to the same jump-cache slot. Leave VA 4 hot
     @ here while the primary keeps VA 0 in its victim TLB.
     probe   r5, 2, 2
@@ -179,6 +213,7 @@ secondary:
     signal  1
     wait_for 2
     probe   r4, 2, 2
+    probe   r6, 1, 1
     signal  3
 1:  wfi
     b       1b
