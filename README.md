@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus six patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus seven patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the build it
 pins, checks it against a SHA256 pinned in ogvm and
 installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
@@ -33,6 +33,7 @@ name. Keep the previous build for instances that require that board.
 | 0019 | A per-vCPU hint for finding a translation block (TB) by physical address after a jump-cache miss. |
 | 0027 | Specialize ordinary ARM branch dispatch and I/O bookkeeping on x86_64, enlarge the ARM user-access TLB and narrow unnecessary large-page flushes. |
 | 0028 | Invalidate cached code across a large mapping when a page or range flush drops the whole MMU index. |
+| 0029 | Backport QEMU's AArch32 `pointer_wrap` behavior for accesses spanning two pages. Only virtual addresses use the guest width; page-table walks can still use wider physical addresses. |
 
 ### ARM translation tradeoffs
 
@@ -69,7 +70,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-3db409a23185`. The archive's full SHA256 is in
+`10.0.16-7d745d51738b`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -127,10 +128,11 @@ packages:
 - it boots the [two-vCPU ARM regression guest](tests/arm-tcg.s) on
   `virt-8.2` under multi-threaded TCG, then with `one-insn-per-tb`, then
   with single-threaded `icount`. Each run must shut down within 20 seconds
-  and write exactly `PASS` to the PL011 UART. The four bytes mark a split
-  unprivileged load across log overflow and section invalidation, remapped
-  data and code, self-modifying code, and a Thumb instruction spanning two
-  pages. The remap stage covers 4 KiB aliases and executable 1 MiB sections
+  and write exactly `PASS` to the PL011 UART. The four bytes mark split
+  loads and stores, remapped data and code, self-modifying code, and a
+  Thumb instruction spanning two pages. The first stage fills the PL0 log
+  and checks a split load during eviction and a split store after remapping.
+  The remap stage covers 4 KiB aliases and executable 1 MiB sections
   on both CPUs, including invalidation two pages away from cached code
   and an intervening eviction of another section.
 

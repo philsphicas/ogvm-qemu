@@ -114,6 +114,17 @@ _start:
     ldrt    r0, [r7], #0
     cmp     r0, #0x33
     bne     fail
+
+    @ After remapping, the halves of a split store must reach two
+    @ non-contiguous physical pages. Read both back independently.
+    sub     r6, r7, #2
+    ldr     r0, =0x00aa0055
+    strt    r0, [r6], #0
+    ldrh    r0, [r6]
+    ldrh    r1, [r7]
+    cmp     r0, #0x55
+    cmpeq   r1, #0xaa
+    bne     fail
     mov     r0, #'P'
     str     r0, [r11]
 

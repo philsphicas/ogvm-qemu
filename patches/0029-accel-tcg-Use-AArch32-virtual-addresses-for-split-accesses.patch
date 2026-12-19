@@ -1,0 +1,34 @@
+accel/tcg: use AArch32 virtual addresses for split accesses
+
+Apply the ARM32 part of QEMU's pointer_wrap handling from bdf26b5d16dd
+and d21144a48c1a without adding a new TCGCPUOps callback to 10.0.
+Compute the byte counts at full width, then use a guest-width virtual
+address for the second translation. Keep both normal lookups and their
+fault checks. Stage 2 and physical addresses can be wider than 32 bits.
+---
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1978,17 +1978,17 @@
+             l->memop ^= MO_BSWAP;
+         }
+     } else {
+-        /* Finish compute of page crossing. */
+         int size0 = l->page[1].addr - addr;
+         l->page[1].size = l->page[0].size - size0;
+         l->page[0].size = size0;
+-
+-        /*
+-         * Lookup both pages, recognizing exceptions from either.  If the
+-         * second lookup potentially resized, refresh first CPUTLBEntryFull.
+-         */
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++        if (l->mmu_idx < (ARMMMUIdx_Stage2_S & ARM_MMU_IDX_COREIDX_MASK)) {
++            l->page[1].addr = (uint32_t)l->page[1].addr;
++        }
++#endif
+         mmu_lookup1(cpu, &l->page[0], l->memop, l->mmu_idx, type, ra);
++        /* A resize during the second lookup invalidates the first pointer. */
+         if (mmu_lookup1(cpu, &l->page[1], 0, l->mmu_idx, type, ra)) {
+             uintptr_t index = tlb_index(cpu, l->mmu_idx, addr);
+             l->page[0].full = &cpu->neg.tlb.d[l->mmu_idx].fulltlb[index];
+         }
