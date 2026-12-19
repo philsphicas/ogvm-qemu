@@ -44,8 +44,12 @@ work=$(mktemp -d "$cache/work.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 userns=()
 [ "$(basename "$runtime")" = podman ] && userns=(--userns=keep-id)
-"$runtime" run --rm --network=none --user "$(id -u):$(id -g)" "${userns[@]}" \
+# OGVM_QEMU_CPUSET (such as 24-27) confines the build to those host CPUs, and
+# its parallelism to their number. nproc inside the container sees only them.
+cpuset=()
+[ -z "${OGVM_QEMU_CPUSET:-}" ] || cpuset=(--cpuset-cpus "$OGVM_QEMU_CPUSET")
+"$runtime" run --rm --network=none --user "$(id -u):$(id -g)" "${userns[@]}" "${cpuset[@]}" \
 	-v "$repo:/src:ro" -v "$tarballs:/tarballs:ro" -v "$work:/work" -v "$out:/out" \
 	-e HOME=/tmp -e OGVM_QEMU_TARBALLS=/tarballs -e OGVM_QEMU_WORK=/work \
 	"$image" nice -n "${OGVM_QEMU_NICE:-10}" /src/scripts/build.sh /out
-"$runtime" run --rm --network=none "$image" cat /etc/ogvm-qemu-toolchain.txt >"$out/toolchain.txt"
+"$runtime" run --rm --network=none "${cpuset[@]}" "$image" cat /etc/ogvm-qemu-toolchain.txt >"$out/toolchain.txt"

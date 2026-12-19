@@ -30,32 +30,14 @@ Tested with Linux 6.6 and 6.18 (exar_serial and gpio_exar) on q35/KVM
 and on arm virt/TCG, comparing sysfs and /proc/tty/driver/serial with a
 physical XR17V8358 card.
 ---
- docs/system/device-emulation.rst |    1 +
- docs/system/devices/xr17v35x.rst |   48 +
- hw/char/Kconfig                  |    5 +
- hw/char/meson.build              |    1 +
- hw/char/trace-events             |    5 +
- hw/char/xr17v35x.c               | 1786 ++++++++++++++++++++++++++++++
- tests/qtest/meson.build          |    1 +
- tests/qtest/xr17v35x-test.c      |  488 ++++++++
- 8 files changed, 2335 insertions(+)
- create mode 100644 docs/system/devices/xr17v35x.rst
- create mode 100644 hw/char/xr17v35x.c
- create mode 100644 tests/qtest/xr17v35x-test.c
-
-diff --git a/docs/system/device-emulation.rst b/docs/system/device-emulation.rst
-index f19777411..82ed80cfb 100644
 --- a/docs/system/device-emulation.rst
 +++ b/docs/system/device-emulation.rst
-@@ -99,3 +99,4 @@ Emulated Devices
+@@ -100,3 +100,4 @@
     devices/canokey.rst
     devices/usb-u2f.rst
     devices/igb.rst
 +   devices/xr17v35x.rst
-diff --git a/docs/system/devices/xr17v35x.rst b/docs/system/devices/xr17v35x.rst
-new file mode 100644
-index 000000000..02f74e614
---- /dev/null
+--- a/docs/system/devices/xr17v35x.rst
 +++ b/docs/system/devices/xr17v35x.rst
 @@ -0,0 +1,48 @@
 +Exar XR17V35x PCI Express multi-port UARTs
@@ -106,24 +88,20 @@ index 000000000..02f74e614
 +automatic RS-485 direction control, software flow control and special
 +character detection, and multidrop mode. Their registers read back what was
 +written.
-diff --git a/hw/char/Kconfig b/hw/char/Kconfig
-index 4b73a803b..ea127c051 100644
 --- a/hw/char/Kconfig
 +++ b/hw/char/Kconfig
-@@ -78,3 +78,8 @@ config GOLDFISH_TTY
- 
- config SHAKTI_UART
+@@ -92,3 +92,8 @@
      bool
+     default y
+     depends on IPACK
 +
 +config XR17V35X
 +    bool
 +    default y if PCI_DEVICES
 +    depends on PCI_EXPRESS
-diff --git a/hw/char/meson.build b/hw/char/meson.build
-index 175083438..3770d1baa 100644
 --- a/hw/char/meson.build
 +++ b/hw/char/meson.build
-@@ -16,6 +16,7 @@ system_ss.add(when: 'CONFIG_SERIAL_ISA', if_true: files('serial-isa.c'))
+@@ -16,6 +16,7 @@
  system_ss.add(when: 'CONFIG_SERIAL_MM', if_true: files('serial-mm.c'))
  system_ss.add(when: 'CONFIG_SERIAL_PCI', if_true: files('serial-pci.c'))
  system_ss.add(when: 'CONFIG_SERIAL_PCI_MULTI', if_true: files('serial-pci-multi.c'))
@@ -131,25 +109,20 @@ index 175083438..3770d1baa 100644
  system_ss.add(when: 'CONFIG_SHAKTI_UART', if_true: files('shakti_uart.c'))
  system_ss.add(when: 'CONFIG_VIRTIO_SERIAL', if_true: files('virtio-console.c'))
  system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen_console.c'))
-diff --git a/hw/char/trace-events b/hw/char/trace-events
-index 59e1f734a..e210f7b40 100644
 --- a/hw/char/trace-events
 +++ b/hw/char/trace-events
-@@ -125,3 +125,8 @@ xen_console_unrealize(unsigned int idx) "idx %u"
- xen_console_realize(unsigned int idx, const char *chrdev) "idx %u chrdev %s"
- xen_console_device_create(unsigned int idx) "idx %u"
- xen_console_device_destroy(unsigned int idx) "idx %u"
+@@ -141,3 +141,8 @@
+ # riscv_htif.c
+ htif_uart_write_to_host(uint8_t device, uint8_t cmd, uint64_t payload) "device: %u cmd: %02u payload: %016" PRIx64
+ htif_uart_unknown_device_command(uint8_t device, uint8_t cmd, uint64_t payload) "device: %u cmd: %02u payload: %016" PRIx64
 +
 +# xr17v35x.c
 +xr17v35x_read(uint64_t addr, uint8_t value) "addr 0x%04" PRIx64 " value 0x%02x"
 +xr17v35x_write(uint64_t addr, uint64_t value) "addr 0x%04" PRIx64 " value 0x%02" PRIx64
 +xr17v35x_params(unsigned port, int speed, int parity, int data_bits, int stop_bits) "port %u speed %d parity %c data %d stop %d"
-diff --git a/hw/char/xr17v35x.c b/hw/char/xr17v35x.c
-new file mode 100644
-index 000000000..304d79de2
---- /dev/null
+--- a/hw/char/xr17v35x.c
 +++ b/hw/char/xr17v35x.c
-@@ -0,0 +1,1786 @@
+@@ -0,0 +1,1785 @@
 +/*
 + * Exar (MaxLinear) XR17V35x PCI Express multi-port UARTs
 + *
@@ -1847,13 +1820,12 @@ index 000000000..304d79de2
 +                    die[((n) - 1) / XR_CHANNELS_PER_DIE] \
 +                    .uart[((n) - 1) % XR_CHANNELS_PER_DIE].chr)
 +
-+static Property xr17v35x_properties[] = {
++static const Property xr17v35x_properties[] = {
 +    XR_CHARDEV(1), XR_CHARDEV(2), XR_CHARDEV(3), XR_CHARDEV(4),
 +    XR_CHARDEV(5), XR_CHARDEV(6), XR_CHARDEV(7), XR_CHARDEV(8),
 +    XR_CHARDEV(9), XR_CHARDEV(10), XR_CHARDEV(11), XR_CHARDEV(12),
 +    XR_CHARDEV(13), XR_CHARDEV(14), XR_CHARDEV(15), XR_CHARDEV(16),
 +    DEFINE_PROP_ON_OFF_AUTO("msi", XR17V35xState, msi, ON_OFF_AUTO_AUTO),
-+    DEFINE_PROP_END_OF_LIST(),
 +};
 +
 +static void xr17v35x_class_init(ObjectClass *klass, void *data)
@@ -1936,11 +1908,9 @@ index 000000000..304d79de2
 +};
 +
 +DEFINE_TYPES(xr17v35x_types)
-diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index bd41c9da5..188f4021e 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -73,6 +73,7 @@ qtests_i386 = \
+@@ -74,6 +74,7 @@
    (config_all_devices.has_key('CONFIG_HDA') ? ['intel-hda-test'] : []) +                    \
    (config_all_devices.has_key('CONFIG_I82801B11') ? ['i82801b11-test'] : []) +             \
    (config_all_devices.has_key('CONFIG_IOH3420') ? ['ioh3420-test'] : []) +                  \
@@ -1948,10 +1918,7 @@ index bd41c9da5..188f4021e 100644
    (config_all_devices.has_key('CONFIG_LPC_ICH9') ? ['lpc-ich9-test'] : []) +              \
    (config_all_devices.has_key('CONFIG_MC146818RTC') ? ['rtc-test'] : []) +                  \
    (config_all_devices.has_key('CONFIG_USB_UHCI') ? ['usb-hcd-uhci-test'] : []) +            \
-diff --git a/tests/qtest/xr17v35x-test.c b/tests/qtest/xr17v35x-test.c
-new file mode 100644
-index 000000000..47ac45b8d
---- /dev/null
+--- a/tests/qtest/xr17v35x-test.c
 +++ b/tests/qtest/xr17v35x-test.c
 @@ -0,0 +1,488 @@
 +/*
@@ -1962,7 +1929,7 @@ index 000000000..47ac45b8d
 +
 +#include "qemu/osdep.h"
 +#include "libqtest.h"
-+#include "qapi/qmp/qdict.h"
++#include "qobject/qdict.h"
 +#include "libqos/pci.h"
 +#include "libqos/pci-pc.h"
 +#include "hw/pci/pci_regs.h"
@@ -2442,6 +2409,3 @@ index 000000000..47ac45b8d
 +    qtest_add_func("/xr17v35x/migration", test_migration);
 +    return g_test_run();
 +}
--- 
-2.43.0
-

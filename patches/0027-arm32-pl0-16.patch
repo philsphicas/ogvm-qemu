@@ -1,0 +1,1100 @@
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -38,6 +38,9 @@
+ #include "exec/replay-core.h"
+ #include "system/tcg.h"
+ #include "exec/helper-proto-common.h"
++#if defined(TCG_A32_EDGE) && defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++#include "exec/helper-proto.h"
++#endif
+ #include "tb-jmp-cache.h"
+ #include "tb-hash.h"
+ #include "tb-context.h"
+@@ -193,38 +196,37 @@
+     return false;
+ }
+ 
+-static TranslationBlock *tb_htable_lookup(CPUState *cpu, vaddr pc,
+-                                          uint64_t cs_base, uint32_t flags,
+-                                          uint32_t cflags)
+-{
+-    tb_page_addr_t phys_pc;
++/*
++ * The first fetch is resolved. The QHT comparison can still fault on
++ * page two; callers need the CPU's RCU section and a longjmp target.
++ * Fold this into the two miss handlers, not their hot callers.
++ */
++static inline QEMU_ALWAYS_INLINE TranslationBlock *
++tb_lookup_phys(CPUState *cpu, vaddr pc, uint64_t cs_base, uint32_t flags,
++               uint32_t cflags, tb_page_addr_t phys_pc)
++{
+     struct tb_desc desc;
+     uint32_t h;
+     TranslationBlock *tb;
++
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64) && !defined(CONFIG_USER_ONLY)
++    CPUPhysTBHint *hint = cpu->tb_phys_hint;
++    unsigned int idx = ((phys_pc >> 1) ^ (phys_pc >> (TB_PHYS_HINT_BITS + 1))) &
++                       (TB_PHYS_HINT_SIZE - 1);
++    tb = hint->array[idx];
++    if (tb && tb_page_addr1(tb) == -1 && tb_page_addr0(tb) == phys_pc &&
++        tb->cs_base == cs_base && tb->flags == flags &&
++        tb_cflags(tb) == cflags && (cflags & CF_PCREL || tb->pc == pc)) {
++        return tb;
++    }
++#endif
+ 
+     desc.env = cpu_env(cpu);
+     desc.cs_base = cs_base;
+     desc.flags = flags;
+     desc.cflags = cflags;
+     desc.pc = pc;
+-    phys_pc = get_page_addr_code(desc.env, pc);
+-    if (phys_pc == -1) {
+-        return NULL;
+-    }
+     desc.page_addr0 = phys_pc;
+-
+-#if defined(TARGET_ARM) && !defined(TARGET_AARCH64) && !defined(CONFIG_USER_ONLY)
+-    CPUPhysTBHint *hint = cpu->tb_phys_hint;
+-    unsigned int idx = ((phys_pc >> 1) ^ (phys_pc >> (TB_PHYS_HINT_BITS + 1))) &
+-                       (TB_PHYS_HINT_SIZE - 1);
+-    tb = hint->array[idx];
+-    if (tb != NULL &&
+-        tb_page_addr1(tb) == -1 &&
+-        tb_lookup_cmp(tb, &desc)) {
+-        return tb;
+-    }
+-#endif
+-
+     h = tb_hash_func(phys_pc, (cflags & CF_PCREL ? 0 : pc),
+                      flags, cs_base, cflags);
+     tb = qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
+@@ -237,6 +239,19 @@
+     }
+ #endif
+     return tb;
++}
++
++/* Keep the translation, descriptor and QHT calls out of cpu_exec_loop. */
++static TranslationBlock * G_GNUC_NO_INLINE
++tb_htable_lookup(CPUState *cpu, vaddr pc, uint64_t cs_base, uint32_t flags,
++                 uint32_t cflags)
++{
++    tb_page_addr_t phys_pc = get_page_addr_code(cpu_env(cpu), pc);
++
++    if (phys_pc == -1) {
++        return NULL;
++    }
++    return tb_lookup_phys(cpu, pc, cs_base, flags, cflags, phys_pc);
+ }
+ 
+ /**
+@@ -477,6 +492,60 @@
+ #endif
+     return lookup_tb_ptr_slow(env);
+ }
++
++#if defined(TCG_A32_EDGE) && defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++/* The shared native probe preserves RDI, ESI and EDX for this tail call. */
++const void *HELPER(lookup_a32_edge)(CPUArchState *env, uint32_t stable,
++                                    uint32_t pc)
++{
++    CPUState *cpu = env_cpu(env);
++    uint32_t flags = env->hflags.flags;
++    uint32_t cflags = cpu->tcg_cflags;
++    unsigned mmu = EX_TBFLAG_ANY(env->hflags, MMUIDX);
++    CPUTLBDescFast *f = &cpu->neg.tlb.f[mmu];
++    uintptr_t i = (pc >> 12) & (f->mask >> CPU_TLB_ENTRY_BITS);
++    CPUTLBEntry *entry = &f->table[i];
++    void *host;
++    uint32_t flags2;
++    tb_page_addr_t phys;
++    TranslationBlock *tb;
++    CPUJumpCache *jc;
++    unsigned h;
++
++    cpu->neg.can_do_io = true;
++    if (unlikely(qatomic_read(&entry->addr_code) != (pc & TARGET_PAGE_MASK) ||
++                 env->condexec_bits || cpu->singlestep_enabled ||
++                 (flags & (R_TBFLAG_ANY_AARCH64_STATE_MASK |
++                           R_TBFLAG_ANY_SS_ACTIVE_MASK)) ||
++                 (cflags & ~(CF_PARALLEL | CF_CLUSTER_MASK)) != CF_PCREL ||
++                 !QTAILQ_EMPTY(&cpu->breakpoints) ||
++                 qatomic_read(&one_insn_per_tb) ||
++                 qemu_loglevel_mask(CPU_LOG_TB_NOCHAIN | CPU_LOG_TB_CPU |
++                                    CPU_LOG_EXEC))) {
++        return lookup_tb_ptr_slow(env);
++    }
++    /*
++     * Only the exact fetch tag above rules out MMIO. Keep the same host
++     * and page checks and RAM/ROMD conversion as get_page_addr_code_hostp.
++     */
++    host = (void *)(entry->addend + pc);
++    if (unlikely(!host || cpu->neg.tlb.d[mmu].fulltlb[i].lg_page_size < 12)) {
++        return lookup_tb_ptr_slow(env);
++    }
++    phys = qemu_ram_addr_from_host_nofail(host);
++    flags2 = stable | (env->thumb << R_TBFLAG_AM32_THUMB_SHIFT);
++    /* Keep the translated first page even if the physical hint misses. */
++    tb = tb_lookup_phys(cpu, pc, flags2, flags, cflags, phys);
++    if (unlikely(!tb)) {
++        return tcg_code_gen_epilogue;
++    }
++    jc = cpu->tb_jmp_cache;
++    h = tb_jmp_cache_hash_func_bits(pc, 12);
++    jc->array[h].pc = pc;
++    qatomic_set(&jc->array[h].tb, tb);
++    return tb->tc.ptr;
++}
++#endif
+ 
+ /* Return the current PC from CPU, which may be cached in TB. */
+ static vaddr log_pc(CPUState *cpu, const TranslationBlock *tb)
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -47,6 +47,12 @@
+ #include "qemu/plugin-memory.h"
+ #endif
+ #include "tcg/tcg-ldst.h"
++#ifdef ARM_TCG_PL0_TLB
++#include "qemu/bitops.h"
++#include "qemu/madvise.h"
++#include "qemu/memalign.h"
++#include "qemu/units.h"
++#endif
+ 
+ /* DEBUG defines, enable DEBUG_TLB_LOG to log to the CPU_LOG_MMU target */
+ /* #define DEBUG_TLB */
+@@ -273,11 +279,120 @@
+     }
+ }
+ 
++#ifdef ARM_TCG_PL0_TLB
++#define PL0_TLB_BITS 16
++#define PL0_LOG_SIZE 8192
++
++/*
++ * E10_0 indexes 4 KiB pages by the low 16 bits of the virtual page number.
++ * Pages 256 MiB apart share a slot; primary and victim probes check full tags.
++ * A non-NULL fill_log selects the fixed table for this CPU only.
++ */
++static inline ARMPL0TLB *pl0_log(CPUState *cpu, unsigned idx)
++{
++    ARMPL0TLB *log = &env_archcpu(cpu_env(cpu))->pl0_tlb;
++
++    return idx == 0 && log->fill_log ? log : NULL;
++}
++
++static bool pl0_tlb_init(CPUState *cpu, int64_t now)
++{
++    CPUARMState *env = cpu_env(cpu);
++    ARMPL0TLB *log = &env_archcpu(env)->pl0_tlb;
++    CPUTLBDesc *desc = &cpu->neg.tlb.d[0];
++    CPUTLBDescFast *fast = &cpu->neg.tlb.f[0];
++    const size_t n = 1u << PL0_TLB_BITS;
++    const size_t size = n * sizeof(CPUTLBEntry);
++    CPUTLBEntry *table;
++    CPUTLBEntryFull *full;
++    uint32_t *fill_log;
++    unsigned long *fill_map;
++
++    QEMU_BUILD_BUG_ON((ARMMMUIdx_E10_0 & ARM_MMU_IDX_COREIDX_MASK) != 0);
++    *log = (ARMPL0TLB) { 0 };
++    if (TARGET_PAGE_BITS != 12 || TARGET_VIRT_ADDR_SPACE_BITS != 32 ||
++        PL0_TLB_BITS > CPU_TLB_DYN_MAX_BITS ||
++        !arm_feature(env, ARM_FEATURE_V7) || arm_feature(env, ARM_FEATURE_M) ||
++        arm_feature(env, ARM_FEATURE_PMSA)) {
++        return false;
++    }
++
++    table = qemu_try_memalign(2 * MiB, size);
++    full = g_try_new(CPUTLBEntryFull, n);
++    fill_log = g_try_new(uint32_t, PL0_LOG_SIZE);
++    fill_map = g_try_new0(unsigned long, BITS_TO_LONGS(n));
++    if (!table || !full || !fill_log || !fill_map ||
++        qemu_madvise(table, size, QEMU_MADV_HUGEPAGE)) {
++        qemu_vfree(table);
++        g_free(full);
++        g_free(fill_log);
++        g_free(fill_map);
++        warn_report("Cannot allocate ARM PL0 TLB; using the dynamic TLB");
++        return false;
++    }
++
++    /* A zero comparator would incorrectly match virtual page zero. */
++    memset(table, -1, size);
++    fast->mask = (n - 1) << CPU_TLB_ENTRY_BITS;
++    fast->table = table;
++    desc->fulltlb = full;
++    tlb_window_reset(desc, now, 0);
++    desc->large_page_first = -1;
++    desc->large_page_last = 0;
++    desc->n_used_entries = 0;
++    desc->vindex = 0;
++    memset(desc->vtable, -1, sizeof(desc->vtable));
++    log->fill_map = fill_map;
++    log->fill_log = fill_log;
++    return true;
++}
++
++/* Overflow is an eviction, not a guest invalidation. Keep the large-page
++ * interval and full descriptors, including page zero of a split access. */
++static void pl0_clear_locked(CPUState *cpu, ARMPL0TLB *log)
++{
++    CPUTLBDesc *desc = &cpu->neg.tlb.d[0];
++    CPUTLBEntry *table = cpu->neg.tlb.f[0].table;
++
++    desc->n_used_entries = 0;
++    desc->vindex = 0;
++    for (uint32_t i = 0; i < log->fill_n; i++) {
++        uint32_t index = log->fill_log[i];
++
++        memset(&table[index], -1, sizeof(CPUTLBEntry));
++        clear_bit(index, log->fill_map);
++    }
++    log->fill_n = 0;
++    memset(desc->vtable, -1, sizeof(desc->vtable));
++}
++
++/*
++ * Both fills and victim restores must log a slot before making it live.
++ * A page invalidation may leave an empty slot logged until the next clear.
++ */
++static bool pl0_record_locked(CPUState *cpu, ARMPL0TLB *log,
++                              size_t index, bool clear)
++{
++    if (test_bit(index, log->fill_map)) {
++        return true;
++    }
++    if (unlikely(log->fill_n == PL0_LOG_SIZE)) {
++        if (!clear) {
++            return false;
++        }
++        pl0_clear_locked(cpu, log);
++    }
++    set_bit(index, log->fill_map);
++    log->fill_log[log->fill_n++] = index;
++    return true;
++}
++#endif
++
+ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+ {
+     desc->n_used_entries = 0;
+-    desc->large_page_addr = -1;
+-    desc->large_page_mask = -1;
++    desc->large_page_first = -1;
++    desc->large_page_last = 0;
+     desc->vindex = 0;
+     memset(fast->table, -1, sizeof_tlb(fast));
+     memset(desc->vtable, -1, sizeof(desc->vtable));
+@@ -289,6 +404,16 @@
+     CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+     CPUTLBDescFast *fast = &cpu->neg.tlb.f[mmu_idx];
+ 
++#ifdef ARM_TCG_PL0_TLB
++    ARMPL0TLB *log = pl0_log(cpu, mmu_idx);
++
++    if (log) {
++        pl0_clear_locked(cpu, log);
++        desc->large_page_first = -1;
++        desc->large_page_last = 0;
++        return;
++    }
++#endif
+     tlb_mmu_resize_locked(desc, fast, now);
+     tlb_mmu_flush_locked(desc, fast);
+ }
+@@ -326,6 +451,11 @@
+     cpu->neg.tlb.c.dirty = 0;
+ 
+     for (i = 0; i < NB_MMU_MODES; i++) {
++#ifdef ARM_TCG_PL0_TLB
++        if (i == 0 && pl0_tlb_init(cpu, now)) {
++            continue;
++        }
++#endif
+         tlb_mmu_init(&cpu->neg.tlb.d[i], &cpu->neg.tlb.f[i], now);
+     }
+ }
+@@ -339,6 +469,18 @@
+         CPUTLBDesc *desc = &cpu->neg.tlb.d[i];
+         CPUTLBDescFast *fast = &cpu->neg.tlb.f[i];
+ 
++#ifdef ARM_TCG_PL0_TLB
++        ARMPL0TLB *log = pl0_log(cpu, i);
++
++        if (log) {
++            qemu_vfree(fast->table);
++            g_free(desc->fulltlb);
++            g_free(log->fill_log);
++            g_free(log->fill_map);
++            *log = (ARMPL0TLB) { 0 };
++            continue;
++        }
++#endif
+         g_free(fast->table);
+         g_free(desc->fulltlb);
+     }
+@@ -498,14 +640,14 @@
+ 
+ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+ {
+-    vaddr lp_addr = cpu->neg.tlb.d[midx].large_page_addr;
+-    vaddr lp_mask = cpu->neg.tlb.d[midx].large_page_mask;
++    vaddr lp_first = cpu->neg.tlb.d[midx].large_page_first;
++    vaddr lp_last = cpu->neg.tlb.d[midx].large_page_last;
+ 
+     /* Check if we need to flush due to large pages.  */
+-    if ((page & lp_mask) == lp_addr) {
++    if (page >= lp_first && page <= lp_last) {
+         tlb_debug("forcing full flush midx %d (%016"
+-                  VADDR_PRIx "/%016" VADDR_PRIx ")\n",
+-                  midx, lp_addr, lp_mask);
++                  VADDR_PRIx "-%016" VADDR_PRIx ")\n",
++                  midx, lp_first, lp_last);
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+     } else {
+         if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
+@@ -657,6 +799,41 @@
+     tlb_flush_page_by_mmuidx_all_cpus_synced(src, addr, ALL_MMUIDX_BITS);
+ }
+ 
++/*
++ * Return true if a page in [addr, addr + len - 1], compared only in the
++ * bits of @mask, may lie within the large page region of @d.  This is
++ * conservative for a range that wraps around the address space, and for
++ * a range or region that spans more than one alias under @mask.
++ */
++static bool tlb_range_hits_large_page(const CPUTLBDesc *d, vaddr addr,
++                                      vaddr len, vaddr mask)
++{
++    vaddr first = d->large_page_first;
++    vaddr last = d->large_page_last;
++    vaddr end = addr + len - 1;
++
++    if (first > last) {
++        return false;
++    }
++    if (end < addr) {
++        return true;
++    }
++    if (mask != (vaddr)-1) {
++        /*
++         * Compare within one alias of the masked address space, and be
++         * conservative if either interval spans more than one alias.
++         */
++        if (((first ^ last) | (addr ^ end)) & ~mask) {
++            return true;
++        }
++        first &= mask;
++        last &= mask;
++        addr &= mask;
++        end &= mask;
++    }
++    return addr <= last && end >= first;
++}
++
+ static void tlb_flush_range_locked(CPUState *cpu, int midx,
+                                    vaddr addr, vaddr len,
+                                    unsigned bits)
+@@ -675,6 +852,13 @@
+      * If @len is larger than the tlb size, then it will take longer to
+      * test all of the entries in the TLB than it will to flush it all.
+      */
++#ifdef ARM_TCG_PL0_TLB
++    /* f->mask is in table bytes, not VA bits. Clear all masked aliases. */
++    if (bits < 32 && pl0_log(cpu, midx)) {
++        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
++        return;
++    }
++#endif
+     if (mask < f->mask || len > f->mask) {
+         tlb_debug("forcing full flush midx %d ("
+                   "%016" VADDR_PRIx "/%016" VADDR_PRIx "+%016" VADDR_PRIx ")\n",
+@@ -683,15 +867,11 @@
+         return;
+     }
+ 
+-    /*
+-     * Check if we need to flush due to large pages.
+-     * Because large_page_mask contains all 1's from the msb,
+-     * we only need to test the end of the range.
+-     */
+-    if (((addr + len - 1) & d->large_page_mask) == d->large_page_addr) {
++    /* Check if we need to flush due to large pages.  */
++    if (tlb_range_hits_large_page(d, addr, len, mask)) {
+         tlb_debug("forcing full flush midx %d ("
+-                  "%016" VADDR_PRIx "/%016" VADDR_PRIx ")\n",
+-                  midx, d->large_page_addr, d->large_page_mask);
++                  "%016" VADDR_PRIx "-%016" VADDR_PRIx ")\n",
++                  midx, d->large_page_first, d->large_page_last);
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+         return;
+     }
+@@ -921,6 +1101,19 @@
+         unsigned int i;
+         unsigned int n = tlb_n_entries(&cpu->neg.tlb.f[mmu_idx]);
+ 
++#ifdef ARM_TCG_PL0_TLB
++        ARMPL0TLB *log = pl0_log(cpu, mmu_idx);
++
++        if (log) {
++            for (i = 0; i < log->fill_n; i++) {
++                uint32_t slot = log->fill_log[i];
++
++                tlb_reset_dirty_range_locked(&cpu->neg.tlb.f[mmu_idx].table[slot],
++                                             start1, length);
++            }
++            n = 0;
++        }
++#endif
+         for (i = 0; i < n; i++) {
+             tlb_reset_dirty_range_locked(&cpu->neg.tlb.f[mmu_idx].table[i],
+                                          start1, length);
+@@ -971,23 +1164,19 @@
+ static void tlb_add_large_page(CPUState *cpu, int mmu_idx,
+                                vaddr addr, uint64_t size)
+ {
+-    vaddr lp_addr = cpu->neg.tlb.d[mmu_idx].large_page_addr;
+-    vaddr lp_mask = ~(size - 1);
+-
+-    if (lp_addr == (vaddr)-1) {
+-        /* No previous large page.  */
+-        lp_addr = addr;
+-    } else {
+-        /* Extend the existing region to include the new page.
+-           This is a compromise between unnecessary flushes and
+-           the cost of maintaining a full variable size TLB.  */
+-        lp_mask &= cpu->neg.tlb.d[mmu_idx].large_page_mask;
+-        while (((lp_addr ^ addr) & lp_mask) != 0) {
+-            lp_mask <<= 1;
+-        }
+-    }
+-    cpu->neg.tlb.d[mmu_idx].large_page_addr = lp_addr & lp_mask;
+-    cpu->neg.tlb.d[mmu_idx].large_page_mask = lp_mask;
++    CPUTLBDesc *d = &cpu->neg.tlb.d[mmu_idx];
++    vaddr first = addr & ~(vaddr)(size - 1);
++    vaddr last = first | (size - 1);
++
++    /*
++     * Extend the region to the smallest interval covering the new page.
++     * This is a compromise between unnecessary flushes and the cost of
++     * maintaining a full variable size TLB.  Unlike an aligned power-of-2
++     * region, the interval never extends beyond the span of the large
++     * pages, e.g. from a kernel's linear map into its fixmap or vmalloc area.
++     */
++    d->large_page_first = MIN(d->large_page_first, first);
++    d->large_page_last = MAX(d->large_page_last, last);
+ }
+ 
+ static inline void tlb_set_compare(CPUTLBEntryFull *full, CPUTLBEntry *ent,
+@@ -1132,6 +1321,13 @@
+         tlb_n_used_entries_dec(cpu, mmu_idx);
+     }
+ 
++#ifdef ARM_TCG_PL0_TLB
++    ARMPL0TLB *log = pl0_log(cpu, mmu_idx);
++
++    if (log) {
++        pl0_record_locked(cpu, log, index, true);
++    }
++#endif
+     /* refill the tlb */
+     /*
+      * When memory region is ram, iotlb contains a TARGET_PAGE_BITS
+@@ -1313,6 +1509,14 @@
+             CPUTLBEntry tmptlb, *tlb = &cpu->neg.tlb.f[mmu_idx].table[index];
+ 
+             qemu_spin_lock(&cpu->neg.tlb.c.lock);
++#ifdef ARM_TCG_PL0_TLB
++            ARMPL0TLB *log = pl0_log(cpu, mmu_idx);
++
++            if (log && !pl0_record_locked(cpu, log, index, false)) {
++                qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++                return false;
++            }
++#endif
+             copy_tlb_helper_locked(&tmptlb, tlb);
+             copy_tlb_helper_locked(tlb, vtlb);
+             copy_tlb_helper_locked(vtlb, &tmptlb);
+--- a/accel/tcg/tcg-all.c
++++ b/accel/tcg/tcg-all.c
+@@ -41,6 +41,12 @@
+ #endif
+ #include "internal-common.h"
+ #include "cpu-param.h"
++#include "tcg/tcg.h"
++#if defined(TCG_A32_EDGE) && defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++#include "cpu.h"
++#include "exec/helper-proto.h"
++#include "tb-hash.h"
++#endif
+ 
+ 
+ struct TCGState {
+@@ -120,6 +126,21 @@
+     tcg_init(s->tb_size * MiB, s->splitwx_enabled, max_cpus);
+ 
+ #if defined(CONFIG_SOFTMMU)
++#if defined(TCG_A32_EDGE) && defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++    QEMU_BUILD_BUG_ON(TB_JMP_PAGE_BITS != 6 || TB_JMP_CACHE_BITS != 12);
++    QEMU_BUILD_BUG_ON(sizeof_field(CPUARMState, thumb) != 1);
++    QEMU_BUILD_BUG_ON(sizeof_field(CPUARMState, hflags.flags) != 4);
++    QEMU_BUILD_BUG_ON(sizeof_field(CPUARMState, condexec_bits) != 4);
++    QEMU_BUILD_BUG_ON(sizeof(one_insn_per_tb) != 1);
++    QEMU_BUILD_BUG_ON(R_TBFLAG_AM32_THUMB_SHIFT != 23);
++    QEMU_BUILD_BUG_ON((R_TBFLAG_ANY_AARCH64_STATE_MASK |
++                       R_TBFLAG_ANY_SS_ACTIVE_MASK) != 3);
++    tcg_ctx->a32.helper = HELPER(lookup_a32_edge);
++    tcg_ctx->a32.one_insn = &one_insn_per_tb;
++    tcg_ctx->a32.hflags = offsetof(CPUARMState, hflags.flags);
++    tcg_ctx->a32.thumb = offsetof(CPUARMState, thumb);
++    tcg_ctx->a32.condexec = offsetof(CPUARMState, condexec_bits);
++#endif
+     /*
+      * There's no guest base to take into account, so go ahead and
+      * initialize the prologue now.
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -273,11 +273,12 @@
+     /*
+      * Describe a region covering all of the large pages allocated
+      * into the tlb.  When any page within this region is flushed,
+-     * we must flush the entire tlb.  The region is matched if
+-     * (addr & large_page_mask) == large_page_addr.
+-     */
+-    vaddr large_page_addr;
+-    vaddr large_page_mask;
++     * we must flush the entire tlb.  The region is the inclusive
++     * interval [large_page_first, large_page_last], and is empty
++     * when large_page_first > large_page_last.
++     */
++    vaddr large_page_first;
++    vaddr large_page_last;
+     /* host time (in ns) at the beginning of the time window */
+     int64_t window_begin_ns;
+     /* maximum number of entries observed in the window */
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -73,6 +73,9 @@
+  * this op is equivalent to calling tcg_gen_exit_tb() with 0 as the argument.
+  */
+ void tcg_gen_lookup_and_goto_ptr(void);
++
++/* Complete a target lookup after checking CF_NO_GOTO_PTR. */
++void tcg_gen_goto_ptr(TCGv_ptr ptr);
+ 
+ void tcg_gen_plugin_cb(unsigned from);
+ void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo);
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -346,6 +346,13 @@
+     return i < ARRAY_SIZE(op->output_pref) ? op->output_pref[i] : 0;
+ }
+ 
++/* TCGContext is shared with the target-independent host emitter. */
++#if defined(HOST_X86_64) && defined(__linux__) && defined(__LP64__) && \
++    !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_DEBUG_TCG) && \
++    !defined(CONFIG_USER_ONLY)
++#define TCG_A32_EDGE 1
++#endif
++
+ struct TCGContext {
+     uint8_t *pool_cur, *pool_end;
+     TCGPool *pool_first, *pool_current, *pool_first_large;
+@@ -356,6 +363,14 @@
+     int nb_ops;
+     TCGType addr_type;            /* TCG_TYPE_I32 or TCG_TYPE_I64 */
+ 
++    /*
++     * Keep offsets identical in common plugin, system and user objects.
++     */
++    struct {
++        const void *helper, *entry;
++        const bool *one_insn;
++        int hflags, thumb, condexec;
++    } a32;
+     int page_mask;
+     uint8_t page_bits;
+     uint8_t tlb_dyn_max_bits;
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -855,6 +855,20 @@
+     uint32_t map, init, supported;
+ } ARMVQMap;
+ 
++#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY) && \
++    !defined(TARGET_AARCH64) && defined(HOST_X86_64) && \
++    defined(__linux__) && defined(__LP64__) && \
++    !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_DEBUG_TCG) && \
++    !defined(CONFIG_PLUGIN)
++#define ARM_TCG_PL0_TLB
++/* Private TCG state, not architectural or migrated. Protected by tlb.c.lock. */
++typedef struct ARMPL0TLB {
++    uint32_t *fill_log;
++    unsigned long *fill_map;
++    uint32_t fill_n;
++} ARMPL0TLB;
++#endif
++
+ /**
+  * ARMCPU:
+  * @env: #CPUARMState
+@@ -1138,6 +1152,10 @@
+ 
+     /* Generic timer counter frequency, in Hz */
+     uint64_t gt_cntfrq_hz;
++
++#ifdef ARM_TCG_PL0_TLB
++    ARMPL0TLB pl0_tlb;
++#endif
+ };
+ 
+ typedef struct ARMCPUInfo {
+--- a/target/arm/helper.h
++++ b/target/arm/helper.h
+@@ -97,6 +97,10 @@
+ 
+ DEF_HELPER_2(get_user_reg, i32, env, i32)
+ DEF_HELPER_3(set_user_reg, void, env, i32, i32)
++
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++DEF_HELPER_FLAGS_3(lookup_a32_edge, TCG_CALL_NO_WG_SE, cptr, env, i32, i32)
++#endif
+ 
+ DEF_HELPER_FLAGS_1(rebuild_hflags_m32_newel, TCG_CALL_NO_RWG, void, env)
+ DEF_HELPER_FLAGS_2(rebuild_hflags_m32, TCG_CALL_NO_RWG, void, env, int)
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -28,6 +28,7 @@
+ #include "semihosting/semihost.h"
+ #include "cpregs.h"
+ #include "exec/helper-proto.h"
++#include "exec/plugin-gen.h"
+ 
+ #define HELPER_H "helper.h"
+ #include "exec/helper-info.c.inc"
+@@ -2520,8 +2521,31 @@
+     return 1;
+ }
+ 
+-static void gen_goto_ptr(void)
+-{
++static void gen_branch_lookup(DisasContext *s)
++{
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    uint32_t cf = tb_cflags(s->base.tb);
++
++    if (TARGET_PAGE_BITS == 12 && !arm_dc_feature(s, ARM_FEATURE_M) &&
++        !arm_dc_feature(s, ARM_FEATURE_XSCALE) && !s->ss_active &&
++        !s->base.plugin_enabled &&
++        (cf & ~(CF_PARALLEL | CF_CLUSTER_MASK)) == CF_PCREL) {
++        /*
++         * Only an ordinary branch can use the source's FP and MMU
++         * state. VMSR and PSR/control changes end the TB generically.
++         * Thumb and IT state are live at the probe.
++         */
++        uint32_t stable = s->base.tb->cs_base &
++            ~(R_TBFLAG_AM32_THUMB_MASK | R_TBFLAG_AM32_CONDEXEC_MASK);
++        TCGv_ptr next = tcg_temp_new_ptr();
++
++        plugin_gen_disable_mem_helpers();
++        gen_helper_lookup_a32_edge(next, tcg_env, tcg_constant_i32(stable),
++                                   cpu_R[15]);
++        tcg_gen_goto_ptr(next);
++        return;
++    }
++#endif
+     tcg_gen_lookup_and_goto_ptr();
+ }
+ 
+@@ -2550,7 +2574,7 @@
+         tcg_gen_exit_tb(s->base.tb, n);
+     } else {
+         gen_update_pc(s, diff);
+-        gen_goto_ptr();
++        gen_branch_lookup(s);
+     }
+     s->base.is_jmp = DISAS_NORETURN;
+ }
+@@ -2587,7 +2611,7 @@
+          * and don't chain to another TB.
+          */
+         gen_update_pc(s, diff);
+-        gen_goto_ptr();
++        tcg_gen_lookup_and_goto_ptr();
+         s->base.is_jmp = DISAS_NORETURN;
+         break;
+     default:
+@@ -8107,9 +8131,10 @@
+             break;
+         case DISAS_UPDATE_NOCHAIN:
+             gen_update_pc(dc, curr_insn_len(dc));
+-            /* fall through */
++            tcg_gen_lookup_and_goto_ptr();
++            break;
+         case DISAS_JUMP:
+-            gen_goto_ptr();
++            gen_branch_lookup(dc);
+             break;
+         case DISAS_UPDATE_EXIT:
+             gen_update_pc(dc, curr_insn_len(dc));
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -300,7 +300,8 @@
+ }
+ 
+ /* is_jmp field values */
+-#define DISAS_JUMP      DISAS_TARGET_0 /* only pc was modified dynamically */
++/* Only PC/Thumb/IT may differ for the ordinary A32 dispatch fast path. */
++#define DISAS_JUMP      DISAS_TARGET_0
+ /* CPU state was modified dynamically; exit to main loop for interrupts. */
+ #define DISAS_UPDATE_EXIT  DISAS_TARGET_1
+ /* These instructions trap after executing, so the A32/T32 decoder must
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -3367,6 +3367,12 @@
+     tcg_gen_op1i(INDEX_op_goto_tb, 0, idx);
+ }
+ 
++void tcg_gen_goto_ptr(TCGv_ptr ptr)
++{
++    tcg_debug_assert(!(tcg_ctx->gen_tb->cflags & CF_NO_GOTO_PTR));
++    tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
++}
++
+ void tcg_gen_lookup_and_goto_ptr(void)
+ {
+     TCGv_ptr ptr;
+@@ -3379,6 +3385,6 @@
+     plugin_gen_disable_mem_helpers();
+     ptr = tcg_temp_ebb_new_ptr();
+     gen_helper_lookup_tb_ptr(ptr, tcg_env);
+-    tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
++    tcg_gen_goto_ptr(ptr);
+     tcg_temp_free_ptr(ptr);
+ }
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -96,8 +96,18 @@
+     DebugFrameFDEHeader fde;
+ } DebugFrameHeader;
+ 
++#if defined(TCG_A32_EDGE) && !defined(CONFIG_PLUGIN)
++#define TCG_A32_LATE_IO
++#define A32_IO_OFFSET ((intptr_t)offsetof(CPUState, neg.can_do_io) - \
++                       (intptr_t)sizeof(CPUState))
++#endif
++
+ struct TCGLabelQemuLdst {
+     bool is_ld;             /* qemu_ld: true, qemu_st: false */
++#ifdef TCG_A32_LATE_IO
++    bool clear_io;
++    bool restore_io;
++#endif
+     MemOpIdx oi;
+     TCGType type;           /* result type of a load */
+     TCGReg addr_reg;        /* reg index for guest virtual addr */
+@@ -6321,10 +6331,82 @@
+     tcg_out_helper_load_common_args(s, ldst, parm, info, next_arg);
+ }
+ 
++#ifdef TCG_A32_LATE_IO
++static bool a32_io_store(const TCGOp *op, bool value)
++{
++    return op->opc == INDEX_op_st8_i32 && op->args[1] == tcgv_ptr_arg(tcg_env) &&
++           (intptr_t)op->args[2] == A32_IO_OFFSET &&
++           arg_temp(op->args[0])->kind == TEMP_CONST &&
++           arg_temp(op->args[0])->val == value;
++}
++
++/*
++ * translator_loop sets can_do_io=false before the first instruction and
++ * true before the last. In an ordinary straight-line ARM block, without
++ * icount or plugins, only a slow guest access can observe the false value.
++ * Don't cross a call, an edge (including labels), or unknown side effects.
++ */
++static TCGOp *a32_io_end(TCGContext *s, TCGOp *op)
++{
++    if (!s->a32.helper || !tcg_use_softmmu || s->addr_type != TCG_TYPE_I32 ||
++        s->page_bits != 12 || !QSIMPLEQ_EMPTY(&s->ldst_labels) ||
++        (tb_cflags(s->gen_tb) & ~(CF_PARALLEL | CF_CLUSTER_MASK)) != CF_PCREL ||
++        !a32_io_store(op, false)) {
++        return NULL;
++    }
++    while ((op = QTAILQ_NEXT(op, link)) != NULL) {
++        switch (op->opc) {
++        case INDEX_op_st8_i32:
++            return a32_io_store(op, true) ? op : NULL;
++        case INDEX_op_qemu_ld_i32:
++        case INDEX_op_qemu_st_i32:
++        case INDEX_op_qemu_st8_i32:
++        case INDEX_op_qemu_ld_i64:
++        case INDEX_op_qemu_st_i64:
++        case INDEX_op_qemu_ld_i128:
++        case INDEX_op_qemu_st_i128:
++            break;
++        default:
++            if (tcg_op_defs[op->opc].flags & (TCG_OPF_BB_END |
++                    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS)) {
++                return NULL;
++            }
++            break;
++        }
++    }
++    return NULL;
++}
++
++/*
++ * The prefix cannot contain labels. All possible successors of the last
++ * instruction are in this suffix; check both sides of conditional exits.
++ * The native lookup sets true before any observable operation, as does
++ * cpu_tb_exec on return. Cold prefix accesses restore true on return.
++ */
++static bool a32_io_clean_tail(TCGContext *s, TCGOp *end)
++{
++    TCGOp *op = end;
++
++    while ((op = QTAILQ_NEXT(op, link)) != NULL) {
++        if (op->opc == INDEX_op_call && tcg_call_func(op) == s->a32.helper) {
++            continue;
++        }
++        if (tcg_op_defs[op->opc].flags & (TCG_OPF_CALL_CLOBBER |
++                                         TCG_OPF_SIDE_EFFECTS)) {
++            return false;
++        }
++    }
++    return true;
++}
++#endif
++
+ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+ {
+     int i, start_words, num_insns;
+     TCGOp *op;
++#ifdef TCG_A32_LATE_IO
++    TCGOp *io_end = NULL;
++#endif
+ 
+     if (unlikely(qemu_loglevel_mask(CPU_LOG_TB_OP)
+                  && qemu_log_in_addr_range(pc_start))) {
+@@ -6424,6 +6506,34 @@
+         TCGOpcode opc = op->opc;
+ 
+         switch (opc) {
++#ifdef TCG_A32_LATE_IO
++        case INDEX_op_st8_i32:
++            if (io_end == op) {
++                TCGLabelQemuLdst *l;
++                bool clean = a32_io_clean_tail(s, op);
++
++                /* The queue was empty before the prefix. Mark every stub
++                 * in it, independent of any stores emitted after a load. */
++                QSIMPLEQ_FOREACH(l, &s->ldst_labels, next) {
++                    l->clear_io = true;
++                    l->restore_io = clean;
++                }
++                io_end = NULL;
++                if (clean) {
++                    if (op->life & DEAD_ARG) {
++                        temp_dead(s, arg_temp(op->args[0]));
++                    }
++                    break;
++                }
++            } else if (num_insns < 0 && (io_end = a32_io_end(s, op))) {
++                if (op->life & DEAD_ARG) {
++                    temp_dead(s, arg_temp(op->args[0]));
++                }
++                break;
++            }
++            tcg_reg_alloc_op(s, op);
++            break;
++#endif
+         case INDEX_op_mov_i32:
+         case INDEX_op_mov_i64:
+         case INDEX_op_mov_vec:
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -21,6 +21,10 @@
+  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  * THE SOFTWARE.
+  */
++
++#ifdef TCG_A32_EDGE
++#include "accel/tcg/tb-jmp-cache.h"
++#endif
+ 
+ /* Used for function call generation. */
+ #define TCG_TARGET_STACK_ALIGN 16
+@@ -1917,6 +1921,11 @@
+ static void tcg_out_call(TCGContext *s, const tcg_insn_unit *dest,
+                          const TCGHelperInfo *info)
+ {
++#ifdef TCG_A32_EDGE
++    if (s->a32.entry && dest == s->a32.helper) {
++        dest = s->a32.entry;
++    }
++#endif
+     tcg_out_branch(s, 1, dest);
+ 
+ #ifndef _WIN32
+@@ -2032,6 +2041,26 @@
+     tcg_out8(s, 1);
+ }
+ 
++static void tcg_out_a32_clear_io(TCGContext *s, const TCGLabelQemuLdst *l)
++{
++#ifdef TCG_A32_LATE_IO
++    if (l->clear_io) {
++        tcg_out_modrm_offset(s, OPC_MOVB_EvIz, 0, TCG_AREG0, A32_IO_OFFSET);
++        tcg_out8(s, 0);
++    }
++#endif
++}
++
++static void tcg_out_a32_restore_io(TCGContext *s, const TCGLabelQemuLdst *l)
++{
++#ifdef TCG_A32_LATE_IO
++    if (l->restore_io) {
++        tcg_out_modrm_offset(s, OPC_MOVB_EvIz, 0, TCG_AREG0, A32_IO_OFFSET);
++        tcg_out8(s, 1);
++    }
++#endif
++}
++
+ /*
+  * Generate code for the slow path for a load at the end of block
+  */
+@@ -2046,9 +2075,11 @@
+         tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
+     }
+ 
++    tcg_out_a32_clear_io(s, l);
+     tcg_out_ld_helper_args(s, l, &ldst_helper_param);
+     tcg_out_branch(s, 1, qemu_ld_helpers[opc & MO_SIZE]);
+     tcg_out_ld_helper_ret(s, l, false, &ldst_helper_param);
++    tcg_out_a32_restore_io(s, l);
+ 
+     tcg_out_jmp(s, l->raddr);
+     return true;
+@@ -2068,8 +2099,10 @@
+         tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
+     }
+ 
++    tcg_out_a32_clear_io(s, l);
+     tcg_out_st_helper_args(s, l, &ldst_helper_param);
+     tcg_out_branch(s, 1, qemu_st_helpers[opc & MO_SIZE]);
++    tcg_out_a32_restore_io(s, l);
+ 
+     tcg_out_jmp(s, l->raddr);
+     return true;
+@@ -4298,6 +4331,95 @@
+       + TCG_TARGET_STACK_ALIGN - 1) \
+      & ~(TCG_TARGET_STACK_ALIGN - 1))
+ 
++#ifdef TCG_A32_EDGE
++/*
++ * One shared leaf for A32 ordinary exits. Use the SysV helper call frame,
++ * RDI = env, ESI = invariant flags2, EDX = pc. Keep all three intact
++ * for the tail call. Returning to a distinct jmp *%rax per caller
++ * preserves its branch prediction context.
++ */
++static void tcg_out_a32_probe(TCGContext *s)
++{
++    TCGLabel slow = {};
++    const TCGReg env = TCG_REG_RDI, stable = TCG_REG_ESI, pc = TCG_REG_EDX;
++    const TCGReg tb = TCG_REG_EAX, jc = TCG_REG_ECX, t = TCG_REG_R8;
++    const TCGReg f = TCG_REG_R9;
++
++#define CPU_OFS(m) ((int)offsetof(CPUState, m) - (int)sizeof(CPUState))
++    QEMU_BUILD_BUG_ON(sizeof_field(CPUJumpCache, array[0]) != 16);
++    QEMU_BUILD_BUG_ON(offsetof(CPUJumpCache, array[0].tb) % 8);
++    QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, cflags) % 4);
++    QEMU_BUILD_BUG_ON(sizeof_field(CPUState, singlestep_enabled) != 4);
++    QEMU_BUILD_BUG_ON(sizeof_field(CPUState, tcg_cflags) != 4);
++    tcg_out_label(s, &slow);
++    /*
++     * No literal pool or relocation allocation in the initial context:
++     * tcg_register_thread copies its pool pointers to every vCPU.
++     */
++    tcg_out_movi(s, TCG_TYPE_PTR, t, (uintptr_t)s->a32.helper);
++    tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, t);
++    s->a32.entry = tcg_splitwx_to_rx(s->code_ptr);
++
++    /* Same hash as tb_jmp_cache_hash_func_bits(pc, 12). */
++    tcg_out_ld(s, TCG_TYPE_PTR, jc, env, CPU_OFS(tb_jmp_cache));
++    tcg_out_mov(s, TCG_TYPE_I32, tb, pc);
++    tcg_out_shifti(s, SHIFT_SHR, tb, 6);
++    tgen_arithr(s, ARITH_XOR, tb, pc);
++    tcg_out_mov(s, TCG_TYPE_I32, t, tb);
++    tcg_out_shifti(s, SHIFT_SHR, t, 6);
++    tgen_arithi(s, ARITH_AND, t, 0xfc0, 0);
++    tgen_arithi(s, ARITH_AND, tb, 0x3f, 0);
++    tgen_arithr(s, ARITH_OR, tb, t);
++    tcg_out_shifti(s, SHIFT_SHL, tb, 4);
++    tgen_arithr(s, ARITH_ADD + P_REXW, jc, tb);
++    tcg_out_modrm_offset(s, OPC_MOVB_EvIz, 0, env, CPU_OFS(neg.can_do_io));
++    tcg_out8(s, 1);
++    /* Aligned x86 loads implement qatomic_read; remote clears are NULL. */
++    tcg_out_ld(s, TCG_TYPE_PTR, tb, jc, offsetof(CPUJumpCache, array[0].tb));
++    tcg_out_brcond(s, P_REXW, TCG_COND_EQ, tb, 0, 1, &slow, false);
++    /* SysV only defines the low 32 bits of our PC argument. */
++    tcg_out_mov(s, TCG_TYPE_I32, f, pc);
++    tcg_out_modrm_offset(s, OPC_CMP_GvEv + P_REXW, f, jc,
++                         offsetof(CPUJumpCache, array[0].pc));
++    tcg_out_jxx(s, JCC_JNE, &slow, false);
++
++    tcg_out_ld(s, TCG_TYPE_I32, f, env, s->a32.hflags);
++    tcg_out_brcond(s, 0, TCG_COND_TSTNE, f, 3, 1, &slow, false);
++    tcg_out_modrm_offset(s, OPC_MOVZBL, t, env, s->a32.thumb);
++    tcg_out_shifti(s, SHIFT_SHL, t, 23);
++    tgen_arithr(s, ARITH_OR, t, stable);
++    tcg_out_modrm_offset(s, OPC_CMP_GvEv + P_REXW, t, tb,
++                         offsetof(TranslationBlock, cs_base));
++    tcg_out_jxx(s, JCC_JNE, &slow, false);
++    tcg_out_modrm_offset(s, OPC_CMP_GvEv, f, tb,
++                         offsetof(TranslationBlock, flags));
++    tcg_out_jxx(s, JCC_JNE, &slow, false);
++
++    tcg_out_ld(s, TCG_TYPE_I32, t, env, s->a32.condexec);
++    tcg_out_modrm_offset(s, OPC_ARITH_GvEv | (ARITH_OR << 3),
++                         t, env, CPU_OFS(singlestep_enabled));
++    tcg_out_modrm_offset(s, OPC_ARITH_GvEv | (ARITH_OR << 3) | P_REXW,
++                         t, env, CPU_OFS(breakpoints.tqh_first));
++    tcg_out_jxx(s, JCC_JNE, &slow, false);
++    tcg_out_movi(s, TCG_TYPE_PTR, t, (uintptr_t)s->a32.one_insn);
++    tcg_out_modrm_offset(s, OPC_ARITH_EbIb, ARITH_CMP, t, 0);
++    tcg_out8(s, 0);
++    tcg_out_jxx(s, JCC_JNE, &slow, false);
++    tcg_out_movi(s, TCG_TYPE_PTR, t, (uintptr_t)&qemu_loglevel);
++    tcg_out_modrm_offset(s, OPC_GRP3_Ev, EXT3_TESTi, t, 0);
++    tcg_out32(s, CPU_LOG_TB_NOCHAIN | CPU_LOG_TB_CPU | CPU_LOG_EXEC);
++    tcg_out_jxx(s, JCC_JNE, &slow, false);
++    tcg_out_ld(s, TCG_TYPE_I32, t, env, CPU_OFS(tcg_cflags));
++    tcg_out_modrm_offset(s, OPC_CMP_GvEv, t, tb,
++                         offsetof(TranslationBlock, cflags));
++    tcg_out_jxx(s, JCC_JNE, &slow, false);
++    tcg_out_ld(s, TCG_TYPE_PTR, tb, tb, offsetof(TranslationBlock, tc.ptr));
++    tcg_out_opc(s, OPC_RET, 0, 0, 0);
++    g_assert(!s->pool_first && !s->pool_first_large);
++#undef CPU_OFS
++}
++#endif
++
+ /* Generate global QEMU prologue and epilogue code */
+ static void tcg_target_qemu_prologue(TCGContext *s)
+ {
+@@ -4364,6 +4486,11 @@
+         tcg_out_pop(s, tcg_target_callee_save_regs[i]);
+     }
+     tcg_out_opc(s, OPC_RET, 0, 0, 0);
++#ifdef TCG_A32_EDGE
++    if (s->a32.helper) {
++        tcg_out_a32_probe(s);
++    }
++#endif
+ }
+ 
+ static void tcg_out_tb_start(TCGContext *s)

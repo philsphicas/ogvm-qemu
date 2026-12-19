@@ -1,0 +1,216 @@
+accel/tcg: add guarded leaf fast path for AArch32 helper_lookup_tb_ptr
+
+Under ARMv7 system emulation on x86-64 TCG, helper_lookup_tb_ptr plus its
+nested call to cpu_get_tb_cpu_state accounts for a large fraction of host
+CPU time. Even on the common jump-cache hit path, the baseline helper
+spills six callee-saved registers, sets up a stack frame with a stack
+protector canary, makes an out-of-line call to cpu_get_tb_cpu_state,
+computes the jump-cache hash using a dynamic TARGET_PAGE_BITS load and
+variable shift, and runs separate guard checks.
+
+Split the existing body into a noinline slow path lookup_tb_ptr_slow() and
+add a guarded, leaf-on-hit fast path in HELPER(lookup_tb_ptr) for system
+mode A-profile AArch32 with 4 KiB pages (TARGET_PAGE_BITS == 12,
+!ARM_FEATURE_M, !ARM_FEATURE_XSCALE, AARCH64_STATE == 0, SS_ACTIVE == 0)
+when no single-stepping, breakpoints, one_insn_per_tb, or TB execution/
+nochain logging is active:
+- Set cpu->neg.can_do_io = true before the fast/slow split so hit semantics
+  match upstream exactly.
+- Share A-profile AArch32 DP_TBFLAG construction via arm_a32_tb_flags() in
+  target/arm/cpu.h between cpu_get_tb_cpu_state() and the fast path.
+- Factor tb_jmp_cache_hash_func_bits() in accel/tcg/tb-hash.h so the 12-bit
+  page specialization reuses the exact jump-cache hash formula.
+- Disabled under CONFIG_DEBUG_TCG so debug hflags/PC assertions still run.
+---
+--- a/accel/tcg/tb-hash.h
++++ b/accel/tcg/tb-hash.h
+@@ -43,12 +43,18 @@
+     return (tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK;
+ }
+ 
++static inline unsigned int tb_jmp_cache_hash_func_bits(vaddr pc, int page_bits)
++{
++    vaddr tmp;
++    int shift = page_bits - TB_JMP_PAGE_BITS;
++    tmp = pc ^ (pc >> shift);
++    return (((tmp >> shift) & TB_JMP_PAGE_MASK)
++           | (tmp & TB_JMP_ADDR_MASK));
++}
++
+ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+ {
+-    vaddr tmp;
+-    tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
+-    return (((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK)
+-           | (tmp & TB_JMP_ADDR_MASK));
++    return tb_jmp_cache_hash_func_bits(pc, TARGET_PAGE_BITS);
+ }
+ 
+ #else
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -3114,6 +3114,25 @@
+ #define EX_TBFLAG_M32(IN, WHICH)   FIELD_EX32(IN.flags2, TBFLAG_M32, WHICH)
+ #define EX_TBFLAG_AM32(IN, WHICH)  FIELD_EX32(IN.flags2, TBFLAG_AM32, WHICH)
+ 
++/*
++ * Populate the uncached A-profile AArch32 TB flags (excluding M-profile,
++ * XScale, and software single-step PSTATE.SS). Shared between
++ * cpu_get_tb_cpu_state() and the AArch32 helper_lookup_tb_ptr() fast path.
++ */
++static inline CPUARMTBFlags arm_a32_tb_flags(const CPUARMState *env)
++{
++    CPUARMTBFlags flags = env->hflags;
++
++    DP_TBFLAG_A32(flags, VECLEN, env->vfp.vec_len);
++    DP_TBFLAG_A32(flags, VECSTRIDE, env->vfp.vec_stride);
++    if (env->vfp.xregs[ARM_VFP_FPEXC] & (1 << 30)) {
++        DP_TBFLAG_A32(flags, VFPEN, 1);
++    }
++    DP_TBFLAG_AM32(flags, THUMB, env->thumb);
++    DP_TBFLAG_AM32(flags, CONDEXEC, env->condexec_bits);
++    return flags;
++}
++
+ /**
+  * sve_vq
+  * @env: the cpu context
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -11534,24 +11534,22 @@
+             if (mve_no_pred(env)) {
+                 DP_TBFLAG_M32(flags, MVE_NO_PRED, 1);
+             }
+-        } else {
++            DP_TBFLAG_AM32(flags, THUMB, env->thumb);
++            DP_TBFLAG_AM32(flags, CONDEXEC, env->condexec_bits);
++        } else if (arm_feature(env, ARM_FEATURE_XSCALE)) {
+             /*
+              * Note that XSCALE_CPAR shares bits with VECSTRIDE.
+              * Note that VECLEN+VECSTRIDE are RES0 for M-profile.
+              */
+-            if (arm_feature(env, ARM_FEATURE_XSCALE)) {
+-                DP_TBFLAG_A32(flags, XSCALE_CPAR, env->cp15.c15_cpar);
+-            } else {
+-                DP_TBFLAG_A32(flags, VECLEN, env->vfp.vec_len);
+-                DP_TBFLAG_A32(flags, VECSTRIDE, env->vfp.vec_stride);
+-            }
++            DP_TBFLAG_A32(flags, XSCALE_CPAR, env->cp15.c15_cpar);
+             if (env->vfp.xregs[ARM_VFP_FPEXC] & (1 << 30)) {
+                 DP_TBFLAG_A32(flags, VFPEN, 1);
+             }
+-        }
+-
+-        DP_TBFLAG_AM32(flags, THUMB, env->thumb);
+-        DP_TBFLAG_AM32(flags, CONDEXEC, env->condexec_bits);
++            DP_TBFLAG_AM32(flags, THUMB, env->thumb);
++            DP_TBFLAG_AM32(flags, CONDEXEC, env->condexec_bits);
++        } else {
++            flags = arm_a32_tb_flags(env);
++        }
+     }
+ 
+     /*
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -374,6 +374,34 @@
+         check_for_breakpoints_slow(cpu, pc, cflags);
+ }
+ 
++static const void * G_GNUC_NO_INLINE
++lookup_tb_ptr_slow(CPUArchState *env)
++{
++    CPUState *cpu = env_cpu(env);
++    TranslationBlock *tb;
++    vaddr pc;
++    uint64_t cs_base;
++    uint32_t flags, cflags;
++
++    cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
++
++    cflags = curr_cflags(cpu);
++    if (check_for_breakpoints(cpu, pc, &cflags)) {
++        cpu_loop_exit(cpu);
++    }
++
++    tb = tb_lookup(cpu, pc, cs_base, flags, cflags);
++    if (tb == NULL) {
++        return tcg_code_gen_epilogue;
++    }
++
++    if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
++        log_cpu_exec(pc, cpu, tb);
++    }
++
++    return tb->tc.ptr;
++}
++
+ /**
+  * helper_lookup_tb_ptr: quick check for next tb
+  * @env: current cpu state
+@@ -385,10 +413,6 @@
+ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+ {
+     CPUState *cpu = env_cpu(env);
+-    TranslationBlock *tb;
+-    vaddr pc;
+-    uint64_t cs_base;
+-    uint32_t flags, cflags;
+ 
+     /*
+      * By definition we've just finished a TB, so I/O is OK.
+@@ -398,23 +422,37 @@
+      * The next TB, if we chain to it, will clear the flag again.
+      */
+     cpu->neg.can_do_io = true;
+-    cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
+-
+-    cflags = curr_cflags(cpu);
+-    if (check_for_breakpoints(cpu, pc, &cflags)) {
+-        cpu_loop_exit(cpu);
+-    }
+-
+-    tb = tb_lookup(cpu, pc, cs_base, flags, cflags);
+-    if (tb == NULL) {
+-        return tcg_code_gen_epilogue;
+-    }
+-
+-    if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
+-        log_cpu_exec(pc, cpu, tb);
+-    }
+-
+-    return tb->tc.ptr;
++
++#if defined(TARGET_ARM) && !defined(CONFIG_USER_ONLY) && !defined(CONFIG_DEBUG_TCG)
++    if (likely(TARGET_PAGE_BITS == 12 &&
++               !arm_feature(env, ARM_FEATURE_M) &&
++               !arm_feature(env, ARM_FEATURE_XSCALE) &&
++               ((env->hflags.flags & (R_TBFLAG_ANY_AARCH64_STATE_MASK |
++                                      R_TBFLAG_ANY_SS_ACTIVE_MASK)) |
++                (uint32_t)cpu->singlestep_enabled |
++                (uintptr_t)QTAILQ_FIRST(&cpu->breakpoints) |
++                (uint32_t)qatomic_read(&one_insn_per_tb) |
++                (qemu_loglevel & (CPU_LOG_TB_NOCHAIN |
++                                  CPU_LOG_TB_CPU |
++                                  CPU_LOG_EXEC))) == 0)) {
++        vaddr pc = env->regs[15];
++        unsigned int hash = tb_jmp_cache_hash_func_bits(pc, 12);
++        CPUJumpCache *jc = cpu->tb_jmp_cache;
++        TranslationBlock *tb = qatomic_read(&jc->array[hash].tb);
++
++        if (likely(tb != NULL)) {
++            CPUARMTBFlags flags = arm_a32_tb_flags(env);
++
++            if (likely(jc->array[hash].pc == pc &&
++                       ((tb->cs_base ^ flags.flags2) |
++                        (tb->flags ^ flags.flags) |
++                        (tb_cflags(tb) ^ cpu->tcg_cflags)) == 0)) {
++                return tb->tc.ptr;
++            }
++        }
++    }
++#endif
++    return lookup_tb_ptr_slow(env);
+ }
+ 
+ /* Return the current PC from CPU, which may be cached in TB. */

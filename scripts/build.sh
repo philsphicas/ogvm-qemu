@@ -53,15 +53,19 @@ configure_args=(
 	--enable-kvm --enable-tcg --enable-slirp --enable-tpm --enable-fdt=system --enable-pixman
 	--enable-vhost-net --enable-vhost-kernel --enable-malloc-trim --enable-relocatable
 	--enable-tools --disable-guest-agent --disable-docs --disable-download --disable-werror
-	--extra-cflags="-ffile-prefix-map=$work/="
+	--enable-avx2 --enable-avx512bw --enable-lto --extra-cflags="-ffile-prefix-map=$work/="
 )
 mkdir "$work/build"
 (cd "$work/build" && PKG_CONFIG="$work/bin/pkg-config" "$src/configure" "${configure_args[@]}" >configure.log) ||
 	{ tail -40 "$work/build/configure.log" >&2; exit 1; }
 make -C "$work/build" -s -j"$(nproc)"
 
-# The qtests that the patches add, as <target>:<test>.
-for qtest in x86_64:xr17v35x-test arm:sdcard-test arm:arm-dacr-test arm:armada388-test; do
+# Retained checks, as <target>:<test>. xr17v35x-test is the UART patch's
+# qtest. boot-serial-test is the existing ARM system-mode TCG check:
+# raspi2b executes the 0018 leaf path (A-profile AArch32, 4 KiB pages);
+# microbit and stm32vldiscovery are M-profile, so they take the slow path
+# and still exercise the 0019 physical hint. None of them is virt-8.2.
+for qtest in x86_64:xr17v35x-test arm:boot-serial-test; do
 	QTEST_QEMU_BINARY="$work/build/qemu-system-${qtest%%:*}" "$work/build/tests/qtest/${qtest#*:}" >/dev/null ||
 		{ echo "qtest ${qtest#*:} failed" >&2; exit 1; }
 done
