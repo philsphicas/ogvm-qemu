@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus seven patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus eight patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the build it
 pins, checks it against a SHA256 pinned in ogvm and
 installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
@@ -34,6 +34,7 @@ name. Keep the previous build for instances that require that board.
 | 0027 | Specialize ordinary ARM branch dispatch and I/O bookkeeping on x86_64, enlarge the ARM user-access TLB and narrow unnecessary large-page flushes. |
 | 0028 | Invalidate cached code across a large mapping when a page or range flush drops the whole MMU index. |
 | 0029 | Backport QEMU's AArch32 `pointer_wrap` behavior for accesses spanning two pages. Only virtual addresses use the guest width; page-table walks can still use wider physical addresses. |
+| 0030 | Compute the cached CPU state flags (`hflags`) in one step for an ARMv7-A CPU without EL2 or EL3. Everything else uses QEMU's original code. |
 
 ### ARM translation tradeoffs
 
@@ -66,11 +67,25 @@ name. Keep the previous build for instances that require that board.
   different 4 KiB subpage can keep executing after the mapping changes.
   Ordinary single-page invalidations outside the span still clear just
   the affected jump-cache rows. These TCG changes do not accelerate KVM.
+- **CPU state flags.** QEMU recalculates the flags that decide how
+  instructions are translated and run whenever the ARM CPU changes mode,
+  and after most system register writes. The original code works out the
+  privilege level, security state and hypervisor settings separately for
+  floating point, memory and alignment. An ARMv7-A CPU without EL2 or EL3,
+  which is how `virt-8.2` presents the Cortex-A15 by default, has only one
+  possible answer to most of that, so `qemu-system-arm` fills in all the
+  flags in one pass over the live registers. The flags are still
+  recalculated just as often. Other CPUs, monitor and hyp modes, PAN, a
+  floating-point trap in `CPTR_EL3` and a caller whose exception level
+  does not match still use the original code. The shortcut repeats
+  upstream's rules for one kind of CPU, so compare it with
+  `target/arm/tcg/hflags.c` and `target/arm/helper.c` when changing the
+  QEMU version.
 
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-7d745d51738b`. The archive's full SHA256 is in
+`10.0.16-a583fd871d2c`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):

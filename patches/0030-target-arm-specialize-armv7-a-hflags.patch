@@ -1,0 +1,89 @@
+--- a/target/arm/tcg/hflags.c
++++ b/target/arm/tcg/hflags.c
+@@ -444,9 +444,53 @@
+     }
+ }
+ 
++/*
++ * ARMv7-A without EL2 or EL3 has just one translation regime. Compute
++ * its flags once from the live state instead of resolving the same EL,
++ * security state and HCR separately for FP, MMU and alignment. A negative
++ * known_el means the caller did not supply a translation-time EL.
++ */
++static inline bool try_rebuild_hflags_v7(CPUARMState *env, int known_el)
++{
++#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_AARCH64)
++    CPUARMTBFlags flags = {};
++    uint32_t cpsr = env->uncached_cpsr;
++    int mode = cpsr & CPSR_M;
++    bool user = mode == ARM_CPU_MODE_USR;
++    int fpen;
++    uint64_t sctlr;
++
++    if (!arm_feature(env, ARM_FEATURE_V7) || !arm_feature(env, ARM_FEATURE_V6) ||
++        arm_feature(env, ARM_FEATURE_M) || arm_feature(env, ARM_FEATURE_PMSA) ||
++        arm_feature(env, ARM_FEATURE_V8) || arm_feature(env, ARM_FEATURE_AARCH64) ||
++        arm_feature(env, ARM_FEATURE_EL2) || arm_feature(env, ARM_FEATURE_EL3) ||
++        is_a64(env) || mode == ARM_CPU_MODE_MON || mode == ARM_CPU_MODE_HYP ||
++        (known_el >= 0 && known_el != (user ? 0 : 1)) || (cpsr & CPSR_PAN) ||
++        FIELD_EX64(env->cp15.cptr_el[3], CPTR_EL3, TFP)) {
++        return false;
++    }
++
++    /* FPEN=1 grants only privileged access; FPEN=3 grants both. */
++    fpen = FIELD_EX64(env->cp15.cpacr_el1, CPACR_EL1, FPEN);
++    sctlr = env->cp15.sctlr_el[1];
++    DP_TBFLAG_ANY(flags, ALIGN_MEM, (sctlr & (SCTLR_A | SCTLR_M)) != SCTLR_M);
++    DP_TBFLAG_ANY(flags, PSTATE__IL, !!(cpsr & CPSR_IL));
++    DP_TBFLAG_ANY(flags, BE_DATA, arm_cpu_data_is_big_endian_a32(env, false));
++    DP_TBFLAG_A32(flags, NS, 1);
++    env->hflags = rebuild_hflags_common(env, fpen != 3 && (user || fpen != 1),
++                                        user ? ARMMMUIdx_E10_0 : ARMMMUIdx_E10_1,
++                                        flags);
++    return true;
++#else
++    return false;
++#endif
++}
++
+ void arm_rebuild_hflags(CPUARMState *env)
+ {
+-    env->hflags = rebuild_hflags_internal(env);
++    if (!try_rebuild_hflags_v7(env, -1)) {
++        env->hflags = rebuild_hflags_internal(env);
++    }
+ }
+ 
+ /*
+@@ -476,18 +520,23 @@
+  */
+ void HELPER(rebuild_hflags_a32_newel)(CPUARMState *env)
+ {
+-    int el = arm_current_el(env);
+-    int fp_el = fp_exception_el(env, el);
+-    ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
+-    env->hflags = rebuild_hflags_a32(env, fp_el, mmu_idx);
++    if (!try_rebuild_hflags_v7(env, -1)) {
++        int el = arm_current_el(env);
++        int fp_el = fp_exception_el(env, el);
++        ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
++
++        env->hflags = rebuild_hflags_a32(env, fp_el, mmu_idx);
++    }
+ }
+ 
+ void HELPER(rebuild_hflags_a32)(CPUARMState *env, int el)
+ {
+-    int fp_el = fp_exception_el(env, el);
+-    ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
+-
+-    env->hflags = rebuild_hflags_a32(env, fp_el, mmu_idx);
++    if (!try_rebuild_hflags_v7(env, el)) {
++        int fp_el = fp_exception_el(env, el);
++        ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
++
++        env->hflags = rebuild_hflags_a32(env, fp_el, mmu_idx);
++    }
+ }
+ 
+ void HELPER(rebuild_hflags_a64)(CPUARMState *env, int el)
