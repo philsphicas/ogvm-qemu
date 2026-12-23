@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus thirty-one patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus thirty-five patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the build it
 pins, checks it against a SHA256 pinned in ogvm and
 installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
@@ -58,6 +58,10 @@ name. Keep the previous build for instances that require that board.
 | 0051 | Check the TLB once for an ARM `LDM` or `STM`, and read integer literals on the page of the code straight from memory. |
 | 0052 | Reach the ARM flags and the TLB tables with shorter host instructions, and add a constant to the PC with a single one. |
 | 0053 | Take the carry and the overflow of ARM additions and subtractions from the host's flags, and test most conditions after a `CMP` or `SUBS` directly on its two operands. |
+| 0054 | Keep the headers, slow paths and other seldom used parts of translated blocks in a memory area of their own. |
+| 0055 | Give the table of 0035 4,096 sets instead of 1,024, selected by the physical address. |
+| 0056 | Remember the last targets of computed branches in a small table in front of that of 0035. One load and one comparison find most of them. |
+| 0057 | Let a direct jump skip the next block's check for interrupts if it goes forward within the same aligned 1 KiB of code. |
 
 ### ARM translation tradeoffs
 
@@ -135,16 +139,23 @@ name. Keep the previous build for instances that require that board.
   page when that page is first used again at the same privilege level. The
   links and table entries that lead to it can then be used again, without
   looking up each destination.
-- **Cost of jumps between pages.** Each ARM vCPU needs about 65 KiB for the
-  table, 32 KiB to list its records, and 8 MiB of address space for the
-  records themselves. The host has to provide memory only for the parts of
-  the 8 MiB that have been written. That depends on how widely the guest's
-  code, and the pages that it flushes from the TLB one by one, are spread
-  out. All vCPUs share one read-only mapping of 4 MiB without records. A
-  TLB flush also has to clear the records in use, and discarded code has to
-  be removed from the table of every vCPU. On these new paths, a jump to a
-  block that spans two pages always goes through C code, and so does a
-  linked jump whose destination has moved to different memory.
+- **Recent targets.** With 0056, generated code first looks for the target
+  of a computed branch by its virtual address, among up to 4,096 targets for
+  each vCPU and privilege level. That needs neither the record of the page
+  nor the table of 0035. An entry is removed when the guest invalidates the
+  page, and when QEMU discards the block. A new ASID clears all entries for
+  user mode.
+- **Cost of jumps between pages.** Each ARM vCPU needs about 260 KiB for the
+  table since 0055, 64 KiB for the recent targets and 32 KiB to list its
+  records. The records themselves need 8 MiB of address space. The host has
+  to provide memory only for the parts of the 8 MiB that have been written.
+  That depends on how widely the guest's code, and the pages that it flushes
+  from the TLB one by one, are spread out. All vCPUs share one read-only
+  mapping of about 4 MiB without records. A TLB flush also has to clear the
+  records in use and the recent targets, and discarded code has to be removed
+  from the tables of every vCPU. On these new paths, a jump to a block that
+  spans two pages always goes through C code, and so does a linked jump whose
+  destination has moved to different memory.
 - **Interrupts and exceptions.** Upstream QEMU takes the BQL for every
   exception that an ARM vCPU takes or returns from, for each read of a timer
   counter, and each time the main loop runs while a masked interrupt is
@@ -160,6 +171,18 @@ name. Keep the previous build for instances that require that board.
   `one-insn-per-tb`, nor in a page with a breakpoint. 0047 and 0048 are in
   code that `qemu-system-x86_64` shares, so it uses them too, but only under
   TCG.
+- **Code buffer.** 0054 maps a second area for the parts of blocks that
+  seldom run. It is as large as the buffer for translated code, rounded up to
+  chunks of 4 MiB. The host has to provide memory only for chunks that have
+  been used, but discarding all code does not give it back. This also applies
+  to `qemu-system-x86_64` under TCG. If the area cannot be mapped close
+  enough to the buffer, or is too small, QEMU keeps the parts together as
+  before, usually with a warning. A backtrace in a host debugger can end in
+  this area.
+- **Interrupts in forward jumps.** With 0057, not every block looks for a
+  pending interrupt. At most 512 instructions run between two checks. A single
+  block can already be that long, so this limit is not new, but a single
+  interrupt may be noticed later than before.
 - **Code shared with x86.** `qemu-system-x86_64` also shares parts of 0049
   (the count of used TLB entries), 0051 (the flush for a watchpoint) and
   0052 (the order of the TLB descriptors, and additions to a value in the
@@ -174,7 +197,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-24e9e133f168`. The archive's full SHA256 is in
+`10.0.16-68574c0a4079`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
