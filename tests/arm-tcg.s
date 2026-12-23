@@ -70,6 +70,38 @@
     bne     fail
     .endm
 
+    @ Change the ASID.
+    .macro asid value
+    mov     r1, #\value
+    mcr     p15, 0, r1, c13, c0, 1   @ CONTEXTIDR
+    isb
+    .endm
+
+    @ Map the page at r6 to \page, with an entry that is not global.
+    .macro map_asid page
+    ldr     r0, =low_pt+8
+    ldr     r1, =\page+SMALL+0x800   @ nG
+    str     r1, [r0]
+    dsb     ishst
+    isb
+    .endm
+
+    @ Remove that mapping again. The TLB may still have it.
+    .macro unmap_asid
+    ldr     r0, =low_pt+8
+    mov     r1, #0
+    str     r1, [r0]
+    dsb     ish
+    .endm
+
+    @ Look at the page at r6 from both privilege levels, and run its code.
+    .macro both_levels value
+    ldr     r0, [r6]
+    cmp     r0, #\value
+    bne     fail
+    probe   r6, \value, \value
+    .endm
+
     @ Branch to a misaligned ARM PC. The architecture leaves this open;
     @ QEMU takes a prefetch abort, and pabt returns IFAR in r0.
     .macro misaligned pc
@@ -188,6 +220,27 @@ _start:
     cmp     r0, #0x55
     cmpeq   r1, #0xaa
     bne     fail
+
+    @ The same for the words of a block transfer.
+    sub     r6, r7, #8
+    mov     r0, #1
+    mov     r1, #2
+    mov     r2, #3
+    mov     r3, #4
+    stm     r6, {r0-r3}
+    ldr     r0, [r7, #-4]
+    ldr     r1, [r7]
+    cmp     r0, #2
+    cmpeq   r1, #3
+    bne     fail
+    mov     r2, #0
+    mov     r3, #0
+    ldm     r6, {r0-r3}
+    cmp     r0, #1
+    cmpeq   r1, #2
+    cmpeq   r2, #3
+    cmpeq   r3, #4
+    bne     fail
     mov     r0, #'P'
     str     r0, [r11]
 
@@ -245,11 +298,31 @@ _start:
     cross   1
     remap   low_pt+4, r6, page_b+SMALL, c7
     cross   2
+
+    @ A translation for one ASID must not be used under another one, nor
+    @ after a TLBIASID.
+    mov     r6, #0x2000
+    asid    1
+    map_asid page_a
+    both_levels 1
+    unmap_asid
+    asid    2
+    map_asid page_b
+    both_levels 2
+    unmap_asid
+    mov     r1, #2
+    mcr     p15, 0, r1, c8, c7, 2    @ TLBIASID
+    dsb     ish
+    isb
+    map_asid page_a
+    both_levels 1
+    asid    0
     mov     r0, #'A'
     str     r0, [r11]
 
     @ Change only the instruction that supplies the marker, through the
     @ identity mapping. A cached translation at VA 4 must not survive.
+    probe   r4, 1, 1
     ldr     r0, =page_b+8
     ldr     r1, [r0]
     ldr     r0, =page_a+8
@@ -279,6 +352,17 @@ _start:
     bl      patch
     cmp     r0, #2
     bne     fail
+
+    @ A literal is data: a new value counts at once, without any cache
+    @ maintenance.
+    ldr     r6, =literal
+    mov     r3, #3
+1:  str     r3, [r6, #8]
+    blx     r6
+    cmp     r0, r3
+    bne     fail
+    subs    r3, r3, #1
+    bne     1b
     mov     r0, #'S'
     str     r0, [r11]
 
@@ -313,6 +397,74 @@ _start:
     add     r7, r4, #6
     misaligned r6
     misaligned r7
+
+    @ A block transfer that faults halfway reports the word that faulted,
+    @ and leaves the base as it was. VA 0x3000 is not mapped. The page
+    @ before it is, and is in the TLB after the first load.
+    ldr     r6, =0x2ff8
+    ldr     r0, [r6]
+    mov     r7, r6
+    adr     r9, 1f
+    ldm     r7!, {r0-r3}
+    b       fail
+1:  cmp     r0, #0x3000
+    cmpeq   r6, r7
+    bne     fail
+
+    @ Combine the flags of comparisons, additions and subtractions, and the
+    @ conditions that use them, into one number for all pairs of operands.
+    @ QEMU can test a condition that needs C or V on the operands, but not
+    @ once another conditional instruction has come in between. It tests the
+    @ opposite one, to skip an instruction, so use all eight.
+    ldr     r6, =operands
+    mov     r7, #0
+    mov     r8, #20
+2:  mov     r9, #20
+1:  ldr     r1, [r6, r8]
+    ldr     r2, [r6, r9]
+    mov     r0, #0
+    cmp     r1, r2
+    addhi   r0, r0, #1
+    cmp     r1, r2
+    addge   r0, r0, #2
+    cmp     r1, r2
+    addgt   r0, r0, #4
+    cmp     r1, r2
+    addcs   r0, r0, #16
+    addvs   r0, r0, #8
+    addmi   r0, r0, #32
+    cmp     r1, r2
+    addls   r0, r0, #0x80000
+    cmp     r1, r2
+    addlt   r0, r0, #0x100000
+    cmp     r1, r2
+    addle   r0, r0, #0x200000
+    cmp     r1, r2
+    addcc   r0, r0, #0x400000
+    cmn     r1, r2
+    addhi   r0, r0, #64
+    addge   r0, r0, #128
+    addgt   r0, r0, #256
+    addvs   r0, r0, #512
+    addcs   r0, r0, #1024
+    adds    r3, r1, r2
+    adcs    r3, r3, r2
+    mrs     r12, cpsr
+    lsr     r12, r12, #28
+    orr     r0, r0, r12, lsl #11
+    subs    r3, r1, r2
+    sbcs    r3, r3, r2
+    mrs     r12, cpsr
+    lsr     r12, r12, #28
+    orr     r0, r0, r12, lsl #15
+    eor     r7, r0, r7, ror #25
+    subs    r9, r9, #4
+    bpl     1b
+    subs    r8, r8, #4
+    bpl     2b
+    ldr     r0, =0x9003ef6d
+    cmp     r7, r0
+    bne     fail
 
     @ Let a pending interrupt in: SGI 0, which this CPU sends to itself,
     @ in three ways, and then that of the UART, which is number 33. Until
@@ -480,6 +632,14 @@ patched:
     mov     r0, #1
     bx      lr
 
+literal:
+    ldr     r0, 1f
+    bx      lr
+1:  .word   0
+
+operands:
+    .word   0, 1, 0x7fffffff, 0x80000000, 0x80000001, 0xffffffff
+
     @ Call the routine at r9 five times to unmask IRQs. The first two times
     @ nothing is pending, so that its jumps get linked. Before the others,
     @ store r8 at r5 to raise an interrupt, and leave translated code with
@@ -533,7 +693,7 @@ vectors:
     b       fail
     b       svc
     b       pabt
-    b       fail
+    b       dabt
     b       fail
     b       irq
     b       fail
@@ -542,6 +702,9 @@ svc:
     movs    pc, lr
 pabt:
     mrc     p15, 0, r0, c6, c0, 2    @ IFAR
+    movs    pc, r9
+dabt:
+    mrc     p15, 0, r0, c6, c0, 0    @ DFAR
     movs    pc, r9
 irq:                                 @ uses SP_irq, which is free
     mov     r6, r3
