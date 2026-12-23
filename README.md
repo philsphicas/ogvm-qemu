@@ -294,9 +294,11 @@ packages:
   jump waits for an interrupt from the other CPU. Several conditional branches
   in a row are taken in turn, also after the code that they lead to has
   changed, another one leads to a page that is remapped, and a fault follows a
-  branch that is not taken. A fourth run, with `virtualization=on`, starts in
-  Hyp mode and has a single stage. It checks that overwritten code is noticed
-  there, although the same address leads to another page in supervisor mode.
+  branch that is not taken. Neon code multiplies and interleaves, and it moves
+  several registers at once, also across two pages and up to a page that is
+  not mapped. A fourth run, with `virtualization=on`, starts in Hyp mode and
+  has a single stage. It checks that overwritten code is noticed there,
+  although the same address leads to another page in supervisor mode.
 
 The archive ships what ogvm runs:
 
