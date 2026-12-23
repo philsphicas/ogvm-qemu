@@ -1,0 +1,616 @@
+accel/tcg: find the targets of computed branches by physical address
+
+The target of a computed branch, such as a return, is looked up in the
+vCPU's jump cache by virtual address. Flushing an MMU index of the TLB
+empties that cache, and so does every discarded block, because with
+CF_PCREL a block may be in use at any virtual address. Each target then
+has to be found again in C code, even if its block still exists.
+
+Keep the targets of computed branches in another table per vCPU, by
+physical address. It has 1,024 sets of eight blocks, and bits 2 to 11 of
+the PC select the set. The tag of a block holds its physical page, bit 1
+of its PC, the Thumb bit and a number for all its other ARM flags except
+IT, and its lowest bit is set. For each branch, shared host code makes
+such a tag from the PC, the fetch record of its page, the live Thumb bit
+and the number, and compares it with all eight tags of the set. If none
+matches, C code makes the record if it is missing. Once there is one, it
+checks the set again before it looks for the block.
+
+An ordinary branch does not change the flags behind the number, so the
+number is known at translation time. The C code checks that it still
+describes the CPU state, and does an ordinary lookup if not. A block
+that may leave IT bits behind keeps using the probe of 0027. Without a
+record, the lowest bit of the tag is clear, so it matches no block. It
+does not match the tag 0 of an empty entry either, because the number is
+never 0.
+
+A TLB flush drops records but leaves the table alone. A discarded block
+is removed from the tables of all vCPUs. If a vCPU is adding it to its
+table at the same time, at least one of the two threads sees the other's
+change and removes the entry. A full TB flush clears the tables.
+
+The table is used under the same conditions as the probe of 0027, and
+only in the two MMU indexes that have records. It holds no blocks that
+span two pages, because only the first page is checked. MMIO, pages
+smaller than 4 KiB and QEMU RAM addresses at or above 4 GiB - 4 KiB get
+no record. A branch that uses the table goes through C code every time
+if it leads to any of these. The first 511 combinations of flags get a
+number, which all vCPUs share; blocks with others keep the probe of
+0027. The table takes about 65 KiB per vCPU, and discarding a block now
+checks one set in each table. Until the next patch, direct jumps to
+other pages use the table as well.
+---
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -355,6 +355,7 @@ typedef union IcountDecr {
+  * @plugin_mem_cbs: active plugin memory callbacks
+  * @plugin_mem_value_low: 64 lower bits of latest accessed mem value.
+  * @plugin_mem_value_high: 64 higher bits of latest accessed mem value.
++ * @jump_table: targets of computed branches, see CPUJumpTable.
+  * @fetch_page: what translated code sees of the records in CPUFetchMap.
+  */
+ typedef struct CPUNegativeOffsetState {
+@@ -370,6 +371,7 @@ typedef struct CPUNegativeOffsetState {
+     IcountDecr icount_decr;
+     bool can_do_io;
+     /* Last, so that translated code reaches them with a short offset. */
++    struct CPUJumpTable *jump_table;
+     const uint32_t *fetch_page[2];
+ } CPUNegativeOffsetState;
+ 
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -346,6 +346,9 @@ static inline TCGRegSet output_pref(const TCGOp *op, unsigned i)
+     return i < ARRAY_SIZE(op->output_pref) ? op->output_pref[i] : 0;
+ }
+ 
++/* Neither a known PC (physical PC + 1) nor an unknown one (even). */
++#define A32_LINK_UNBOUND  0xffffffffu
++
+ /* TCGContext is shared with the target-independent host emitter. */
+ #if defined(HOST_X86_64) && defined(__linux__) && defined(__LP64__) && \
+     !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_DEBUG_TCG) && \
+@@ -370,6 +373,8 @@ struct TCGContext {
+         const void *helper, *entry;
+         const bool *one_insn;
+         int hflags, thumb, condexec;
++        /* Computed branches: C helper and native probe. */
++        const void *jump, *jump_entry;
+     } a32;
+     int page_mask;
+     uint8_t page_bits;
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -99,4 +99,45 @@ static inline void fetch_map_set(CPUState *cpu, unsigned level,
+     map->page[level][pc >> 12] = phys_pc - pc + 1;
+ }
+ 
++#define JUMP_TABLE_SETS 1024
++#define JUMP_TABLE_WAYS 8
++
++#define JUMP_TAG_PC           0xfffff003u
++#define JUMP_TAG_THUMB_SHIFT  2
++#define JUMP_TAG_STATE_SHIFT  3
++
++/*
++ * Blocks reached by computed AArch32 branches, by physical address.
++ *
++ * A set holds blocks that begin at the same offset in any page. It can be
++ * chosen before the PC is translated, and invalidation can find it without
++ * knowing where a block is mapped. A tag is
++ *     ((PC + fetch record) & JUMP_TAG_PC) | exit state | Thumb
++ * so it has the physical page, everything else that selects a block, and
++ * bit 0 set if the page is known. Without a record bit 0 is clear and no
++ * tag matches. An empty way has tag 0.
++ *
++ * A TLB flush drops fetch records and leaves this table alone. Blocks leave
++ * it when they are invalidated. @code is relative to the prologue, which
++ * precedes all translated blocks.
++ *
++ * Only the owning vCPU's thread fills a way; any thread may zero a tag.
++ * Blocks on two pages are never entered.
++ */
++typedef struct CPUJumpSet {
++    uint32_t tag[JUMP_TABLE_WAYS];
++    uint32_t code[JUMP_TABLE_WAYS];
++} CPUJumpSet;
++
++typedef struct CPUJumpTable {
++    struct rcu_head rcu;
++    QEMU_ALIGNED(64) CPUJumpSet set[JUMP_TABLE_SETS];
++    uint8_t next[JUMP_TABLE_SETS];
++} CPUJumpTable;
++
++static inline unsigned jump_table_index(uint32_t pc)
++{
++    return (pc >> 2) % JUMP_TABLE_SETS;
++}
++
+ #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -3151,6 +3151,16 @@ static inline CPUARMTBFlags arm_a32_tb_flags(const CPUARMState *env)
+     return flags;
+ }
+ 
++/*
++ * A small number for everything in @flags but Thumb and IT state, or 0 if
++ * there are none left. An ordinary branch does not change that part of the
++ * flags, so its translation can use the number in place of the live value.
++ */
++#define ARM_A32_EXIT_STATES 512
++unsigned arm_a32_exit_state(CPUARMTBFlags flags);
++/* Whether @flags has exit state @state, and no IT state. */
++bool arm_a32_exit_state_is(unsigned state, CPUARMTBFlags flags);
++
+ /**
+  * sve_vq
+  * @env: the cpu context
+--- a/target/arm/helper.h
++++ b/target/arm/helper.h
+@@ -100,6 +100,7 @@ DEF_HELPER_3(set_user_reg, void, env, i32, i32)
+ 
+ #if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
+ DEF_HELPER_FLAGS_3(lookup_a32_edge, TCG_CALL_NO_WG_SE, cptr, env, i32, i32)
++DEF_HELPER_FLAGS_4(lookup_a32_jump, TCG_CALL_NO_WG_SE, cptr, env, i32, i32, ptr)
+ #endif
+ 
+ DEF_HELPER_FLAGS_1(rebuild_hflags_m32_newel, TCG_CALL_NO_RWG, void, env)
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -775,6 +775,9 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
+         tcg_flush_jmp_cache(cpu);
+ #if defined(TARGET_ARM) && !defined(TARGET_AARCH64) && !defined(CONFIG_USER_ONLY)
+         tcg_flush_phys_hint(cpu);
++#endif
++#ifdef TCG_A32_LINKS
++        memset(cpu->neg.jump_table->set, 0, sizeof(cpu->neg.jump_table->set));
+ #endif
+     }
+ 
+@@ -897,6 +900,28 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
+     qemu_spin_unlock(&dest->jmp_lock);
+ }
+ 
++/* Remove an invalid block from the tables of computed branch targets. */
++static void tb_jump_table_inval_tb(TranslationBlock *tb)
++{
++#ifdef TCG_A32_LINKS
++    unsigned i = jump_table_index(tb_page_addr0(tb));
++    uint32_t code = tb->tc.ptr - (void *)tcg_qemu_tb_exec;
++    CPUState *cpu;
++
++    /* Pairs with jump_table_set(). CF_INVALID has been set. */
++    smp_mb();
++    CPU_FOREACH(cpu) {
++        CPUJumpSet *set = &cpu->neg.jump_table->set[i];
++
++        for (unsigned way = 0; way < JUMP_TABLE_WAYS; way++) {
++            if (qatomic_read(&set->code[way]) == code) {
++                qatomic_set(&set->tag[way], 0);
++            }
++        }
++    }
++#endif
++}
++
+ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+ {
+     CPUState *cpu;
+@@ -951,6 +976,7 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
+ 
+         /* remove the TB from the hash list */
+         tb_jmp_cache_inval_tb(tb);
++        tb_jump_table_inval_tb(tb);
+ 
+         /* suppress this TB from the two jump lists */
+         tb_remove_from_jmp_list(tb, 0);
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -33,6 +33,7 @@
+ #include "qemu/rcu.h"
+ #include "exec/log.h"
+ #include "qemu/main-loop.h"
++#include "qemu/memalign.h"
+ #include "exec/cpu-all.h"
+ #include "system/cpu-timers.h"
+ #include "exec/replay-core.h"
+@@ -824,6 +825,22 @@ static bool a32_settings_allow_links(bool one_insn, int loglevel)
+ /* The empty table, which is mapped read-only and serves every vCPU. */
+ static const uint32_t *no_fetch_records;
+ 
++/*
++ * Whether one_insn_per_tb and qemu_loglevel allow links. They change one at
++ * a time, so reading both could combine values that were never in force
++ * together. Read what a32_change_settings() made of them, in one load, as
++ * the links do.
++ */
++static bool a32_links_enabled(CPUState *cpu)
++{
++    return qatomic_read(&cpu->neg.fetch_page[0]) != no_fetch_records;
++}
++
++static bool a32_links_allowed(CPUState *cpu)
++{
++    return !a32_may_stop(cpu) && a32_links_enabled(cpu);
++}
++
+ static void a32_use_fetch_records(CPUState *cpu, bool use)
+ {
+     for (unsigned level = 0; level < 2; level++) {
+@@ -893,6 +910,125 @@ static bool a32_init_links(Error **errp)
+     qemu_store_loglevel = a32_store_loglevel;
+     return true;
+ }
++
++/*
++ * Go to @code, unless a setting has changed since a32_links_allowed(). A
++ * lookup also checks the log level last.
++ */
++static const void *a32_enter(CPUArchState *env, const void *code)
++{
++    if (unlikely(!a32_links_enabled(env_cpu(env)))) {
++        return lookup_tb_ptr_slow(env);
++    }
++    return code;
++}
++
++/*
++ * Return the physical PC plus one, using the vCPU's record for the page of
++ * @pc and MMU index @mmu_idx; make that record if there is none. Return 0 if
++ * there cannot be one, in which case only an ordinary lookup will do.
++ *
++ * This may raise an exception: all of the guest state must be in place.
++ */
++static uint32_t a32_fetch_key(CPUArchState *env, unsigned mmu_idx, uint32_t pc)
++{
++    CPUState *cpu = env_cpu(env);
++    unsigned level = mmu_idx >> 1;
++    uint32_t record;
++
++    if (unlikely((mmu_idx & ~2) || !a32_links_allowed(cpu))) {
++        return 0;
++    }
++    record = cpu->fetch_map->page[level][pc >> 12];
++    if (!record) {
++        tb_page_addr_t phys_pc = get_page_addr_code(env, pc);
++
++        /* MMIO, a page smaller than ours, or no room below the unbound key. */
++        if (unlikely(phys_pc >= (A32_LINK_UNBOUND & TARGET_PAGE_MASK))) {
++            return 0;
++        }
++        fetch_map_set(cpu, level, pc, phys_pc);
++        record = cpu->fetch_map->page[level][pc >> 12];
++    }
++    return pc + record;
++}
++
++static void jump_table_free(CPUJumpTable *jt)
++{
++    qemu_vfree(jt);
++}
++
++static void jump_table_set(CPUState *cpu, uint32_t pc, uint32_t tag,
++                           TranslationBlock *tb)
++{
++    CPUJumpTable *jt = cpu->neg.jump_table;
++    unsigned i = jump_table_index(pc);
++    CPUJumpSet *set = &jt->set[i];
++    unsigned way;
++
++    for (way = 0; way < JUMP_TABLE_WAYS; way++) {
++        if (!qatomic_read(&set->tag[way])) {
++            break;
++        }
++    }
++    if (way == JUMP_TABLE_WAYS) {
++        way = jt->next[i]++ % JUMP_TABLE_WAYS;
++    }
++    qatomic_set(&set->code[way], tb->tc.ptr - (void *)tcg_qemu_tb_exec);
++    qatomic_set(&set->tag[way], tag);
++    /*
++     * Pairs with tb_jump_table_inval_tb(): either it finds the way that
++     * we have just filled, or we find that the block is no longer valid.
++     */
++    smp_mb();
++    if (unlikely(tb_cflags(tb) & CF_INVALID)) {
++        qatomic_set(&set->tag[way], 0);
++    }
++}
++
++/*
++ * The target of a computed branch was not in the table, or nothing is known
++ * about its page. The native probe tail-calls this with only @env and @state,
++ * an exit state in its position within a tag, still in place.
++ */
++const void *HELPER(lookup_a32_jump)(CPUArchState *env, uint32_t state,
++                                    uint32_t clobbered_pc, void *clobbered_map)
++{
++    CPUState *cpu = env_cpu(env);
++    CPUARMTBFlags flags = arm_a32_tb_flags(env);
++    uint32_t pc = env->regs[15];
++    TranslationBlock *tb;
++    uint32_t key, tag;
++    CPUJumpSet *set;
++
++    /* See helper_lookup_tb_ptr. */
++    cpu->neg.can_do_io = true;
++
++    key = a32_fetch_key(env, EX_TBFLAG_ANY(flags, MMUIDX), pc);
++    if (unlikely(!key || !arm_a32_exit_state_is(state >> JUMP_TAG_STATE_SHIFT,
++                                                flags))) {
++        return lookup_tb_ptr_slow(env);
++    }
++    tag = (key & JUMP_TAG_PC) | state | (env->thumb << JUMP_TAG_THUMB_SHIFT);
++
++    /* Usually only the record was missing, after a TLB flush. */
++    set = &cpu->neg.jump_table->set[jump_table_index(pc)];
++    for (unsigned way = 0; way < JUMP_TABLE_WAYS; way++) {
++        if (qatomic_read(&set->tag[way]) == tag) {
++            return a32_enter(env, (void *)tcg_qemu_tb_exec + set->code[way]);
++        }
++    }
++
++    tb = tb_lookup_phys(cpu, pc, flags.flags2, flags.flags, cpu->tcg_cflags,
++                        key - 1);
++    if (!tb) {
++        return tcg_code_gen_epilogue;
++    }
++    if (tb_page_addr1(tb) == -1) {
++        jump_table_set(cpu, pc, tag, tb);
++    }
++    return a32_enter(env, tb->tc.ptr);
++}
+ #endif
+ 
+ static inline bool cpu_handle_halt(CPUState *cpu)
+@@ -1327,6 +1463,9 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+     a32_use_fetch_records(cpu,
+         a32_settings_allow_links(qatomic_read(&one_insn_per_tb),
+                                  qatomic_read(&qemu_loglevel)));
++    cpu->neg.jump_table = qemu_memalign(__alignof__(CPUJumpTable),
++                                        sizeof(CPUJumpTable));
++    memset(cpu->neg.jump_table, 0, sizeof(CPUJumpTable));
+ #endif
+     tlb_init(cpu);
+ #ifndef CONFIG_USER_ONLY
+@@ -1351,6 +1490,10 @@ void tcg_exec_unrealizefn(CPUState *cpu)
+     }
+ #endif
+ #ifdef TCG_A32_LINKS
++    if (cpu->neg.jump_table) {
++        /* Other vCPUs may be invalidating blocks. */
++        call_rcu(cpu->neg.jump_table, jump_table_free, rcu);
++    }
+     g_free(cpu->fetch_map);
+ #endif
+     g_free_rcu(cpu->tb_jmp_cache, rcu);
+--- a/accel/tcg/tcg-all.c
++++ b/accel/tcg/tcg-all.c
+@@ -144,6 +144,7 @@ static int tcg_init_machine(MachineState *ms)
+     /* The fetch records are for these two MMU indexes. */
+     QEMU_BUILD_BUG_ON((ARMMMUIdx_E10_0 & ARM_MMU_IDX_COREIDX_MASK) != 0);
+     QEMU_BUILD_BUG_ON((ARMMMUIdx_E10_1 & ARM_MMU_IDX_COREIDX_MASK) != 2);
++    tcg_ctx->a32.jump = HELPER(lookup_a32_jump);
+ #endif
+     /*
+      * There's no guest base to take into account, so go ahead and
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -2522,15 +2522,68 @@ static int disas_dsp_insn(DisasContext *s, uint32_t insn)
+     return 1;
+ }
+ 
+-static void gen_branch_lookup(DisasContext *s)
+-{
+ #if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++/* Whether this TB may leave through the native probe or guarded links. */
++static bool use_a32_exits(DisasContext *s)
++{
+     uint32_t cf = tb_cflags(s->base.tb);
+ 
+-    if (TARGET_PAGE_BITS == 12 && !arm_dc_feature(s, ARM_FEATURE_M) &&
++    return TARGET_PAGE_BITS == 12 && !arm_dc_feature(s, ARM_FEATURE_M) &&
+         !arm_dc_feature(s, ARM_FEATURE_XSCALE) && !s->ss_active &&
+         !s->base.plugin_enabled &&
+-        (cf & ~(CF_PARALLEL | CF_CLUSTER_MASK)) == CF_PCREL) {
++        (cf & ~(CF_PARALLEL | CF_CLUSTER_MASK)) == CF_PCREL;
++}
++
++/*
++ * Whether they may do so without looking at the state that they leave in env,
++ * apart from the PC and Thumb: it must follow from the TB's own flags. E10_0
++ * and E10_1 are the MMU indexes for which a vCPU has fetch records.
++ */
++static bool use_fetch_records(DisasContext *s)
++{
++    return use_a32_exits(s) && (get_mem_index(s) & ~2) == 0 &&
++        !s->condexec_stored;
++}
++
++/* In order of first use, from 1. An entry is set once; a free one is 0. */
++static uint64_t a32_exit_states[ARM_A32_EXIT_STATES];
++
++static uint64_t a32_exit_state_key(CPUARMTBFlags flags)
++{
++    /* Thumb is not part of the state. Set it so that no key is 0. */
++    DP_TBFLAG_AM32(flags, THUMB, 1);
++    return deposit64(flags.flags, 32, 32, flags.flags2);
++}
++
++unsigned arm_a32_exit_state(CPUARMTBFlags flags)
++{
++    uint64_t want;
++
++    DP_TBFLAG_AM32(flags, CONDEXEC, 0);
++    want = a32_exit_state_key(flags);
++    for (unsigned i = 1; i < ARM_A32_EXIT_STATES; i++) {
++        uint64_t have = qatomic_read(&a32_exit_states[i]);
++
++        if (!have) {
++            have = qatomic_cmpxchg(&a32_exit_states[i], 0, want);
++        }
++        if (!have || have == want) {
++            return i;
++        }
++    }
++    return 0;
++}
++
++bool arm_a32_exit_state_is(unsigned state, CPUARMTBFlags flags)
++{
++    return qatomic_read(&a32_exit_states[state]) == a32_exit_state_key(flags);
++}
++#endif
++
++static void gen_branch_lookup(DisasContext *s)
++{
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    if (use_a32_exits(s)) {
+         /*
+          * Only an ordinary branch can use the source's FP and MMU
+          * state. VMSR and PSR/control changes end the TB generically.
+@@ -2539,10 +2592,26 @@ static void gen_branch_lookup(DisasContext *s)
+         uint32_t stable = s->base.tb->cs_base &
+             ~(R_TBFLAG_AM32_THUMB_MASK | R_TBFLAG_AM32_CONDEXEC_MASK);
+         TCGv_ptr next = tcg_temp_new_ptr();
++        unsigned state = 0;
+ 
+         plugin_gen_disable_mem_helpers();
+-        gen_helper_lookup_a32_edge(next, tcg_env, tcg_constant_i32(stable),
+-                                   cpu_R[15]);
++        if (use_fetch_records(s)) {
++            state = arm_a32_exit_state(arm_tbflags_from_tb(s->base.tb));
++        }
++        if (state) {
++            TCGv_ptr map = tcg_temp_new_ptr();
++
++            tcg_gen_ld_ptr(map, tcg_env,
++                           offsetof(ARMCPU, parent_obj.neg.fetch_page) +
++                           (get_mem_index(s) >> 1) * sizeof(uint32_t *) -
++                           offsetof(ARMCPU, env));
++            gen_helper_lookup_a32_jump(next, tcg_env,
++                                       tcg_constant_i32(state << 3),
++                                       cpu_R[15], map);
++        } else {
++            gen_helper_lookup_a32_edge(next, tcg_env,
++                                       tcg_constant_i32(stable), cpu_R[15]);
++        }
+         tcg_gen_goto_ptr(next);
+         return;
+     }
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -6388,7 +6388,8 @@ static bool a32_io_clean_tail(TCGContext *s, TCGOp *end)
+     TCGOp *op = end;
+ 
+     while ((op = QTAILQ_NEXT(op, link)) != NULL) {
+-        if (op->opc == INDEX_op_call && tcg_call_func(op) == s->a32.helper) {
++        if (op->opc == INDEX_op_call && (tcg_call_func(op) == s->a32.helper ||
++                                         tcg_call_func(op) == s->a32.jump)) {
+             continue;
+         }
+         if (tcg_op_defs[op->opc].flags & (TCG_OPF_CALL_CLOBBER |
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -370,6 +370,7 @@ static bool tcg_target_const_match(int64_t val, int ct,
+ #define OPC_PMINUW      (0x3a | P_EXT38 | P_DATA16)
+ #define OPC_PMINUD      (0x3b | P_EXT38 | P_DATA16)
+ #define OPC_VPMINUQ     (0x3b | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
++#define OPC_PMOVMSKB    (0xd7 | P_EXT | P_DATA16)
+ #define OPC_PMOVSXBW    (0x20 | P_EXT38 | P_DATA16)
+ #define OPC_PMOVSXWD    (0x23 | P_EXT38 | P_DATA16)
+ #define OPC_PMOVSXDQ    (0x25 | P_EXT38 | P_DATA16)
+@@ -1924,6 +1925,8 @@ static void tcg_out_call(TCGContext *s, const tcg_insn_unit *dest,
+ #ifdef TCG_A32_EDGE
+     if (s->a32.entry && dest == s->a32.helper) {
+         dest = s->a32.entry;
++    } else if (s->a32.jump_entry && dest == s->a32.jump) {
++        dest = s->a32.jump_entry;
+     }
+ #endif
+     tcg_out_branch(s, 1, dest);
+@@ -4418,6 +4421,75 @@ static void tcg_out_a32_probe(TCGContext *s)
+     g_assert(!s->pool_first && !s->pool_first_large);
+ #undef CPU_OFS
+ }
++
++/*
++ * Shared by all computed branches: find the block in CPUJumpTable. The
++ * arguments are those of helper_lookup_a32_jump(), which gets the first two
++ * intact if there is no match. Every register that a call may clobber is free.
++ *
++ * Nothing here tests the conditions in a32_links_allowed(): while one is in
++ * force the caller, which loads @map for each branch, gets no fetch records.
++ */
++static void tcg_out_a32_jump(TCGContext *s)
++{
++    TCGLabel slow = {};
++    const TCGReg env = TCG_REG_RDI, state = TCG_REG_ESI, pc = TCG_REG_EDX;
++    const TCGReg map = TCG_REG_ECX, tag = TCG_REG_EAX, thumb = TCG_REG_R8;
++    const TCGReg set = TCG_REG_EDX, mask = TCG_REG_EAX, code = TCG_REG_EAX;
++    const TCGReg tags = TCG_REG_XMM0, tags2 = TCG_REG_XMM1;
++    const int tag0 = offsetof(CPUJumpTable, set[0].tag[0]);
++
++#define CPU_OFS(m) ((int)offsetof(CPUState, m) - (int)sizeof(CPUState))
++    QEMU_BUILD_BUG_ON(sizeof(CPUJumpSet) != 64 || JUMP_TABLE_WAYS != 8);
++    QEMU_BUILD_BUG_ON(JUMP_TABLE_SETS * 4 != 1 << 12);
++    QEMU_BUILD_BUG_ON(offsetof(CPUJumpTable, set) % 16);
++    tcg_out_label(s, &slow);
++    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R8, (uintptr_t)s->a32.jump);
++    tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, TCG_REG_R8);
++    while (!QEMU_PTR_IS_ALIGNED(s->code_ptr, 64)) {
++        tcg_out8(s, 0xcc);
++    }
++    s->a32.jump_entry = tcg_splitwx_to_rx(s->code_ptr);
++
++    /* The tag. An unknown page has a record of 0. */
++    tcg_out_mov(s, TCG_TYPE_I32, tag, pc);
++    tcg_out_shifti(s, SHIFT_SHR, tag, 12);
++    tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv, tag, map, tag, 2, 0);
++    tgen_arithr(s, ARITH_ADD, tag, pc);
++    tcg_out_modrm_offset(s, OPC_MOVZBL, thumb, env, s->a32.thumb);
++    tgen_arithi(s, ARITH_AND, tag, JUMP_TAG_PC, 0);
++    tgen_arithr(s, ARITH_OR, tag, state);
++    tcg_out_modrm_sib_offset(s, OPC_LEA, tag, tag, thumb,
++                             JUMP_TAG_THUMB_SHIFT, 0);
++    /* The set. */
++    tgen_arithi(s, ARITH_AND, pc, (JUMP_TABLE_SETS - 1) << 2, 0);
++    tcg_out_shifti(s, SHIFT_SHL, pc, 4);
++    tcg_out_modrm_offset(s, OPC_ADD_GvEv + P_REXW, set, env,
++                         CPU_OFS(neg.jump_table));
++    /* Compare all of its tags, giving two mask bits per way. */
++    tcg_out_modrm(s, OPC_MOVD_VyEy, tags, tag);
++    tcg_out_modrm(s, OPC_PSHUFD, tags, tags);
++    tcg_out8(s, 0);
++    tcg_out_modrm(s, OPC_MOVDQA_VxWx, tags2, tags);
++    tcg_out_modrm_offset(s, OPC_PCMPEQD, tags, set, tag0);
++    tcg_out_modrm_offset(s, OPC_PCMPEQD, tags2, set, tag0 + 16);
++    tcg_out_modrm(s, OPC_PACKSSDW, tags, tags2);
++    tcg_out_modrm(s, OPC_PMOVMSKB, mask, tags);
++    tcg_out_modrm(s, OPC_TESTL, mask, mask);
++    tcg_out_jxx(s, JCC_JE, &slow, false);
++    /* The mask is not zero, for which TZCNT decoded as BSF is the same. */
++    tcg_out_modrm(s, OPC_TZCNT, mask, mask);
++    tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv, code, set, mask, 1,
++                             tag0 + offsetof(CPUJumpSet, code));
++    tcg_out_modrm_offset(s, OPC_MOVB_EvIz, 0, env, CPU_OFS(neg.can_do_io));
++    tcg_out8(s, 1);
++    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_ECX,
++                 (uintptr_t)tcg_splitwx_to_rx(s->code_buf));
++    tgen_arithr(s, ARITH_ADD + P_REXW, code, TCG_REG_ECX);
++    tcg_out_opc(s, OPC_RET, 0, 0, 0);
++    g_assert(!s->pool_first && !s->pool_first_large);
++#undef CPU_OFS
++}
+ #endif
+ 
+ /* Generate global QEMU prologue and epilogue code */
+@@ -4489,6 +4561,7 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+ #ifdef TCG_A32_EDGE
+     if (s->a32.helper) {
+         tcg_out_a32_probe(s);
++        tcg_out_a32_jump(s);
+     }
+ #endif
+ }

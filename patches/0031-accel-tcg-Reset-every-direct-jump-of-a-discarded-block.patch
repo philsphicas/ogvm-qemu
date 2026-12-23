@@ -1,0 +1,66 @@
+accel/tcg: reset every direct jump of a discarded block
+
+This is a bug in upstream QEMU 10.0.16. When the guest overwrites code,
+QEMU discards the blocks that were translated from it. A discarded block
+is taken off its destination's list of incoming jumps, but its own jump
+is reset only if it leads back to the same block. A vCPU may still be
+running the discarded block. If the destination is discarded next, its
+list no longer has the jump, so nothing resets it, and the vCPU goes on
+to the destination's old code. An ISB does not prevent this: it ends the
+block, but with a direct jump if the next instruction is on the same
+page.
+
+Reset the jump whenever a discarded block is taken off its destination's
+list. The destination's lock is held there, and the low bit that is
+already set in jmp_dest keeps this jump from being linked again. A vCPU
+that reaches the jump returns to the main loop, which looks up the next
+block and does not find discarded ones.
+
+The fix is compiled only where TCG_A32_LINKS is defined: in
+qemu-system-arm on 64-bit x86 Linux hosts, under the same conditions as
+the branch probe of 0027. The comment on the macro describes what later
+patches add to these builds. Other builds, including qemu-system-x86_64,
+still have the bug.
+---
+--- a/accel/tcg/internal-target.h
++++ b/accel/tcg/internal-target.h
+@@ -12,6 +12,7 @@
+ #include "exec/exec-all.h"
+ #include "exec/translation-block.h"
+ #include "tb-internal.h"
++#include "tcg/tcg.h"
+ #include "tcg-target-mo.h"
+ 
+ /*
+@@ -42,6 +43,15 @@ void page_table_config_init(void);
+ G_NORETURN void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr);
+ #endif /* CONFIG_USER_ONLY */
+ 
++/*
++ * Links to other guest pages and tables of computed branch targets need code
++ * from the host emitter. Where that is not built, neither are the records
++ * and tables themselves, nor anything that maintains them.
++ */
++#if defined(TCG_A32_EDGE) && defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++#define TCG_A32_LINKS 1
++#endif
++
+ /**
+  * tcg_req_mo:
+  * @type: TCGBar
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -850,6 +850,13 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+          */
+         tb_reset_jump(orig, n_orig);
+     }
++#ifdef TCG_A32_LINKS
++    /*
++     * The same goes for any other destination: if that is invalidated next,
++     * it will not find this jump. @orig may still be running and take it.
++     */
++    tb_reset_jump(orig, n_orig);
++#endif
+     pprev = &dest->jmp_list_head;
+     TB_FOR_EACH_JMP(dest, tb, n) {
+         if (tb == orig && n == n_orig) {
