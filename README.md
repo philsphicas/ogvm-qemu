@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus fourteen patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus sixteen patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the build it
 pins, checks it against a SHA256 pinned in ogvm and
 installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
@@ -36,11 +36,13 @@ name. Keep the previous build for instances that require that board.
 | 0029 | Backport QEMU's AArch32 `pointer_wrap` behavior for accesses spanning two pages. Only virtual addresses use the guest width; page-table walks can still use wider physical addresses. |
 | 0030 | Compute the cached CPU state flags (`hflags`) in one step for an ARMv7-A CPU without EL2 or EL3. Everything else uses QEMU's original code. |
 | 0031 | Fix an upstream bug: a vCPU that was still running discarded translated code could continue into more of it, instead of the code that the guest had written in its place. |
-| 0032 | Fix part of an upstream bug: after a conditional Thumb instruction such as a system register read, a path that skipped it could also skip an instruction that should always run. |
+| 0032 | Fix an upstream bug: in a Thumb IT block, an instruction such as a system register read could leave its IT state behind. An instruction after the IT block, which should always run, could then be skipped. |
 | 0033 | Fix an upstream bug: a branch to a misaligned ARM address could report the address of another mapping of the same page. |
 | 0034 | Add records, for each vCPU, of which physical page it fetches each virtual page of code from. The next two patches fill and use them. |
 | 0035 | Find the targets of computed branches, such as returns, in a table for each vCPU that is indexed by physical address. |
 | 0036 | Link direct jumps to other pages, behind a check that the page is still mapped to the same memory. |
+| 0037 | Fix an upstream bug: while QEMU was discarding a block, another vCPU could link one of the jumps that led there to a different block. QEMU could then miss the remaining jumps, which still led to the discarded block. |
+| 0038 | Fix an upstream bug: a page with translated code could lose its write protection. The guest could then overwrite the code without QEMU noticing, and the old code kept running. |
 
 ### ARM translation tradeoffs
 
@@ -111,17 +113,17 @@ name. Keep the previous build for instances that require that board.
   be removed from the table of every vCPU. On these new paths, a jump to a
   block that spans two pages always goes through C code, and so does a
   linked jump whose destination has moved to different memory.
-- **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033 fix, and
-  the fixes are compiled only into `qemu-system-arm`. The code that 0031
-  fixes is unchanged in `qemu-system-x86_64`, which uses it under TCG but
-  not under KVM. 0032 does not solve the whole problem: a path that did run
-  the conditional instruction can still treat the instructions after the
-  IT block as conditional, as in upstream QEMU.
+- **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037
+  and 0038 fix, and the fixes are compiled only into `qemu-system-arm`.
+  `qemu-system-x86_64` still has those that 0031, 0037 and 0038 fix, but
+  only under TCG, not under KVM. As in upstream QEMU, a write to code can
+  still be missed if another vCPU translates the same code at that moment;
+  0038 describes both cases.
 
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-03a4603681dc`. The archive's full SHA256 is in
+`10.0.16-53517113e3d9`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):

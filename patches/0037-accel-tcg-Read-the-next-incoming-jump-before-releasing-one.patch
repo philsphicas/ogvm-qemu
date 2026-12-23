@@ -1,0 +1,54 @@
+accel/tcg: read the next incoming jump before releasing one
+
+This is a bug in upstream QEMU 10.0.16, for every guest architecture.
+When a block is discarded, tb_jmp_unlink() goes through the list of
+direct jumps that lead to it. It resets each jump and clears its
+jmp_dest, and only then reads where the list continues. Once jmp_dest is
+clear, another vCPU may link the same jump to a different block. It does
+that under the lock of the new destination, and it overwrites the list
+entry. The walk then misses the rest of its own list, and those jumps
+still lead to the discarded block. It may also go on in the list of the
+new destination and release jumps that stay in that list.
+
+The other vCPU must have found a second block for the address that the
+jump leads to. That is possible, for example, if one-insn-per-tb or "log
+nochain" is switched while the guest runs, because blocks with the old
+and the new flags can then exist side by side. It is also possible if
+the guest maps the address to other memory while a block that leads
+there is running. In upstream QEMU, a block whose IT bits depend on the
+path through it can cause it too; see 0032.
+
+Take each jump off the list before releasing it.
+
+Like 0031, the fix is compiled only where TCG_A32_LINKS is defined.
+Other builds, including qemu-system-x86_64, still have the bug.
+---
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -890,12 +890,26 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
+ 
+     qemu_spin_lock(&dest->jmp_lock);
+ 
++#ifdef TCG_A32_LINKS
++    /*
++     * Once jmp_dest is clear, another vCPU may link the jump to a different
++     * TB, which overwrites the list entry. So take it off the list first.
++     */
++    while (dest->jmp_list_head) {
++        n = dest->jmp_list_head & 1;
++        tb = (TranslationBlock *)(dest->jmp_list_head & ~1);
++        dest->jmp_list_head = tb->jmp_list_next[n];
++        tb_reset_jump(tb, n);
++        qatomic_and(&tb->jmp_dest[n], (uintptr_t)NULL | 1);
++    }
++#else
+     TB_FOR_EACH_JMP(dest, tb, n) {
+         tb_reset_jump(tb, n);
+         qatomic_and(&tb->jmp_dest[n], (uintptr_t)NULL | 1);
+         /* No need to clear the list entry; setting the dest ptr is enough */
+     }
+     dest->jmp_list_head = (uintptr_t)NULL;
++#endif
+ 
+     qemu_spin_unlock(&dest->jmp_lock);
+ }

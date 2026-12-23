@@ -1,0 +1,71 @@
+target/arm: clear stored IT bits when an instruction completes
+
+This is a bug in upstream QEMU 10.0.16. In a Thumb IT block, an
+instruction that may raise an exception from a helper, for example for
+the access check of a system register, first stores its IT bits in the
+CPU state. If there is no exception, nothing clears them again. The
+translator relies on them being zero in the middle of a block, and at
+the end of a block it stores only bits that are not zero. After such an
+instruction, code that follows the IT block could therefore be
+translated as if it still belonged to it, and instructions that should
+always run could be skipped. An SVC could also save the stale bits in
+SPSR, with the same effect after the return.
+
+A path on which the instruction is skipped does not store the bits. What
+a block left behind could thus depend on the path through it, while a
+direct jump leads all paths to one block, the one that was looked up for
+the path that linked it. So even a path without stale bits could skip an
+instruction that should always run.
+
+Store zero again right after such an instruction. This code is still
+under the condition of the instruction, so a path that skips the
+instruction skips both stores. An exception still finds the right bits,
+because the helper that raises it runs before they are cleared. An
+instruction that ends the block gets the bits of its successor stored at
+the end, as before.
+
+All paths to a direct jump now leave the same IT bits. The fast paths of
+0035 and 0036 do not compare IT bits. They are used only where none
+remain.
+
+One related fault of upstream QEMU remains. The IT bits that are saved
+can still be wrong when a WFI in an IT block is trapped, or when the
+helper for an SMC traps it or finds it undefined.
+---
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -51,6 +51,8 @@ typedef struct DisasContext {
+     /* Thumb-2 conditional execution bits.  */
+     int condexec_mask;
+     int condexec_cond;
++    /* Whether env may hold IT bits other than zero at this point.  */
++    bool condexec_stored;
+     /* M-profile ECI/ICI exception-continuable instruction state */
+     int eci;
+     /*
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -746,6 +746,7 @@ void gen_set_condexec(DisasContext *s)
+         uint32_t val = (s->condexec_cond << 4) | (s->condexec_mask >> 1);
+ 
+         store_cpu_field_constant(val, condexec_bits);
++        s->condexec_stored = true;
+     }
+ }
+ 
+@@ -8028,6 +8029,15 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+         disas_thumb2_insn(dc, insn);
+     }
+ 
++    /*
++     * The insn stored its IT bits because it might raise an exception. It has
++     * not, so set them to zero again, still under the condition of the insn.
++     */
++    if (dc->condexec_stored) {
++        store_cpu_field_constant(0, condexec_bits);
++        dc->condexec_stored = false;
++    }
++
+     /* Advance the Thumb condexec condition.  */
+     if (dc->condexec_mask) {
+         dc->condexec_cond = ((dc->condexec_cond & 0xe) |

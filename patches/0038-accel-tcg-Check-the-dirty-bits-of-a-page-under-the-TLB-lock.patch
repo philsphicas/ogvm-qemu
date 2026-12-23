@@ -1,0 +1,136 @@
+accel/tcg: check the dirty bits of a page under the TLB lock
+
+This is a bug in upstream QEMU 10.0.16, in code that all guest
+architectures share. While a page holds translated code, its dirty bit
+for code is clear, and TLB entries that write to it have TLB_NOTDIRTY
+set. Each write then goes through notdirty_write(), which discards the
+blocks that it overwrites. If that was the last block on the page, the
+bit is set again, and notdirty_write() removes TLB_NOTDIRTY from the
+entries of its own vCPU.
+
+It looks at the dirty bits before it takes the lock of the TLB. In
+between, another vCPU may translate code on that page. This clears the
+bit, but finds TLB_NOTDIRTY still set, and then the first vCPU removes
+it. Until its TLB entry is flushed, this vCPU overwrites code on the
+page without discarding any block. Blocks that it misses keep running
+the old code, even after the flush. tlb_set_page_full() has the same
+gap. It looks at the bits first and adds the new entry to the TLB later,
+under the lock.
+
+tlb_set_dirty() also removes TLB_NOTDIRTY from the entries of all MMU
+indexes for the same virtual address. With EL2 or EL3, such an entry may
+lead to another page, which loses its protection in the same way. This
+needs no second vCPU.
+
+Look at the dirty bits while holding the lock, and remove TLB_NOTDIRTY
+only from entries that lead to the page in question. A vCPU that
+translates code clears the bit before it takes the lock to set
+TLB_NOTDIRTY. So either the clear bit is seen here, or TLB_NOTDIRTY is
+set again afterwards.
+
+Two gaps of upstream QEMU remain. A write looks up its TLB entry, and
+discards blocks if it has to, before it changes the memory. Another vCPU
+may translate the old code in between. And a page is protected only when
+its first block is complete, so a write to the code of that block may go
+unnoticed while the block is being translated.
+
+Like 0031, the fix is compiled only where TCG_A32_LINKS is defined.
+Other builds, including qemu-system-x86_64, still have the bug.
+---
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1193,16 +1193,23 @@ void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length)
+ 
+ /* Called with tlb_c.lock held */
+ static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
+-                                         vaddr addr)
++                                         const CPUTLBEntryFull *full,
++                                         vaddr addr, ram_addr_t ram_page)
+ {
+     if (tlb_entry->addr_write == (addr | TLB_NOTDIRTY)) {
++#ifdef TCG_A32_LINKS
++        /* Another MMU index may map the same address to a different page. */
++        if (addr + full->xlat_section != ram_page) {
++            return;
++        }
++#endif
+         tlb_entry->addr_write = addr;
+     }
+ }
+ 
+ /* update the TLB corresponding to virtual page vaddr
+    so that it is no longer dirty */
+-static void tlb_set_dirty(CPUState *cpu, vaddr addr)
++static void tlb_set_dirty(CPUState *cpu, vaddr addr, ram_addr_t ram_addr)
+ {
+     int mmu_idx;
+ 
+@@ -1210,14 +1217,31 @@ static void tlb_set_dirty(CPUState *cpu, vaddr addr)
+ 
+     addr &= TARGET_PAGE_MASK;
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
++#ifdef TCG_A32_LINKS
++    /*
++     * Another vCPU may have protected the page since the caller looked. It
++     * clears the dirty bit before it takes this lock to set TLB_NOTDIRTY. So
++     * either the bit is seen to be clear here, or the flag is set again later.
++     */
++    if (cpu_physical_memory_is_clean(ram_addr)) {
++        qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++        return;
++    }
++#endif
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+-        tlb_set_dirty1_locked(tlb_entry(cpu, mmu_idx, addr), addr);
++        CPUTLBDesc *d = &cpu->neg.tlb.d[mmu_idx];
++
++        tlb_set_dirty1_locked(tlb_entry(cpu, mmu_idx, addr),
++                              &d->fulltlb[tlb_index(cpu, mmu_idx, addr)],
++                              addr, ram_addr & TARGET_PAGE_MASK);
+     }
+ 
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
++        CPUTLBDesc *d = &cpu->neg.tlb.d[mmu_idx];
+         int k;
+         for (k = 0; k < CPU_VTLB_SIZE; k++) {
+-            tlb_set_dirty1_locked(&cpu->neg.tlb.d[mmu_idx].vtable[k], addr);
++            tlb_set_dirty1_locked(&d->vtable[k], &d->vfulltlb[k],
++                                  addr, ram_addr & TARGET_PAGE_MASK);
+         }
+     }
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+@@ -1332,8 +1356,10 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+         if (prot & PAGE_WRITE) {
+             if (section->readonly) {
+                 write_flags |= TLB_DISCARD_WRITE;
++#ifndef TCG_A32_LINKS
+             } else if (cpu_physical_memory_is_clean(iotlb)) {
+                 write_flags |= TLB_NOTDIRTY;
++#endif
+             }
+         }
+     } else {
+@@ -1365,6 +1391,14 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+      */
+     qemu_spin_lock(&tlb->c.lock);
+ 
++#ifdef TCG_A32_LINKS
++    /* Under the lock, for the same reason as in tlb_set_dirty(). */
++    if (is_ram && (prot & PAGE_WRITE) && !section->readonly &&
++        cpu_physical_memory_is_clean(iotlb)) {
++        write_flags |= TLB_NOTDIRTY;
++    }
++#endif
++
+     /* Note that the tlb is no longer clean.  */
+     tlb->c.dirty |= 1 << mmu_idx;
+ 
+@@ -1616,7 +1650,7 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+     /* We remove the notdirty callback only if the code has been flushed. */
+     if (!cpu_physical_memory_is_clean(ram_addr)) {
+         trace_memory_notdirty_set_dirty(mem_vaddr);
+-        tlb_set_dirty(cpu, mem_vaddr);
++        tlb_set_dirty(cpu, mem_vaddr, ram_addr);
+     }
+ }
+ 
