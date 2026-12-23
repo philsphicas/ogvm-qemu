@@ -1,0 +1,304 @@
+tcg, target/arm: reach common CPU state with shorter instructions
+
+Translated code on x86 needs one byte to address a field of the CPU
+state at an offset of -128 to 127 from env, and four bytes for any
+other. The ARM condition flags and the descriptors of the TLB tables are
+used in nearly every block, but most of them are too far away.
+
+Move the condition flags and the Thumb bit next to the core registers,
+at the start of the ARM CPU state. Store the descriptors of the TLB
+tables, which lie in front of env, in reverse order. In a build without
+plugins, the first six MMU indexes are then close enough. Code that uses
+the array has to go through TLB_FAST(). All targets share this array, so
+its order changes for each of them.
+
+A block with relative addresses usually ends by adding a constant to the
+PC in env, which took a load, an addition and a store. If the value is
+not in a host register and the block does not use it again, generate a
+single addition to memory instead. This applies to any 32-bit value that
+TCG keeps in the CPU state, for all guests, but so far only on x86
+hosts.
+
+Saved states do not change, because they do not depend on the order of
+these fields.
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -503,7 +503,7 @@ const void *HELPER(lookup_a32_edge)(CPUArchState *env, uint32_t stable,
+     uint32_t flags = env->hflags.flags;
+     uint32_t cflags = cpu->tcg_cflags;
+     unsigned mmu = EX_TBFLAG_ANY(env->hflags, MMUIDX);
+-    CPUTLBDescFast *f = &cpu->neg.tlb.f[mmu];
++    CPUTLBDescFast *f = &cpu->neg.tlb.f[TLB_FAST(mmu)];
+     uintptr_t i = (pc >> 12) & (f->mask >> CPU_TLB_ENTRY_BITS);
+     CPUTLBEntry *entry = &f->table[i];
+     void *host;
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -130,7 +130,7 @@ static inline uint64_t tlb_addr_write(const CPUTLBEntry *entry)
+ static inline uintptr_t tlb_index(CPUState *cpu, uintptr_t mmu_idx,
+                                   vaddr addr)
+ {
+-    uintptr_t size_mask = cpu->neg.tlb.f[mmu_idx].mask >> CPU_TLB_ENTRY_BITS;
++    uintptr_t size_mask = cpu->neg.tlb.f[TLB_FAST(mmu_idx)].mask >> CPU_TLB_ENTRY_BITS;
+ 
+     return (addr >> TARGET_PAGE_BITS) & size_mask;
+ }
+@@ -139,7 +139,7 @@ static inline uintptr_t tlb_index(CPUState *cpu, uintptr_t mmu_idx,
+ static inline CPUTLBEntry *tlb_entry(CPUState *cpu, uintptr_t mmu_idx,
+                                      vaddr addr)
+ {
+-    return &cpu->neg.tlb.f[mmu_idx].table[tlb_index(cpu, mmu_idx, addr)];
++    return &cpu->neg.tlb.f[TLB_FAST(mmu_idx)].table[tlb_index(cpu, mmu_idx, addr)];
+ }
+ 
+ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
+@@ -354,8 +354,8 @@ bool arm_pl0_table_ready(CPUState *cpu)
+         return false;
+     }
+     owner = container_of(env_archcpu(cpu_env(cpu)), ARMPL0Owner, cpu);
+-    return cpu->neg.tlb.f[0].table == owner->table &&
+-           cpu->neg.tlb.f[0].mask == 0x1fffe0 &&
++    return cpu->neg.tlb.f[TLB_FAST(0)].table == owner->table &&
++           cpu->neg.tlb.f[TLB_FAST(0)].mask == 0x1fffe0 &&
+            cpu->neg.tlb.d[0].fulltlb == owner->full &&
+            owner->cpu.pl0_tlb.fill_log == owner->fill_log &&
+            owner->cpu.pl0_tlb.fill_map == owner->fill_map;
+@@ -378,7 +378,7 @@ static bool pl0_tlb_init(CPUState *cpu, int64_t now)
+     CPUARMState *env = cpu_env(cpu);
+     ARMPL0TLB *log = &env_archcpu(env)->pl0_tlb;
+     CPUTLBDesc *desc = &cpu->neg.tlb.d[0];
+-    CPUTLBDescFast *fast = &cpu->neg.tlb.f[0];
++    CPUTLBDescFast *fast = &cpu->neg.tlb.f[TLB_FAST(0)];
+     const size_t n = 1u << PL0_TLB_BITS;
+     const size_t size = n * sizeof(CPUTLBEntry);
+     CPUTLBEntry *table;
+@@ -443,7 +443,7 @@ static bool pl0_tlb_init(CPUState *cpu, int64_t now)
+ static void pl0_clear_locked(CPUState *cpu, ARMPL0TLB *log)
+ {
+     CPUTLBDesc *desc = &cpu->neg.tlb.d[0];
+-    CPUTLBEntry *table = cpu->neg.tlb.f[0].table;
++    CPUTLBEntry *table = cpu->neg.tlb.f[TLB_FAST(0)].table;
+ 
+     desc->n_used_entries = 0;
+     desc->vindex = 0;
+@@ -493,7 +493,7 @@ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
+                                         int64_t now)
+ {
+     CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+-    CPUTLBDescFast *fast = &cpu->neg.tlb.f[mmu_idx];
++    CPUTLBDescFast *fast = &cpu->neg.tlb.f[TLB_FAST(mmu_idx)];
+ 
+ #ifdef ARM_TCG_PL0_TLB
+     ARMPL0TLB *log = pl0_log(cpu, mmu_idx);
+@@ -550,7 +550,7 @@ void tlb_init(CPUState *cpu)
+             continue;
+         }
+ #endif
+-        tlb_mmu_init(&cpu->neg.tlb.d[i], &cpu->neg.tlb.f[i], now);
++        tlb_mmu_init(&cpu->neg.tlb.d[i], &cpu->neg.tlb.f[TLB_FAST(i)], now);
+     }
+ }
+ 
+@@ -561,7 +561,7 @@ void tlb_destroy(CPUState *cpu)
+     qemu_spin_destroy(&cpu->neg.tlb.c.lock);
+     for (i = 0; i < NB_MMU_MODES; i++) {
+         CPUTLBDesc *desc = &cpu->neg.tlb.d[i];
+-        CPUTLBDescFast *fast = &cpu->neg.tlb.f[i];
++        CPUTLBDescFast *fast = &cpu->neg.tlb.f[TLB_FAST(i)];
+ 
+ #ifdef ARM_TCG_PL0_TLB
+         ARMPL0TLB *log = pl0_log(cpu, i);
+@@ -971,7 +971,7 @@ static void pl1_drop_asid_locked(CPUState *cpu, int64_t now)
+ {
+     ARMPL1ASIDPages *list = &env_archcpu(cpu_env(cpu))->pl1_asid_pages;
+     CPUTLBDesc *desc = &cpu->neg.tlb.d[2];
+-    size_t size = tlb_n_entries(&cpu->neg.tlb.f[2]);
++    size_t size = tlb_n_entries(&cpu->neg.tlb.f[TLB_FAST(2)]);
+     uint32_t n = list->n;
+ 
+     list->n = 0;
+@@ -1100,7 +1100,7 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
+                                    unsigned bits)
+ {
+     CPUTLBDesc *d = &cpu->neg.tlb.d[midx];
+-    CPUTLBDescFast *f = &cpu->neg.tlb.f[midx];
++    CPUTLBDescFast *f = &cpu->neg.tlb.f[TLB_FAST(midx)];
+     vaddr mask = MAKE_64BIT_MASK(0, bits);
+ 
+     /*
+@@ -1372,7 +1372,7 @@ void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length)
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+         unsigned int i;
+-        unsigned int n = tlb_n_entries(&cpu->neg.tlb.f[mmu_idx]);
++        unsigned int n = tlb_n_entries(&cpu->neg.tlb.f[TLB_FAST(mmu_idx)]);
+ 
+ #ifdef ARM_TCG_PL0_TLB
+         ARMPL0TLB *log = pl0_log(cpu, mmu_idx);
+@@ -1381,14 +1381,14 @@ void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length)
+             for (i = 0; i < log->fill_n; i++) {
+                 uint32_t slot = log->fill_log[i];
+ 
+-                tlb_reset_dirty_range_locked(&cpu->neg.tlb.f[mmu_idx].table[slot],
++                tlb_reset_dirty_range_locked(&cpu->neg.tlb.f[TLB_FAST(mmu_idx)].table[slot],
+                                              start1, length);
+             }
+             n = 0;
+         }
+ #endif
+         for (i = 0; i < n; i++) {
+-            tlb_reset_dirty_range_locked(&cpu->neg.tlb.f[mmu_idx].table[i],
++            tlb_reset_dirty_range_locked(&cpu->neg.tlb.f[TLB_FAST(mmu_idx)].table[i],
+                                          start1, length);
+         }
+ 
+@@ -1817,7 +1817,7 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
+ 
+         if (cmp == page) {
+             /* Found entry in victim tlb, swap tlb and iotlb.  */
+-            CPUTLBEntry tmptlb, *tlb = &cpu->neg.tlb.f[mmu_idx].table[index];
++            CPUTLBEntry tmptlb, *tlb = &cpu->neg.tlb.f[TLB_FAST(mmu_idx)].table[index];
+ 
+             qemu_spin_lock(&cpu->neg.tlb.c.lock);
+ #ifdef ARM_TCG_PL0_TLB
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -327,9 +327,14 @@ typedef struct CPUTLB {
+ #ifdef CONFIG_TCG
+     CPUTLBCommon c;
+     CPUTLBDesc d[NB_MMU_MODES];
++    /*
++     * Indexed by TLB_FAST(mmu_idx). In reverse, the first six are close
++     * enough to env for a displacement of one byte.
++     */
+     CPUTLBDescFast f[NB_MMU_MODES];
+ #endif
+ } CPUTLB;
++#define TLB_FAST(mmu_idx) (NB_MMU_MODES - 1 - (mmu_idx))
+ 
+ /*
+  * Low 16 bits: number of cycles left, used only in icount mode.
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -263,6 +263,17 @@ typedef struct CPUArchState {
+     /* Regs for current mode.  */
+     uint32_t regs[16];
+ 
++    /*
++     * Up to offset 127, translated code reaches a field with a displacement
++     * of one byte instead of four: keep what A32 code uses most there.
++     */
++    /* cpsr flag cache for faster execution */
++    uint32_t CF; /* 0 or 1 */
++    uint32_t VF; /* V is the bit 31. All other bits are undefined */
++    uint32_t NF; /* N is bit 31. All other bits are undefined.  */
++    uint32_t ZF; /* Z set if zero.  */
++    bool thumb;  /* True if CPU is in thumb mode; cpsr[5] */
++
+     /* 32/64 switch only happens when taking and returning from
+      * exceptions so the overlap semantics are taken care of then
+      * instead of having a complicated union.
+@@ -285,7 +296,6 @@ typedef struct CPUArchState {
+      */
+     uint32_t pstate;
+     bool aarch64; /* True if CPU is in aarch64 state; inverse of PSTATE.nRW */
+-    bool thumb;   /* True if CPU is in thumb mode; cpsr[5] */
+ 
+     /* Cached TBFLAGS state.  See below for which bits are included.  */
+     CPUARMTBFlags hflags;
+@@ -305,11 +315,6 @@ typedef struct CPUArchState {
+     uint32_t usr_regs[5];
+     uint32_t fiq_regs[5];
+ 
+-    /* cpsr flag cache for faster execution */
+-    uint32_t CF; /* 0 or 1 */
+-    uint32_t VF; /* V is the bit 31. All other bits are undefined */
+-    uint32_t NF; /* N is bit 31. All other bits are undefined.  */
+-    uint32_t ZF; /* Z set if zero.  */
+     uint32_t QF; /* 0 or 1 */
+     uint32_t GE; /* cpsr[19:16] */
+     uint32_t condexec_bits; /* IT bits.  cpsr[15:10,26:25].  */
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -1499,6 +1499,20 @@ static void tgen_arithi(TCGContext *s, int c, int r0,
+     g_assert_not_reached();
+ }
+ 
++#define TCG_TARGET_HAS_addi_mem_i32
++
++static void tcg_out_addi_mem_i32(TCGContext *s, TCGReg base, intptr_t ofs,
++                                 int32_t val)
++{
++    if (val == (int8_t)val) {
++        tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_ADD, base, ofs);
++        tcg_out8(s, val);
++    } else {
++        tcg_out_modrm_offset(s, OPC_ARITH_EvIz, ARITH_ADD, base, ofs);
++        tcg_out32(s, val);
++    }
++}
++
+ static void tcg_out_addi(TCGContext *s, int reg, tcg_target_long val)
+ {
+     if (val != 0) {
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -433,7 +433,7 @@ static uintptr_t G_GNUC_UNUSED get_jmp_target_addr(TCGContext *s, int which)
+ static int __attribute__((unused))
+ tlb_mask_table_ofs(TCGContext *s, int which)
+ {
+-    return (offsetof(CPUNegativeOffsetState, tlb.f[which]) -
++    return (offsetof(CPUNegativeOffsetState, tlb.f[TLB_FAST(which)]) -
+             sizeof(CPUNegativeOffsetState));
+ }
+ 
+@@ -5037,6 +5037,30 @@ static void tcg_reg_alloc_dup(TCGContext *s, const TCGOp *op)
+     }
+ }
+ 
++#ifdef TCG_TARGET_HAS_addi_mem_i32
++/*
++ * Add a constant to a global that is not in a register and is not used
++ * again in this block, as at the end of a block that updates a relative PC.
++ */
++static bool tcg_reg_alloc_addi_mem(TCGContext *s, const TCGOp *op)
++{
++    const TCGLifeData arg_life = op->life;
++    TCGTemp *ts = arg_temp(op->args[0]);
++    TCGTemp *cts = arg_temp(op->args[2]);
++
++    if (ts != arg_temp(op->args[1])
++        || ts->kind != TEMP_GLOBAL
++        || ts->val_type != TEMP_VAL_MEM
++        || cts->val_type != TEMP_VAL_CONST
++        || !IS_DEAD_ARG(0)
++        || !NEED_SYNC_ARG(0)) {
++        return false;
++    }
++    tcg_out_addi_mem_i32(s, ts->mem_base->reg, ts->mem_offset, cts->val);
++    return true;
++}
++#endif
++
+ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+ {
+     const TCGLifeData arg_life = op->life;
+@@ -6583,8 +6607,16 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+             if (tcg_reg_alloc_dup2(s, op)) {
+                 break;
+             }
+-            /* fall through */
++            goto do_default;
++#ifdef TCG_TARGET_HAS_addi_mem_i32
++        case INDEX_op_add_i32:
++            if (tcg_reg_alloc_addi_mem(s, op)) {
++                break;
++            }
++            goto do_default;
++#endif
+         default:
++        do_default:
+             /* Sanity check that we've not introduced any unhandled opcodes. */
+             tcg_debug_assert(tcg_op_supported(opc, TCGOP_TYPE(op),
+                                               TCGOP_FLAGS(op)));

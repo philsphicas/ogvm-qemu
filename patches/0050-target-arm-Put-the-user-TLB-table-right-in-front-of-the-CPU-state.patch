@@ -1,0 +1,605 @@
+target/arm: put the user TLB table right in front of the CPU state
+
+Each check of a guest memory access starts by loading two values from
+the CPU state: the mask for the index and the address of the TLB table.
+For user accesses (PL0) 0027 gives each vCPU a table of fixed size, so
+the mask is always the same and only the address differs.
+
+Allocate this table and the CPU object as one block of memory, with the
+table directly in front of the object. It is then at the same distance
+from env on every vCPU. The generated code needs neither load any more:
+the mask is a constant, and the table is addressed relative to env. The
+new check also uses EAX, for which x86 has a shorter instruction. If EAX
+is not free, or for more than 8 bytes, an access uses the old check. The
+descriptor that it needs is still there and correct.
+
+All vCPUs run the same translated code. The new check is therefore used
+for the whole machine or not at all. It is used only if
+
+- the machine is virt-8.2 with exactly two Cortex-A15 vCPUs, no room for
+  more, and 4 KiB pages,
+- both tables could be allocated and QEMU could ask for huge pages,
+- there is no other ARM CPU object, and
+- nothing has been translated before the machine is complete.
+
+Otherwise it is off for all vCPUs, and the check of 0027 remains. This
+is settled when the machine is complete at the latest, and never changes
+after that. If the new check is in use, an ARM CPU that does not fit is
+refused later on.
+
+The sizes of the tables and of the ARM CPU type stay the same.
+
+Like the table itself, the new check needs ARM_TCG_PL0_TLB, which leaves
+out builds with plugins. ARM_TCG_PL0_TLB now depends on TCG_A32_EDGE
+instead of repeating its other conditions, so that both can be switched
+off together. TCG_A32_EDGE moves to a small header of its own, because
+target/arm/cpu.h does not include tcg.h.
+---
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -283,6 +283,84 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+ #define PL0_TLB_BITS 16
+ #define PL0_LOG_SIZE 8192
+ 
++/*
++ * Heap only. Do not enlarge ARMCPU or change the type's QOM requirements.
++ * Place the fast array immediately before the object, not its env; the
++ * other three arrays replace the normal, separately allocated PL0 storage.
++ * The owner lives from object_initialize through final unref, even if the
++ * CPU is never realized, or is unrealized and realized again.
++ */
++typedef struct ARMPL0Owner {
++    CPUTLBEntry table[1u << PL0_TLB_BITS];
++    ARMCPU cpu;
++    CPUTLBEntryFull full[1u << PL0_TLB_BITS];
++    uint32_t fill_log[PL0_LOG_SIZE];
++    unsigned long fill_map[BITS_TO_LONGS(1u << PL0_TLB_BITS)];
++} ARMPL0Owner;
++
++static void arm_pl0_owner_free(void *obj)
++{
++    qemu_vfree(container_of((ARMCPU *)obj, ARMPL0Owner, cpu));
++}
++
++Object *arm_tcg_new_virt_a15(void)
++{
++    const char *type = ARM_CPU_TYPE_NAME("cortex-a15");
++    ARMPL0Owner *owner;
++    Object *obj;
++
++    QEMU_BUILD_BUG_ON(sizeof(ARMPL0TLB) != 24);
++    QEMU_BUILD_BUG_ON(sizeof_field(ARMPL0Owner, table) != 2 * MiB);
++    QEMU_BUILD_BUG_ON(offsetof(ARMPL0Owner, cpu) != 2 * MiB);
++    QEMU_BUILD_BUG_ON(offsetof(ARMPL0Owner, cpu.env) !=
++                      2 * MiB + sizeof(CPUState));
++    QEMU_BUILD_BUG_ON(__alignof__(ARMPL0Owner) > 2 * MiB);
++
++    owner = qemu_try_memalign(2 * MiB, sizeof(*owner));
++    if (!owner || qemu_madvise(owner->table, sizeof(owner->table),
++                               QEMU_MADV_HUGEPAGE)) {
++        qemu_vfree(owner);
++        warn_report("Cannot allocate ARM PL0 TLB; using the dynamic TLB");
++        obj = object_new(type);
++        ARM_CPU(obj)->pl0_tlb.backing = ARM_PL0_DYNAMIC;
++        return obj;
++    }
++
++    /* This specific concrete type inherits ARMCPU size and alignment. */
++    object_initialize(&owner->cpu, sizeof(owner->cpu), type);
++    obj = OBJECT(&owner->cpu);
++    obj->free = arm_pl0_owner_free;
++    owner->cpu.pl0_tlb.backing = ARM_PL0_ADJACENT;
++    return obj;
++}
++
++bool arm_pl0_owns_table(CPUState *cpu)
++{
++    CPUARMState *env = cpu_env(cpu);
++
++    return OBJECT(cpu)->free == arm_pl0_owner_free &&
++           env_archcpu(env)->pl0_tlb.backing == ARM_PL0_ADJACENT &&
++           TARGET_PAGE_BITS == 12 && TARGET_VIRT_ADDR_SPACE_BITS == 32 &&
++           PL0_TLB_BITS <= CPU_TLB_DYN_MAX_BITS &&
++           arm_feature(env, ARM_FEATURE_V7) && !arm_feature(env, ARM_FEATURE_M) &&
++           !arm_feature(env, ARM_FEATURE_PMSA);
++}
++
++bool arm_pl0_table_ready(CPUState *cpu)
++{
++    ARMPL0Owner *owner;
++
++    if (!arm_pl0_owns_table(cpu)) {
++        return false;
++    }
++    owner = container_of(env_archcpu(cpu_env(cpu)), ARMPL0Owner, cpu);
++    return cpu->neg.tlb.f[0].table == owner->table &&
++           cpu->neg.tlb.f[0].mask == 0x1fffe0 &&
++           cpu->neg.tlb.d[0].fulltlb == owner->full &&
++           owner->cpu.pl0_tlb.fill_log == owner->fill_log &&
++           owner->cpu.pl0_tlb.fill_map == owner->fill_map;
++}
++
+ /*
+  * E10_0 indexes 4 KiB pages by the low 16 bits of the virtual page number.
+  * Pages 256 MiB apart share a slot; primary and victim probes check full tags.
+@@ -309,26 +387,39 @@ static bool pl0_tlb_init(CPUState *cpu, int64_t now)
+     unsigned long *fill_map;
+ 
+     QEMU_BUILD_BUG_ON((ARMMMUIdx_E10_0 & ARM_MMU_IDX_COREIDX_MASK) != 0);
+-    *log = (ARMPL0TLB) { 0 };
+-    if (TARGET_PAGE_BITS != 12 || TARGET_VIRT_ADDR_SPACE_BITS != 32 ||
++    *log = (ARMPL0TLB) { .backing = log->backing };
++    if (log->backing == ARM_PL0_DYNAMIC ||
++        TARGET_PAGE_BITS != 12 || TARGET_VIRT_ADDR_SPACE_BITS != 32 ||
+         PL0_TLB_BITS > CPU_TLB_DYN_MAX_BITS ||
+         !arm_feature(env, ARM_FEATURE_V7) || arm_feature(env, ARM_FEATURE_M) ||
+         arm_feature(env, ARM_FEATURE_PMSA)) {
+         return false;
+     }
+ 
+-    table = qemu_try_memalign(2 * MiB, size);
+-    full = g_try_new(CPUTLBEntryFull, n);
+-    fill_log = g_try_new(uint32_t, PL0_LOG_SIZE);
+-    fill_map = g_try_new0(unsigned long, BITS_TO_LONGS(n));
+-    if (!table || !full || !fill_log || !fill_map ||
+-        qemu_madvise(table, size, QEMU_MADV_HUGEPAGE)) {
+-        qemu_vfree(table);
+-        g_free(full);
+-        g_free(fill_log);
+-        g_free(fill_map);
+-        warn_report("Cannot allocate ARM PL0 TLB; using the dynamic TLB");
+-        return false;
++    if (log->backing == ARM_PL0_ADJACENT) {
++        ARMPL0Owner *owner;
++
++        g_assert(OBJECT(cpu)->free == arm_pl0_owner_free);
++        owner = container_of(env_archcpu(env), ARMPL0Owner, cpu);
++        table = owner->table;
++        full = owner->full;
++        fill_log = owner->fill_log;
++        fill_map = owner->fill_map;
++        memset(fill_map, 0, sizeof(owner->fill_map));
++    } else {
++        table = qemu_try_memalign(2 * MiB, size);
++        full = g_try_new(CPUTLBEntryFull, n);
++        fill_log = g_try_new(uint32_t, PL0_LOG_SIZE);
++        fill_map = g_try_new0(unsigned long, BITS_TO_LONGS(n));
++        if (!table || !full || !fill_log || !fill_map ||
++            qemu_madvise(table, size, QEMU_MADV_HUGEPAGE)) {
++            qemu_vfree(table);
++            g_free(full);
++            g_free(fill_log);
++            g_free(fill_map);
++            warn_report("Cannot allocate ARM PL0 TLB; using the dynamic TLB");
++            return false;
++        }
+     }
+ 
+     /* A zero comparator would incorrectly match virtual page zero. */
+@@ -476,11 +567,15 @@ void tlb_destroy(CPUState *cpu)
+         ARMPL0TLB *log = pl0_log(cpu, i);
+ 
+         if (log) {
+-            qemu_vfree(fast->table);
+-            g_free(desc->fulltlb);
+-            g_free(log->fill_log);
+-            g_free(log->fill_map);
+-            *log = (ARMPL0TLB) { 0 };
++            if (log->backing != ARM_PL0_ADJACENT) {
++                qemu_vfree(fast->table);
++                g_free(desc->fulltlb);
++                g_free(log->fill_log);
++                g_free(log->fill_map);
++            }
++            fast->table = NULL;
++            desc->fulltlb = NULL;
++            *log = (ARMPL0TLB) { .backing = log->backing };
+             continue;
+         }
+ #endif
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -12,6 +12,10 @@
+ #include "qemu/rcu.h"
+ #include "exec/cpu-common.h"
+ 
++/* Process-wide emission choice, deliberately not part of a TB key. */
++enum { A32_OPEN, A32_GENERIC, A32_ACTIVE };
++extern int a32_cohort;
++
+ #define TB_JMP_CACHE_BITS 12
+ #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
+ 
+--- a/accel/tcg/tcg-all.c
++++ b/accel/tcg/tcg-all.c
+@@ -45,6 +45,7 @@
+ #if defined(TCG_A32_EDGE) && defined(TARGET_ARM) && !defined(TARGET_AARCH64)
+ #include "cpu.h"
+ #include "exec/helper-proto.h"
++#include "qemu/main-loop.h"
+ #include "tb-hash.h"
+ #include "internal-target.h"
+ #endif
+@@ -259,12 +260,72 @@ static int tcg_gdbstub_supported_sstep_flags(void)
+     }
+ }
+ 
++#ifdef ARM_TCG_PL0_TLB
++/*
++ * A rejected admission or an early translation permanently chooses the
++ * generic emitter. Even an in-flight CPU outside the list must participate
++ * before it can become visible. This is never a TB key.
++ */
++static bool cohort_realize(CPUState *cpu, Error **errp)
++{
++    bool eligible = arm_pl0_owns_table(cpu);
++
++    if (!eligible &&
++        qatomic_cmpxchg(&a32_cohort, A32_OPEN, A32_GENERIC) == A32_ACTIVE) {
++        error_setg(errp, "Incompatible CPU outside the closed virt CPU set");
++        return false;
++    }
++    if (!tcg_exec_realizefn(cpu, errp)) {
++        return false;
++    }
++    if (eligible && !arm_pl0_table_ready(cpu) &&
++        qatomic_cmpxchg(&a32_cohort, A32_OPEN, A32_GENERIC) == A32_ACTIVE) {
++        tcg_exec_unrealizefn(cpu);
++        error_setg(errp, "Invalid PL0 backing on virt CPU re-realization");
++        return false;
++    }
++    return true;
++}
++
++void arm_pl0_cohort_seal(void)
++{
++    CPUState *cpu;
++    unsigned seen = 0;
++    bool ok = true;
++
++    if (!bql_locked()) {
++        qatomic_cmpxchg(&a32_cohort, A32_OPEN, A32_GENERIC);
++        return;
++    }
++
++    /* Exclude incomplete or replaced CPUs and unrealized embedded objects. */
++    cpu_list_lock();
++    CPU_FOREACH(cpu) {
++        if ((unsigned)cpu->cpu_index >= 2 || (seen & (1u << cpu->cpu_index)) ||
++            !qdev_is_realized(DEVICE(cpu)) || !cpu->created || !cpu->stopped ||
++            qatomic_read(&cpu->running) || !arm_pl0_table_ready(cpu)) {
++            ok = false;
++            break;
++        }
++        seen |= 1u << cpu->cpu_index;
++    }
++    ok = ok && seen == 3 && cpu_list_generation_id_get() == 2 &&
++         qatomic_read(&arm_pl0_live_objects) == 2;
++    qatomic_cmpxchg(&a32_cohort, A32_OPEN, ok ? A32_ACTIVE : A32_GENERIC);
++    cpu_list_unlock();
++}
++#endif
++
+ static void tcg_accel_class_init(ObjectClass *oc, void *data)
+ {
+     AccelClass *ac = ACCEL_CLASS(oc);
+     ac->name = "tcg";
+     ac->init_machine = tcg_init_machine;
++#ifdef ARM_TCG_PL0_TLB
++    ac->cpu_common_realize = cohort_realize;
++#else
+     ac->cpu_common_realize = tcg_exec_realizefn;
++#endif
+     ac->cpu_common_unrealize = tcg_exec_unrealizefn;
+     ac->allowed = &tcg_allowed;
+     ac->gdbstub_supported_sstep_flags = tcg_gdbstub_supported_sstep_flags;
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -299,6 +299,12 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+     int64_t ti;
+     void *host_pc;
+ 
++#ifdef ARM_TCG_PL0_TLB
++    /* A guest translation before the machine-done seal opts out forever. */
++    if (unlikely(qatomic_read(&a32_cohort) == A32_OPEN)) {
++        qatomic_cmpxchg(&a32_cohort, A32_OPEN, A32_GENERIC);
++    }
++#endif
+     assert_memory_lock();
+     qemu_thread_jit_write();
+ 
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -1739,6 +1739,19 @@ static void virt_build_smbios(VirtMachineState *vms)
+     }
+ }
+ 
++#ifdef ARM_TCG_PL0_TLB
++/* Only this version and full CPU set: no CPU hotplug or admitted
++ * peripheral constructing an ARM CPU after machine initialization. */
++static bool cohort_candidate(MachineState *ms)
++{
++    return tcg_enabled() && TARGET_PAGE_BITS == 12 &&
++           !strcmp(object_get_typename(OBJECT(ms)), MACHINE_TYPE_NAME("virt-8.2")) &&
++           !MACHINE_GET_CLASS(ms)->has_hotpluggable_cpus &&
++           ms->smp.cpus == 2 && ms->smp.max_cpus == 2 &&
++           !strcmp(ms->cpu_type, ARM_CPU_TYPE_NAME("cortex-a15"));
++}
++#endif
++
+ static
+ void virt_machine_done(Notifier *notifier, void *data)
+ {
+@@ -1771,6 +1784,11 @@ void virt_machine_done(Notifier *notifier, void *data)
+ 
+     virt_acpi_setup(vms);
+     virt_build_smbios(vms);
++#ifdef ARM_TCG_PL0_TLB
++    if (cohort_candidate(ms) && !runstate_is_running()) {
++        arm_pl0_cohort_seal();
++    }
++#endif
+ }
+ 
+ static uint64_t virt_cpu_mp_affinity(VirtMachineState *vms, int idx)
+@@ -2248,7 +2266,15 @@ static void machvirt_init(MachineState *machine)
+             break;
+         }
+ 
+-        cpuobj = object_new(possible_cpus->cpus[n].type);
++#ifdef ARM_TCG_PL0_TLB
++        if (cohort_candidate(machine) &&
++            !strcmp(possible_cpus->cpus[n].type, ARM_CPU_TYPE_NAME("cortex-a15"))) {
++            cpuobj = arm_tcg_new_virt_a15();
++        } else
++#endif
++        {
++            cpuobj = object_new(possible_cpus->cpus[n].type);
++        }
+         object_property_set_int(cpuobj, "mp-affinity",
+                                 possible_cpus->cpus[n].arch_id, NULL);
+ 
+--- /dev/null
++++ b/include/tcg/a32-edge.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Whether the host emitter has the shared exits for AArch32 guests
++ *
++ * This is apart from tcg.h so that target/arm/cpu.h can test it: whatever
++ * depends on these exits has to be left out together with them.
++ */
++#ifndef TCG_A32_EDGE_H
++#define TCG_A32_EDGE_H
++
++#if defined(HOST_X86_64) && defined(__linux__) && defined(__LP64__) && \
++    !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_DEBUG_TCG) && \
++    !defined(CONFIG_USER_ONLY)
++#define TCG_A32_EDGE 1
++#endif
++
++#endif
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -30,6 +30,7 @@
+ #include "qemu/bitops.h"
+ #include "qemu/plugin.h"
+ #include "qemu/queue.h"
++#include "tcg/a32-edge.h"
+ #include "tcg/tcg-mo.h"
+ #include "tcg-target-reg-bits.h"
+ #include "tcg-target.h"
+@@ -357,13 +358,6 @@ static inline TCGRegSet output_pref(const TCGOp *op, unsigned i)
+ /* Neither a known PC (physical PC + 1) nor an unknown one (even). */
+ #define A32_LINK_UNBOUND  0xffffffffu
+ 
+-/* TCGContext is shared with the target-independent host emitter. */
+-#if defined(HOST_X86_64) && defined(__linux__) && defined(__LP64__) && \
+-    !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_DEBUG_TCG) && \
+-    !defined(CONFIG_USER_ONLY)
+-#define TCG_A32_EDGE 1
+-#endif
+-
+ struct TCGContext {
+     uint8_t *pool_cur, *pool_end;
+     TCGPool *pool_first, *pool_current, *pool_first_large;
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -1521,10 +1521,17 @@ uint64_t arm_cpu_mp_affinity(ARMCPU *cpu)
+     return cpu->mp_affinity;
+ }
+ 
++#ifdef ARM_TCG_PL0_TLB
++unsigned arm_pl0_live_objects;
++#endif
++
+ static void arm_cpu_initfn(Object *obj)
+ {
+     ARMCPU *cpu = ARM_CPU(obj);
+ 
++#ifdef ARM_TCG_PL0_TLB
++    qatomic_inc(&arm_pl0_live_objects);
++#endif
+     cpu->cp_regs = g_hash_table_new_full(g_direct_hash, g_direct_equal,
+                                          NULL, g_free);
+ 
+@@ -1934,6 +1941,9 @@ static void arm_cpu_finalizefn(Object *obj)
+     ARMCPU *cpu = ARM_CPU(obj);
+     ARMELChangeHook *hook, *next;
+ 
++#ifdef ARM_TCG_PL0_TLB
++    qatomic_dec(&arm_pl0_live_objects);
++#endif
+     g_hash_table_destroy(cpu->cp_regs);
+ 
+     QLIST_FOREACH_SAFE(hook, &cpu->pre_el_change_hooks, node, next) {
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -30,6 +30,7 @@
+ #include "qapi/qapi-types-common.h"
+ #include "target/arm/multiprocessing.h"
+ #include "target/arm/gtimer.h"
++#include "tcg/a32-edge.h"
+ 
+ #ifdef TARGET_AARCH64
+ #define KVM_HAVE_MCE_INJECTION 1
+@@ -855,19 +856,23 @@ typedef struct {
+     uint32_t map, init, supported;
+ } ARMVQMap;
+ 
+-#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY) && \
+-    !defined(TARGET_AARCH64) && defined(HOST_X86_64) && \
+-    defined(__linux__) && defined(__LP64__) && \
+-    !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_DEBUG_TCG) && \
+-    !defined(CONFIG_PLUGIN)
++#if defined(TCG_A32_EDGE) && defined(CONFIG_TCG) && \
++    !defined(TARGET_AARCH64) && !defined(CONFIG_PLUGIN)
+ #define ARM_TCG_PL0_TLB
+ /* Private TCG state, not architectural or migrated. Protected by tlb.c.lock. */
+ typedef struct ARMPL0TLB {
+     uint32_t *fill_log;
+     unsigned long *fill_map;
+     uint32_t fill_n;
++    enum { ARM_PL0_SEPARATE, ARM_PL0_ADJACENT, ARM_PL0_DYNAMIC } backing;
+ } ARMPL0TLB;
+ 
++extern unsigned arm_pl0_live_objects;
++Object *arm_tcg_new_virt_a15(void);
++bool arm_pl0_owns_table(CPUState *cpu);
++bool arm_pl0_table_ready(CPUState *cpu);
++void arm_pl0_cohort_seal(void);
++
+ /*
+  * The pages that PL1 has mapped for the current ASID alone. If @n exceeds
+  * the array, the list is incomplete. Also protected by tlb.c.lock.
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -2147,6 +2147,11 @@ static inline int setup_guest_base_seg(void)
+ # define setup_guest_base_seg()  0
+ #endif
+ 
++#ifdef TCG_A32_LATE_IO
++/* Shared across already registered TCG contexts. Never changed once decided. */
++int a32_cohort;
++#endif
++
+ #define MIN_TLB_MASK_TABLE_OFS  INT_MIN
+ 
+ /*
+@@ -2156,7 +2161,8 @@ static inline int setup_guest_base_seg(void)
+  * is required and fill in @h with the host address for the fast path.
+  */
+ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+-                                           TCGReg addr, MemOpIdx oi, bool is_ld)
++                                           TCGReg addr, MemOpIdx oi, bool is_ld,
++                                           TCGReg lo, TCGReg hi)
+ {
+     TCGLabelQemuLdst *ldst = NULL;
+     MemOp opc = get_memop(oi);
+@@ -2183,6 +2189,9 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+         unsigned mem_index = get_mmuidx(oi);
+         unsigned s_mask = (1 << s_bits) - 1;
+         int fast_ofs = tlb_mask_table_ofs(s, mem_index);
++        TCGReg endpoint = TCG_REG_L1, base = TCG_REG_L0;
++        int index = -1;
++        intptr_t disp = 0;
+         int tlb_mask;
+ 
+         ldst = new_ldst_label(s);
+@@ -2206,11 +2215,28 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+         tcg_out_shifti(s, SHIFT_SHR + tlbrexw, TCG_REG_L0,
+                        s->page_bits - CPU_TLB_ENTRY_BITS);
+ 
+-        tcg_out_modrm_offset(s, OPC_AND_GvEv + trexw, TCG_REG_L0, TCG_AREG0,
+-                             fast_ofs + offsetof(CPUTLBDescFast, mask));
+-
+-        tcg_out_modrm_offset(s, OPC_ADD_GvEv + hrexw, TCG_REG_L0, TCG_AREG0,
+-                             fast_ofs + offsetof(CPUTLBDescFast, table));
++#ifdef TCG_A32_LATE_IO
++        if (s->a32.helper && !mem_index && s->page_bits == 12 &&
++            ttype == TCG_TYPE_I32 && s_bits <= MO_64 &&
++            qatomic_load_acquire(&a32_cohort) == A32_ACTIVE &&
++            !s->reg_to_temp[TCG_REG_EAX] && addr != TCG_REG_EAX &&
++            lo != TCG_REG_EAX && hi != TCG_REG_EAX &&
++            !tcg_regset_test_reg(s->reserved_regs, TCG_REG_EAX) &&
++            tcg_regset_test_reg(tcg_target_call_clobber_regs, TCG_REG_EAX)) {
++            QEMU_BUILD_BUG_ON(CPU_TLB_ENTRY_BITS != 5);
++            tgen_arithi(s, ARITH_AND, TCG_REG_L0, 0x1fffe0, 0);
++            endpoint = TCG_REG_EAX;
++            base = TCG_AREG0;
++            index = TCG_REG_L0;
++            disp = -(intptr_t)sizeof(CPUState) - 0x200000;
++        } else
++#endif
++        {
++            tcg_out_modrm_offset(s, OPC_AND_GvEv + trexw, TCG_REG_L0, TCG_AREG0,
++                                 fast_ofs + offsetof(CPUTLBDescFast, mask));
++            tcg_out_modrm_offset(s, OPC_ADD_GvEv + hrexw, TCG_REG_L0, TCG_AREG0,
++                                 fast_ofs + offsetof(CPUTLBDescFast, table));
++        }
+ 
+         /*
+          * If the required alignment is at least as large as the access,
+@@ -2218,17 +2244,25 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+          * check that we don't cross pages for the complete access.
+          */
+         if (a_mask >= s_mask) {
+-            tcg_out_mov(s, ttype, TCG_REG_L1, addr);
++            tcg_out_mov(s, ttype, endpoint, addr);
+         } else {
+-            tcg_out_modrm_offset(s, OPC_LEA + trexw, TCG_REG_L1,
++            tcg_out_modrm_offset(s, OPC_LEA + trexw, endpoint,
+                                  addr, s_mask - a_mask);
+         }
+         tlb_mask = s->page_mask | a_mask;
+-        tgen_arithi(s, ARITH_AND + trexw, TCG_REG_L1, tlb_mask, 0);
+-
+-        /* cmp 0(TCG_REG_L0), TCG_REG_L1 */
+-        tcg_out_modrm_offset(s, OPC_CMP_GvEv + trexw,
+-                             TCG_REG_L1, TCG_REG_L0, cmp_ofs);
++        if (index >= 0) {
++            /*
++             * This is AND EAX,id. Only the low half changes, but AND AX,iw is
++             * not faster: Intel CPUs need extra cycles to decode a prefix that
++             * changes the length of an instruction.
++             */
++            tcg_out8(s, 0x25);
++            tcg_out32(s, tlb_mask);
++        } else {
++            tgen_arithi(s, ARITH_AND + trexw, endpoint, tlb_mask, 0);
++        }
++        tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv + trexw, endpoint,
++                                 base, index, 0, disp + cmp_ofs);
+ 
+         /* jne slow_path */
+         tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
+@@ -2236,8 +2270,9 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+         s->code_ptr += 4;
+ 
+         /* TLB Hit.  */
+-        tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_L0, TCG_REG_L0,
+-                   offsetof(CPUTLBEntry, addend));
++        tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv + hrexw, TCG_REG_L0,
++                                 base, index, 0,
++                                 disp + (int)offsetof(CPUTLBEntry, addend));
+     } else if (a_mask) {
+         int jcc;
+ 
+@@ -2424,7 +2459,7 @@ static void tcg_out_qemu_ld(TCGContext *s, TCGReg datalo, TCGReg datahi,
+     TCGLabelQemuLdst *ldst;
+     HostAddress h;
+ 
+-    ldst = prepare_host_addr(s, &h, addr, oi, true);
++    ldst = prepare_host_addr(s, &h, addr, oi, true, datalo, datahi);
+     tcg_out_qemu_ld_direct(s, datalo, datahi, h, data_type, get_memop(oi));
+ 
+     if (ldst) {
+@@ -2551,7 +2586,7 @@ static void tcg_out_qemu_st(TCGContext *s, TCGReg datalo, TCGReg datahi,
+     TCGLabelQemuLdst *ldst;
+     HostAddress h;
+ 
+-    ldst = prepare_host_addr(s, &h, addr, oi, false);
++    ldst = prepare_host_addr(s, &h, addr, oi, false, datalo, datahi);
+     tcg_out_qemu_st_direct(s, datalo, datahi, h, get_memop(oi));
+ 
+     if (ldst) {
