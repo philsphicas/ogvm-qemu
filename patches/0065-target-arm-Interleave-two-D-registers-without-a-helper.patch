@@ -1,0 +1,74 @@
+target/arm: interleave two D registers without a helper
+
+VZIP.16 of two D registers called a C function. OpenSSL's Montgomery
+multiplication uses it to extend 16-bit elements, with zero in the
+second register, 16 times for each 256 bits of an operand. Do it in
+generated code if the host has 64-bit registers. In OpenSSL's code, this
+takes 13 instructions on an x86-64 host, because the optimizer knows
+that the second register is zero.
+
+Load the first register in two halves, since an earlier instruction may
+just have written one of them. Load the second one as a whole, so that
+the optimizer recognizes a zero.
+---
+--- a/target/arm/tcg/translate-neon.c
++++ b/target/arm/tcg/translate-neon.c
+@@ -2685,6 +2685,46 @@ static bool trans_VDUP_scalar(DisasContext *s, arg_VDUP_scalar *a)
+     return true;
+ }
+ 
++/* Move the two 16-bit elements in the low half of @r to its even elements. */
++static void gen_spread_u16(TCGv_i64 r)
++{
++    TCGv_i64 t = tcg_temp_ebb_new_i64();
++
++    tcg_gen_shli_i64(t, r, 16);
++    tcg_gen_or_i64(r, r, t);
++    tcg_gen_andi_i64(r, r, 0x0000ffff0000ffffull);
++    tcg_temp_free_i64(t);
++}
++
++/*
++ * VZIP.16 of two D registers. Load one of them by halves, since an earlier
++ * insn may just have stored only one half of it. Load the other as a whole, so
++ * that the optimizer sees a constant there: often this is an extension.
++ */
++static void gen_zip16(int vd, int vm)
++{
++    TCGv_i64 d[2], m[2];
++
++    for (int i = 0; i < 2; i++) {
++        d[i] = tcg_temp_ebb_new_i64();
++        m[i] = tcg_temp_ebb_new_i64();
++        read_neon_element64(d[i], vd, i, MO_UL);
++    }
++    read_neon_element64(m[1], vm, 0, MO_64);
++    tcg_gen_ext32u_i64(m[0], m[1]);
++    tcg_gen_shri_i64(m[1], m[1], 32);
++
++    for (int i = 1; i >= 0; i--) {
++        gen_spread_u16(d[i]);
++        gen_spread_u16(m[i]);
++        tcg_gen_shli_i64(m[i], m[i], 16);
++        tcg_gen_or_i64(d[i], d[i], m[i]);
++        write_neon_element64(d[i], i ? vm : vd, 0, MO_64);
++        tcg_temp_free_i64(d[i]);
++        tcg_temp_free_i64(m[i]);
++    }
++}
++
+ typedef void ZipFn(TCGv_ptr, TCGv_ptr);
+ 
+ static bool do_zip_uzp(DisasContext *s, arg_2misc *a,
+@@ -2715,6 +2755,11 @@ static bool do_zip_uzp(DisasContext *s, arg_2misc *a,
+         return true;
+     }
+ 
++    if (TCG_TARGET_REG_BITS == 64 && fn == gen_helper_neon_zip16) {
++        gen_zip16(a->vd, a->vm);
++        return true;
++    }
++
+     pd = vfp_reg_ptr(true, a->vd);
+     pm = vfp_reg_ptr(true, a->vm);
+     fn(pd, pm);

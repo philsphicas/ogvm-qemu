@@ -1,0 +1,155 @@
+target/arm: compute 32-bit products in 64-bit registers
+
+VMULL, VMLAL and VMLSL of 32-bit elements got each product from a
+multiplication with two 32-bit results, which then had to be joined. On
+a 64-bit host, extend both elements as they are loaded, and multiply
+them once.
+
+Also free the temporary registers, so that the next of these
+instructions uses the same ones. Otherwise QEMU keeps each result in
+case a later instruction loads it again, and may have to save those on
+the stack that are still needed at the next access to guest memory. Code
+with many of these instructions also reached the limit of 512
+temporaries, after which QEMU translates it again in blocks of half the
+size.
+
+OpenSSL's Montgomery multiplication for Neon takes most of the time when
+an RSA key is generated, and it consists mostly of VMLAL.U32 with a
+scalar. There, this instruction now takes 11 instructions on an x86-64
+host instead of 21, without those that save results.
+
+VQDMULL and its relatives keep the old code, and so do 32-bit hosts.
+---
+--- a/target/arm/tcg/translate-neon.c
++++ b/target/arm/tcg/translate-neon.c
+@@ -23,6 +23,7 @@
+ #include "qemu/osdep.h"
+ #include "translate.h"
+ #include "translate-a32.h"
++#include "tcg/tcg-temp-internal.h"
+ 
+ /* Include the generated Neon decoder */
+ #include "decode-neon-dp.c.inc"
+@@ -1664,6 +1665,75 @@ DO_NARROW_3D(VSUBHN, sub, narrow, tcg_gen_extrh_i64_i32)
+ DO_NARROW_3D(VRADDHN, add, narrow_round, gen_narrow_round_high_u32)
+ DO_NARROW_3D(VRSUBHN, sub, narrow_round, gen_narrow_round_high_u32)
+ 
++static void gen_mull_s32(TCGv_i64 rd, TCGv_i32 rn, TCGv_i32 rm)
++{
++    TCGv_i32 lo = tcg_temp_new_i32();
++    TCGv_i32 hi = tcg_temp_new_i32();
++
++    tcg_gen_muls2_i32(lo, hi, rn, rm);
++    tcg_gen_concat_i32_i64(rd, lo, hi);
++}
++
++static void gen_mull_u32(TCGv_i64 rd, TCGv_i32 rn, TCGv_i32 rm)
++{
++    TCGv_i32 lo = tcg_temp_new_i32();
++    TCGv_i32 hi = tcg_temp_new_i32();
++
++    tcg_gen_mulu2_i32(lo, hi, rn, rm);
++    tcg_gen_concat_i32_i64(rd, lo, hi);
++}
++
++/*
++ * VMULL, VMLAL and VMLSL of 32-bit elements on a 64-bit host: extend them as
++ * they are loaded, and one multiplication gives the whole product. Element
++ * @idx of @vm is used for both products, or one element each if it is negative.
++ *
++ * The temps are freed, so that the next of these insns reuses them. Otherwise
++ * the optimizer keeps each result for a later load of the same register, and
++ * those that are still needed at the next guest access may have to be spilled.
++ */
++static void gen_mull_32(int vd, int vn, int vm, int idx, MemOp mop,
++                        NeonGenTwo64OpFn *accfn)
++{
++    TCGv_i64 tmp = tcg_temp_ebb_new_i64();
++    TCGv_i64 rd[2];
++
++    /* Don't store results until after all loads: they might overlap */
++    for (int i = 0; i < 2; i++) {
++        if (i == 0 || idx < 0) {
++            read_neon_element64(tmp, vm, idx < 0 ? i : idx, mop);
++        }
++        rd[i] = tcg_temp_ebb_new_i64();
++        read_neon_element64(rd[i], vn, i, mop);
++        tcg_gen_mul_i64(rd[i], rd[i], tmp);
++    }
++    for (int i = 0; i < 2; i++) {
++        if (accfn) {
++            read_neon_element64(tmp, vd, i, MO_64);
++            accfn(rd[i], tmp, rd[i]);
++        }
++        write_neon_element64(rd[i], vd, i, MO_64);
++        tcg_temp_free_i64(rd[i]);
++    }
++    tcg_temp_free_i64(tmp);
++}
++
++/* Use it if @opfn is a 32-bit VMULL. With @accfn, this is VMLAL or VMLSL. */
++static bool try_mull_32(int vd, int vn, int vm, int idx,
++                        NeonGenTwoOpWidenFn *opfn, NeonGenTwo64OpFn *accfn)
++{
++    MemOp mop = opfn == gen_mull_s32 ? MO_SL : MO_UL;
++
++    if (opfn != gen_mull_s32 && opfn != gen_mull_u32) {
++        return false;
++    }
++    if (TCG_TARGET_REG_BITS == 64) {
++        gen_mull_32(vd, vn, vm, idx, mop, accfn);
++        return true;
++    }
++    return false;
++}
++
+ static bool do_long_3d(DisasContext *s, arg_3diff *a,
+                        NeonGenTwoOpWidenFn *opfn,
+                        NeonGenTwo64OpFn *accfn)
+@@ -1700,6 +1770,10 @@ static bool do_long_3d(DisasContext *s, arg_3diff *a,
+         return true;
+     }
+ 
++    if (try_mull_32(a->vd, a->vn, a->vm, -1, opfn, accfn)) {
++        return true;
++    }
++
+     rd0 = tcg_temp_new_i64();
+     rd1 = tcg_temp_new_i64();
+ 
+@@ -1788,24 +1862,6 @@ static bool trans_VABAL_U_3d(DisasContext *s, arg_3diff *a)
+     return do_long_3d(s, a, opfn[a->size], addfn[a->size]);
+ }
+ 
+-static void gen_mull_s32(TCGv_i64 rd, TCGv_i32 rn, TCGv_i32 rm)
+-{
+-    TCGv_i32 lo = tcg_temp_new_i32();
+-    TCGv_i32 hi = tcg_temp_new_i32();
+-
+-    tcg_gen_muls2_i32(lo, hi, rn, rm);
+-    tcg_gen_concat_i32_i64(rd, lo, hi);
+-}
+-
+-static void gen_mull_u32(TCGv_i64 rd, TCGv_i32 rn, TCGv_i32 rm)
+-{
+-    TCGv_i32 lo = tcg_temp_new_i32();
+-    TCGv_i32 hi = tcg_temp_new_i32();
+-
+-    tcg_gen_mulu2_i32(lo, hi, rn, rm);
+-    tcg_gen_concat_i32_i64(rd, lo, hi);
+-}
+-
+ static bool trans_VMULL_S_3d(DisasContext *s, arg_3diff *a)
+ {
+     static NeonGenTwoOpWidenFn * const opfn[] = {
+@@ -2311,6 +2367,10 @@ static bool do_2scalar_long(DisasContext *s, arg_2scalar *a,
+         return true;
+     }
+ 
++    if (try_mull_32(a->vd, a->vn, a->vm & 15, a->vm >> 4, opfn, accfn)) {
++        return true;
++    }
++
+     scalar = neon_get_scalar(a->size, a->vm);
+ 
+     /* Load all inputs before writing any outputs, in case of overlap */

@@ -1,0 +1,297 @@
+tcg, target/arm: compute two 32-bit products at once
+
+x86 multiplies two pairs of 32-bit numbers to 64-bit products with
+VPMULUDQ and VPMULDQ. Give TCG the vector ops umulw_vec and smulw_vec
+for them, and ldzx_vec (VPMOVZXDQ), which loads the elements to the
+places where the other two read them. Only the x86 backend has these
+ops, for vectors of 128 and 256 bits.
+
+VMULL, VMLAL and VMLSL of 32-bit elements now handle both products at
+once if the host has AVX. In OpenSSL's code, VMLAL with a scalar then
+takes 6 instructions on an x86-64 host instead of 11. A host without AVX
+keeps the code of the previous patch, or on 32 bits the original code.
+
+The accumulator is now loaded and stored with all of its 16 bytes. On
+its own, this saves little in OpenSSL's code: VLD1 still writes a Q
+register in two halves, and a load that needs both has to wait until
+they are in the cache. The next patch writes them together when all of
+VLD1 is on one page that the TLB has and that needs no special care.
+---
+--- a/docs/devel/tcg-ops.rst
++++ b/docs/devel/tcg-ops.rst
+@@ -741,6 +741,11 @@ specifies the length of the element (if applicable) in log2 8-bit units.
+      - | Duplicate *r2*:*r1* into TYPE/64 copies across *v0*. This opcode is
+          only present for 32-bit hosts.
+ 
++   * - ldzx_vec *v0*, *t1*
++
++     - | Load half as many bytes as *v0* has. Zero-extend each element from
++         half of VECE.
++
+    * - add_vec *v0*, *v1*, *v2*
+ 
+      - | *v0* = *v1* + *v2*, in elements across the vector.
+@@ -753,6 +758,14 @@ specifies the length of the element (if applicable) in log2 8-bit units.
+ 
+      - | Similarly, *v0* = *v1* * *v2*.
+ 
++   * - umulw_vec *v0*, *v1*, *v2*
++
++       smulw_vec *v0*, *v1*, *v2*
++
++     - | Multiply the low halves of the elements of *v1* and *v2*, unsigned or
++         signed, for products that fill the elements of *v0*. The high halves
++         are ignored.
++
+    * - neg_vec *v0*, *v1*
+ 
+      - | Similarly, *v0* = -*v1*.
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -446,10 +446,13 @@ void tcg_gen_mov_vec(TCGv_vec, TCGv_vec);
+ void tcg_gen_dup_i32_vec(unsigned vece, TCGv_vec, TCGv_i32);
+ void tcg_gen_dup_i64_vec(unsigned vece, TCGv_vec, TCGv_i64);
+ void tcg_gen_dup_mem_vec(unsigned vece, TCGv_vec, TCGv_ptr, tcg_target_long);
++void tcg_gen_ldzx_vec(unsigned vece, TCGv_vec, TCGv_ptr, tcg_target_long);
+ void tcg_gen_dupi_vec(unsigned vece, TCGv_vec, uint64_t);
+ void tcg_gen_add_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b);
+ void tcg_gen_sub_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b);
+ void tcg_gen_mul_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b);
++void tcg_gen_umulw_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b);
++void tcg_gen_smulw_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b);
+ void tcg_gen_and_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b);
+ void tcg_gen_or_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b);
+ void tcg_gen_xor_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b);
+--- a/include/tcg/tcg-opc.h
++++ b/include/tcg/tcg-opc.h
+@@ -229,10 +229,13 @@ DEF(dup2_vec, 1, 2, 0, TCG_OPF_VECTOR)
+ DEF(ld_vec, 1, 1, 1, TCG_OPF_VECTOR)
+ DEF(st_vec, 0, 2, 1, TCG_OPF_VECTOR)
+ DEF(dupm_vec, 1, 1, 1, TCG_OPF_VECTOR)
++DEF(ldzx_vec, 1, 1, 1, TCG_OPF_VECTOR)
+ 
+ DEF(add_vec, 1, 2, 0, TCG_OPF_VECTOR)
+ DEF(sub_vec, 1, 2, 0, TCG_OPF_VECTOR)
+ DEF(mul_vec, 1, 2, 0, TCG_OPF_VECTOR)
++DEF(umulw_vec, 1, 2, 0, TCG_OPF_VECTOR)
++DEF(smulw_vec, 1, 2, 0, TCG_OPF_VECTOR)
+ DEF(neg_vec, 1, 1, 0, TCG_OPF_VECTOR)
+ DEF(abs_vec, 1, 1, 0, TCG_OPF_VECTOR)
+ DEF(ssadd_vec, 1, 2, 0, TCG_OPF_VECTOR)
+--- a/target/arm/tcg/translate-neon.c
++++ b/target/arm/tcg/translate-neon.c
+@@ -1718,7 +1718,57 @@ static void gen_mull_32(int vd, int vn, int vm, int idx, MemOp mop,
+     tcg_temp_free_i64(tmp);
+ }
+ 
+-/* Use it if @opfn is a 32-bit VMULL. With @accfn, this is VMLAL or VMLSL. */
++/* The same with host vectors, and both products in one. */
++static void gen_mull_32_vec(int vd, int vn, int vm, int idx, MemOp mop,
++                            NeonGenTwo64OpFn *accfn)
++{
++    TCGv_vec acc = tcg_temp_new_vec(TCG_TYPE_V128);
++    TCGv_vec rd = tcg_temp_new_vec(TCG_TYPE_V128);
++    TCGv_vec rm = tcg_temp_new_vec(TCG_TYPE_V128);
++    long ofs = neon_full_reg_offset(vd);
++
++    /* This comes first: the previous insn may have left it in @rd. */
++    if (accfn) {
++        tcg_gen_ld_vec(acc, tcg_env, ofs);
++    }
++
++    tcg_gen_ldzx_vec(MO_64, rd, tcg_env, neon_full_reg_offset(vn));
++    if (idx < 0) {
++        tcg_gen_ldzx_vec(MO_64, rm, tcg_env, neon_full_reg_offset(vm));
++    } else {
++        tcg_gen_dup_mem_vec(MO_32, rm, tcg_env,
++                            neon_element_offset(vm, idx, MO_32));
++    }
++    if (mop & MO_SIGN) {
++        tcg_gen_smulw_vec(MO_64, rd, rd, rm);
++    } else {
++        tcg_gen_umulw_vec(MO_64, rd, rd, rm);
++    }
++
++    if (accfn == tcg_gen_sub_i64) {
++        tcg_gen_sub_vec(MO_64, rd, acc, rd);
++    } else if (accfn) {
++        tcg_gen_add_vec(MO_64, rd, acc, rd);
++    }
++    tcg_gen_st_vec(rd, tcg_env, ofs);
++
++    tcg_temp_free_vec(rm);
++    tcg_temp_free_vec(rd);
++    tcg_temp_free_vec(acc);
++}
++
++static bool have_mull_32_vec(void)
++{
++    static const TCGOpcode ops[] = {
++        INDEX_op_ldzx_vec, INDEX_op_umulw_vec, INDEX_op_smulw_vec,
++        INDEX_op_add_vec, INDEX_op_sub_vec, 0
++    };
++
++    return tcg_op_supported(INDEX_op_umulw_vec, TCG_TYPE_V128, 0) &&
++           tcg_can_emit_vecop_list(ops, TCG_TYPE_V128, MO_64);
++}
++
++/* Use them if @opfn is a 32-bit VMULL. With @accfn, this is VMLAL or VMLSL. */
+ static bool try_mull_32(int vd, int vn, int vm, int idx,
+                         NeonGenTwoOpWidenFn *opfn, NeonGenTwo64OpFn *accfn)
+ {
+@@ -1727,6 +1777,10 @@ static bool try_mull_32(int vd, int vn, int vm, int idx,
+     if (opfn != gen_mull_s32 && opfn != gen_mull_u32) {
+         return false;
+     }
++    if (have_mull_32_vec()) {
++        gen_mull_32_vec(vd, vn, vm, idx, mop, accfn);
++        return true;
++    }
+     if (TCG_TARGET_REG_BITS == 64) {
+         gen_mull_32(vd, vn, vm, idx, mop, accfn);
+         return true;
+--- a/tcg/i386/tcg-target-has.h
++++ b/tcg/i386/tcg-target-has.h
+@@ -114,6 +114,7 @@
+ #define TCG_TARGET_HAS_shs_vec          1
+ #define TCG_TARGET_HAS_shv_vec          have_avx2
+ #define TCG_TARGET_HAS_mul_vec          1
++#define TCG_TARGET_HAS_mulw_vec         1
+ #define TCG_TARGET_HAS_sat_vec          1
+ #define TCG_TARGET_HAS_minmax_vec       1
+ #define TCG_TARGET_HAS_bitsel_vec       have_avx512vl
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -377,9 +377,11 @@ static bool tcg_target_const_match(int64_t val, int ct,
+ #define OPC_PMOVZXBW    (0x30 | P_EXT38 | P_DATA16)
+ #define OPC_PMOVZXWD    (0x33 | P_EXT38 | P_DATA16)
+ #define OPC_PMOVZXDQ    (0x35 | P_EXT38 | P_DATA16)
++#define OPC_PMULDQ      (0x28 | P_EXT38 | P_DATA16)
+ #define OPC_PMULLW      (0xd5 | P_EXT | P_DATA16)
+ #define OPC_PMULLD      (0x40 | P_EXT38 | P_DATA16)
+ #define OPC_VPMULLQ     (0x40 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
++#define OPC_PMULUDQ     (0xf4 | P_EXT | P_DATA16)
+ #define OPC_POR         (0xeb | P_EXT | P_DATA16)
+ #define OPC_PSHUFB      (0x00 | P_EXT38 | P_DATA16)
+ #define OPC_PSHUFD      (0x70 | P_EXT | P_DATA16)
+@@ -3591,6 +3593,14 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
+     case INDEX_op_mul_vec:
+         insn = mul_insn[vece];
+         goto gen_simd;
++    case INDEX_op_umulw_vec:
++        tcg_debug_assert(vece == MO_64);
++        insn = OPC_PMULUDQ;
++        goto gen_simd;
++    case INDEX_op_smulw_vec:
++        tcg_debug_assert(vece == MO_64);
++        insn = OPC_PMULDQ;
++        goto gen_simd;
+     case INDEX_op_and_vec:
+         insn = OPC_PAND;
+         goto gen_simd;
+@@ -3730,6 +3740,11 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
+     case INDEX_op_dupm_vec:
+         tcg_out_dupm_vec(s, type, vece, a0, a1, a2);
+         break;
++    case INDEX_op_ldzx_vec:
++        tcg_debug_assert(vece == MO_64);
++        insn = OPC_PMOVZXDQ | (type == TCG_TYPE_V256 ? P_VEXL : 0);
++        tcg_out_vex_modrm_offset(s, insn, a0, 0, a1, a2);
++        break;
+ 
+     case INDEX_op_x86_shufps_vec:
+         insn = OPC_SHUFPS;
+@@ -4003,6 +4018,7 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
+ 
+     case INDEX_op_ld_vec:
+     case INDEX_op_dupm_vec:
++    case INDEX_op_ldzx_vec:
+         return C_O1_I1(x, r);
+ 
+     case INDEX_op_st_vec:
+@@ -4011,6 +4027,8 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
+     case INDEX_op_add_vec:
+     case INDEX_op_sub_vec:
+     case INDEX_op_mul_vec:
++    case INDEX_op_umulw_vec:
++    case INDEX_op_smulw_vec:
+     case INDEX_op_and_vec:
+     case INDEX_op_or_vec:
+     case INDEX_op_xor_vec:
+@@ -4175,6 +4193,12 @@ int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
+         }
+         return 1;
+ 
++    case INDEX_op_ldzx_vec:
++    case INDEX_op_umulw_vec:
++    case INDEX_op_smulw_vec:
++        /* For V64, PMOVZXDQ would load 8 bytes instead of 4. */
++        return vece == MO_64 && type != TCG_TYPE_V64;
++
+     case INDEX_op_ssadd_vec:
+     case INDEX_op_usadd_vec:
+     case INDEX_op_sssub_vec:
+--- a/tcg/tcg-has.h
++++ b/tcg/tcg-has.h
+@@ -93,6 +93,10 @@
+ #else
+ #define TCG_TARGET_MAYBE_vec            1
+ #endif
++/* ldzx_vec, umulw_vec and smulw_vec. */
++#ifndef TCG_TARGET_HAS_mulw_vec
++#define TCG_TARGET_HAS_mulw_vec         0
++#endif
+ #ifndef TCG_TARGET_HAS_v64
+ #define TCG_TARGET_HAS_v64              0
+ #endif
+--- a/tcg/tcg-op-vec.c
++++ b/tcg/tcg-op-vec.c
+@@ -265,6 +265,18 @@ void tcg_gen_dup_mem_vec(unsigned vece, TCGv_vec r, TCGv_ptr b,
+     vec_gen_3(INDEX_op_dupm_vec, type, vece, ri, bi, ofs);
+ }
+ 
++void tcg_gen_ldzx_vec(unsigned vece, TCGv_vec r, TCGv_ptr b,
++                      tcg_target_long ofs)
++{
++    TCGArg ri = tcgv_vec_arg(r);
++    TCGArg bi = tcgv_ptr_arg(b);
++    TCGTemp *rt = arg_temp(ri);
++    TCGType type = rt->base_type;
++
++    tcg_debug_assert(tcg_can_emit_vec_op(INDEX_op_ldzx_vec, type, vece) > 0);
++    vec_gen_3(INDEX_op_ldzx_vec, type, vece, ri, bi, ofs);
++}
++
+ static void vec_gen_ldst(TCGOpcode opc, TCGv_vec r, TCGv_ptr b, TCGArg o)
+ {
+     TCGArg ri = tcgv_vec_arg(r);
+@@ -597,6 +609,16 @@ void tcg_gen_mul_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b)
+     do_op3_nofail(vece, r, a, b, INDEX_op_mul_vec);
+ }
+ 
++void tcg_gen_umulw_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b)
++{
++    do_op3_nofail(vece, r, a, b, INDEX_op_umulw_vec);
++}
++
++void tcg_gen_smulw_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b)
++{
++    do_op3_nofail(vece, r, a, b, INDEX_op_smulw_vec);
++}
++
+ void tcg_gen_ssadd_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b)
+ {
+     do_op3_nofail(vece, r, a, b, INDEX_op_ssadd_vec);
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -2451,6 +2451,10 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
+         return has_type && TCG_TARGET_HAS_eqv_vec;
+     case INDEX_op_mul_vec:
+         return has_type && TCG_TARGET_HAS_mul_vec;
++    case INDEX_op_ldzx_vec:
++    case INDEX_op_umulw_vec:
++    case INDEX_op_smulw_vec:
++        return has_type && TCG_TARGET_HAS_mulw_vec;
+     case INDEX_op_shli_vec:
+     case INDEX_op_shri_vec:
+     case INDEX_op_sari_vec:
