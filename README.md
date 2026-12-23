@@ -271,10 +271,12 @@ packages:
   miss one from the UART, and that `MSR CPSR_c` changes the mode. Other
   cases cover pages that are mapped for one ASID, block transfers across two
   pages and with a fault halfway, literals that change, and the flags of
-  additions and subtractions. A fourth run, with `virtualization=on`, starts
-  in Hyp mode and has a single stage. It checks that overwritten code is
-  noticed there, although the same address leads to another page in
-  supervisor mode.
+  additions and subtractions. Code in user mode runs under two ASIDs, a call
+  returns into a page that was remapped meanwhile, and a loop with a forward
+  jump waits for an interrupt from the other CPU. A fourth run, with
+  `virtualization=on`, starts in Hyp mode and has a single stage. It checks
+  that overwritten code is noticed there, although the same address leads to
+  another page in supervisor mode.
 
 The archive ships what ogvm runs:
 
