@@ -191,8 +191,11 @@ packages:
   destination of a direct jump between pages. The self-modifying stage
   includes a block that overwrites itself and then the code after it. The
   last stage checks a Thumb instruction spanning two pages, the state that
-  a conditional system register read leaves behind, and a misaligned ARM
-  address in two mappings of the same page.
+  conditional system register accesses leave behind, and a misaligned ARM
+  address in two mappings of the same page. A fourth run, with
+  `virtualization=on`, starts in Hyp mode and has a single stage. It
+  checks that overwritten code is noticed there, although the same address
+  leads to another page in supervisor mode.
 
 The archive ships what ogvm runs:
 
