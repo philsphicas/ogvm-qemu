@@ -58,6 +58,25 @@
     isb
     .endm
 
+    @ Call VA 16, which jumps directly to offset 4 of the page at r6.
+    .macro cross code
+    add     r2, r4, #16
+    blx     r2
+    add     r2, r6, #12
+    cmp     r0, r2
+    cmpeq   r1, #\code
+    bne     fail
+    .endm
+
+    @ Branch to a misaligned ARM PC. The architecture leaves this open;
+    @ QEMU takes a prefetch abort, and pabt returns IFAR in r0.
+    .macro misaligned pc
+    adr     r9, 1f
+    bx      \pc
+1:  cmp     r0, \pc
+    bne     fail
+    .endm
+
 _start:
     @ Identity map RAM through the section containing BOUNDARY and the UART.
     ldr     r4, =l1
@@ -170,6 +189,18 @@ _start:
     wait_for 3
     remap   low_pt, r4, page_a+SMALL, c7
     probe   r4, 1, 1
+
+    @ A direct jump to another page must follow the mapping of that page,
+    @ even if the jump has been linked before.
+    mov     r6, #0x1000
+    remap   low_pt+4, r6, page_b+SMALL, c7
+    cross   2
+    cross   2
+    remap   low_pt+4, r6, page_a+SMALL, c7
+    cross   1
+    cross   1
+    remap   low_pt+4, r6, page_b+SMALL, c7
+    cross   2
     mov     r0, #'A'
     str     r0, [r11]
 
@@ -186,6 +217,24 @@ _start:
     dsb     ish
     isb
     probe   r4, 1, 2
+
+    @ Overwrite a running block, and then the code after its ISB. The
+    @ first two calls store elsewhere, so that the blocks get linked.
+    mov     r6, #2
+1:  ldr     r1, =scratch
+    mov     r3, r1
+    bl      patch
+    cmp     r0, #1
+    bne     fail
+    subs    r6, r6, #1
+    bne     1b
+    ldr     r1, =patch
+    ldr     r0, [r1]                 @ the same instruction again
+    ldr     r3, =patched
+    ldr     r2, =0xe3a00002          @ mov r0, #2
+    bl      patch
+    cmp     r0, #2
+    bne     fail
     mov     r0, #'S'
     str     r0, [r11]
 
@@ -202,6 +251,31 @@ _start:
     blx     r2
     cmp     r1, #4
     bne     fail
+
+    @ Run a conditional system register read, then skip it. The path that
+    @ skips it must not get the IT state that the other one left behind.
+    ldr     r2, =it_fn
+    mov     r0, #0
+    blx     r2
+    cmp     r0, #1
+    bne     fail
+    mov     r0, #1
+    blx     r2
+    cmp     r0, #1
+    bne     fail
+
+    @ Branch to offset 6 of page_a in both of its mappings. Each fault has
+    @ to report the address that the branch used.
+    ldr     r0, =vectors
+    mcr     p15, 0, r0, c12, c0, 0   @ VBAR
+    isb
+    ldr     r6, =page_a
+    probe   r6, 1, 2
+    probe   r4, 1, 2
+    add     r6, r6, #6
+    add     r7, r4, #6
+    misaligned r6
+    misaligned r7
     mov     r0, #'S'
     b       finish
 
@@ -258,12 +332,44 @@ finish:
     b       .
     .ltorg
 
+    @ Store r0 at r1 and r2 at r3, and make both stores visible to
+    @ instruction fetches. Then return the constant at patched.
+    .balign 64
+patch:
+    str     r0, [r1]
+    str     r2, [r3]
+    mcr     p15, 0, r1, c7, c11, 1   @ DCCMVAU
+    mcr     p15, 0, r3, c7, c11, 1
+    dsb     ish
+    mov     r0, #0
+    mcr     p15, 0, r0, c7, c5, 0    @ ICIALLU
+    dsb     ish
+    isb
+patched:
+    mov     r0, #1
+    bx      lr
+
+    .balign 32
+vectors:
+    b       fail
+    b       fail
+    b       fail
+    b       pabt
+    b       fail
+    b       fail
+    b       fail
+    b       fail
+pabt:
+    mrc     p15, 0, r0, c6, c0, 2    @ IFAR
+    movs    pc, r9
+
     .balign 4096
 page_a:
     .word   1
     mov     r0, pc
     mov     r1, #1
     bx      lr
+    b       page_a+4096+4
     .balign 4096
 page_b:
     .word   2
@@ -282,9 +388,23 @@ thumb_fn:
     movne   r1, #4
     bx      lr
 
+    @ Return 1. The read has an access check, which leaves its IT state in
+    @ the CPU; the branch ends the block.
+    .thumb_func
+it_fn:
+    movs    r3, #0
+    cmp     r0, #0
+    it      eq
+    mrceq   p15, 0, r1, c14, c0, 0   @ CNTFRQ
+    b       1f
+1:  add.w   r3, r3, #1
+    mov     r0, r3
+    bx      lr
+
     .bss
     .balign 16384
 l1:       .space 16384
 low_pt:   .space 1024
 alias_pt: .space 1024
 phase:    .space 4
+scratch:  .space 4
