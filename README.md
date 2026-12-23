@@ -218,10 +218,12 @@ packages:
   includes a block that overwrites itself and then the code after it. The
   last stage checks a Thumb instruction spanning two pages, the state that
   conditional system register accesses leave behind, and a misaligned ARM
-  address in two mappings of the same page. A fourth run, with
-  `virtualization=on`, starts in Hyp mode and has a single stage. It
-  checks that overwritten code is noticed there, although the same address
-  leads to another page in supervisor mode.
+  address in two mappings of the same page. It also checks that a pending
+  interrupt is taken as soon as the guest unmasks it, that the GIC does not
+  miss one from the UART, and that `MSR CPSR_c` changes the mode. A fourth
+  run, with `virtualization=on`, starts in Hyp mode and has a single stage.
+  It checks that overwritten code is noticed there, although the same
+  address leads to another page in supervisor mode.
 
 The archive ships what ogvm runs:
 

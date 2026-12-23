@@ -6,6 +6,7 @@
     .arm
     .global _start
 
+    .equ GIC,      0x08000000
     .equ UART,     0x09000000
     .equ ALIAS,    0x10000000
     .equ EXEC_A,   0x42100000
@@ -107,6 +108,12 @@
     bne     fail
     .endm
 
+    @ Check that \routine lets a pending interrupt in at once.
+    .macro unmasks routine
+    ldr     r9, =\routine
+    bl      interrupted
+    .endm
+
 _start:
     @ Identity map RAM through the section containing BOUNDARY and the UART.
     ldr     r4, =l1
@@ -119,6 +126,8 @@ _start:
     blo     1b
     ldr     r0, =UART+0x10416          @ shareable device, XN
     str     r0, [r4, #(UART >> 18)]
+    ldr     r0, =GIC+0x10416
+    str     r0, [r4, #(GIC >> 18)]
 
     @ These VAs collide in the PL0 table, but start on distinct pages.
     ldr     r0, =low_pt+1
@@ -304,6 +313,49 @@ _start:
     add     r7, r4, #6
     misaligned r6
     misaligned r7
+
+    @ Let a pending interrupt in: SGI 0, which this CPU sends to itself,
+    @ in three ways, and then that of the UART, which is number 33. Until
+    @ then, the GIC has found no shared interrupt pending.
+    ldr     r7, =GIC
+    mov     r0, #1
+    str     r0, [r7]                 @ GICD_CTLR
+    str     r0, [r7, #0x100]         @ GICD_ISENABLER0
+    strb    r0, [r7, #0x821]         @ GICD_ITARGETSR
+    mov     r0, #2
+    str     r0, [r7, #0x104]         @ GICD_ISENABLER1
+    add     r7, r7, #0x10000         @ CPU interface
+    mov     r0, #0xff
+    str     r0, [r7, #4]             @ GICC_PMR
+    mov     r0, #1
+    str     r0, [r7]                 @ GICC_CTLR
+    mrs     r1, cpsr
+    bic     r1, r1, #0x80
+    ldr     r5, =GIC+0xf00           @ GICD_SGIR
+    mov     r8, #0x2000000
+    unmasks with_cps
+    unmasks with_msr
+    unmasks with_return
+    add     r5, r11, #0x38           @ UARTIMSC
+    mov     r8, #0x20                @ TXIM
+    unmasks with_cps
+
+    @ MSR CPSR_c also changes the mode, and SVC saves the mask.
+    mov     lr, #1
+    mov     r0, #0xdf                @ System mode
+    msr     cpsr_c, r0
+    mov     lr, #2
+    mov     r0, #0xd3                @ Supervisor mode
+    msr     cpsr_c, r0
+    cmp     lr, #1
+    bne     fail
+    svc     #0
+    tst     r0, #0x80
+    beq     fail
+    cpsie   i
+    svc     #0
+    tst     r0, #0x80
+    bne     fail
     mov     r0, #'S'
     b       finish
 
@@ -428,19 +480,75 @@ patched:
     mov     r0, #1
     bx      lr
 
+    @ Call the routine at r9 five times to unmask IRQs. The first two times
+    @ nothing is pending, so that its jumps get linked. Before the others,
+    @ store r8 at r5 to raise an interrupt, and leave translated code with
+    @ it pending. The handler copies r3 to r6. It has to run before the
+    @ routine sets r3.
+    .balign 64
+interrupted:
+    mov     r2, lr
+    mov     r12, #5
+1:  cpsid   i
+    mov     r3, #0
+    mov     r6, #0
+    cmp     r12, #3
+    bhi     3f
+    mov     r6, #0xff
+    str     r8, [r5]
+2:  ldr     r0, [r7, #0x18]          @ GICC_HPPIR
+    cmp     r0, #1020
+    bhs     2b
+    isb
+    mrc     p15, 0, r0, c14, c3, 1   @ CNTV_CTL
+    cmp     r6, #0xff
+    bne     fail
+3:  blx     r9
+    cmp     r6, #0
+    bne     fail
+    subs    r12, r12, #1
+    bne     1b
+    bx      r2
+
+    .balign 64
+with_cps:
+    cpsie   i
+    mov     r3, #1
+    bx      lr
+with_msr:
+    msr     cpsr_c, r1
+    mov     r3, #1
+    bx      lr
+with_return:
+    mov     r0, lr
+    adr     lr, 1f
+    msr     spsr_cxsf, r1
+    movs    pc, lr
+1:  mov     r3, #1
+    bx      r0
+
     .balign 32
 vectors:
     b       fail
     b       fail
-    b       fail
+    b       svc
     b       pabt
     b       fail
     b       fail
+    b       irq
     b       fail
-    b       fail
+svc:
+    mrs     r0, spsr
+    movs    pc, lr
 pabt:
     mrc     p15, 0, r0, c6, c0, 2    @ IFAR
     movs    pc, r9
+irq:                                 @ uses SP_irq, which is free
+    mov     r6, r3
+    ldr     sp, [r7, #0xc]           @ GICC_IAR
+    str     r4, [r11, #0x38]         @ UARTIMSC = 0
+    str     sp, [r7, #0x10]          @ GICC_EOIR
+    subs    pc, lr, #4
 
     .balign 4096
 page_a:
