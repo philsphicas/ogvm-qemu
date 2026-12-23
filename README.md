@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus thirty-five patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus thirty-nine patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the build it
 pins, checks it against a SHA256 pinned in ogvm and
 installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
@@ -62,6 +62,10 @@ name. Keep the previous build for instances that require that board.
 | 0055 | Give the table of 0035 4,096 sets instead of 1,024, selected by the physical address. |
 | 0056 | Remember the last targets of computed branches in a small table in front of that of 0035. One load and one comparison find most of them. |
 | 0057 | Let a direct jump skip the next block's check for interrupts if it goes forward within the same aligned 1 KiB of code. |
+| 0058 | Move the I/O bookkeeping of 0027 to the slow memory paths also in ARM blocks that contain conditional instructions. |
+| 0059 | Leave out the last store of this bookkeeping as well, also in blocks with a single instruction. |
+| 0060 | Let a translated block have up to six direct jumps instead of two. The next patch uses them. |
+| 0061 | Let ARM blocks continue past forward conditional branches, which are usually not taken. |
 
 ### ARM translation tradeoffs
 
@@ -74,9 +78,9 @@ name. Keep the previous build for instances that require that board.
   of pointers). Only matching, valid, single-page blocks qualify. The
   normal lookup handles blocks that straddle pages, and a full TB flush
   clears the hints before code storage is reused.
-- **I/O and debugging.** In eligible straight-line blocks, TCG moves the
-  `can_do_io` updates to slow memory paths so a block that only hits RAM
-  can avoid those stores. The branch probe is not used for single stepping,
+- **I/O and debugging.** In eligible blocks, TCG moves the `can_do_io`
+  updates to slow memory paths so a block that only hits RAM can avoid
+  those stores. The branch probe is not used for single stepping,
   breakpoints, execution logging or one-instruction blocks requested with
   `one-insn-per-tb`. Instruction counting also excludes the specialized
   branch and I/O paths. Jumps between pages use QEMU's ordinary lookup in
@@ -183,6 +187,11 @@ name. Keep the previous build for instances that require that board.
   pending interrupt. At most 512 instructions run between two checks. A single
   block can already be that long, so this limit is not new, but a single
   interrupt may be noticed later than before.
+- **Longer blocks.** With 0061, an ARM block goes on past up to four forward
+  conditional branches, but past none from its 64th instruction on. If the
+  guest overwrites code, QEMU has to discard and translate longer blocks.
+  `info jit` still counts only the first two jumps of a block. 0060 also
+  changes `qemu-system-x86_64`, whose blocks still have at most two.
 - **Code shared with x86.** `qemu-system-x86_64` also shares parts of 0049
   (the count of used TLB entries), 0051 (the flush for a watchpoint) and
   0052 (the order of the TLB descriptors, and additions to a value in the
@@ -197,7 +206,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-68574c0a4079`. The archive's full SHA256 is in
+`10.0.16-7cd53d725da7`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):

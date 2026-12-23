@@ -1,0 +1,200 @@
+tcg: leave out all can_do_io stores of ordinary ARM blocks
+
+can_do_io is true whenever a block is entered or left. C code always
+enters a block with true, and every block ends up with true. A block
+that needs the flag only in its slow accesses therefore does not have to
+store it at all. Each slow access before the last instruction sets it to
+false for its helper call, and back to true after that. If the access
+faults, cpu_loop_exit() sets it.
+
+So far, the store before the last instruction remained if that
+instruction had a memory access with a slow path or made a call, except
+to lookup_a32_edge or lookup_a32_jump. So did the only store of a block
+with one instruction. Leave them out as well. The check of the last
+instruction is no longer needed.
+In return, each slow access before the last instruction makes one more
+store if the block loses one of its two stores here, and two more if it
+loses both.
+
+A block that makes a call before its last instruction still keeps its
+stores, and so does the shared lookup code.
+
+The conditions for the build and for the block are the same as in the
+previous patch, except that st8_i32 stores to other places no longer
+matter.
+---
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -2064,22 +2064,13 @@ static void tcg_out_pair_to_vec(TCGContext *s, TCGType type,
+     tcg_out8(s, 1);
+ }
+ 
+-static void tcg_out_a32_clear_io(TCGContext *s, const TCGLabelQemuLdst *l)
++static void tcg_out_a32_can_do_io(TCGContext *s, const TCGLabelQemuLdst *l,
++                                  bool val)
+ {
+ #ifdef TCG_A32_LATE_IO
+-    if (l->clear_io) {
++    if (l->no_io) {
+         tcg_out_modrm_offset(s, OPC_MOVB_EvIz, 0, TCG_AREG0, A32_IO_OFFSET);
+-        tcg_out8(s, 0);
+-    }
+-#endif
+-}
+-
+-static void tcg_out_a32_restore_io(TCGContext *s, const TCGLabelQemuLdst *l)
+-{
+-#ifdef TCG_A32_LATE_IO
+-    if (l->restore_io) {
+-        tcg_out_modrm_offset(s, OPC_MOVB_EvIz, 0, TCG_AREG0, A32_IO_OFFSET);
+-        tcg_out8(s, 1);
++        tcg_out8(s, val);
+     }
+ #endif
+ }
+@@ -2098,11 +2089,11 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+         tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
+     }
+ 
+-    tcg_out_a32_clear_io(s, l);
++    tcg_out_a32_can_do_io(s, l, false);
+     tcg_out_ld_helper_args(s, l, &ldst_helper_param);
+     tcg_out_branch(s, 1, qemu_ld_helpers[opc & MO_SIZE]);
+     tcg_out_ld_helper_ret(s, l, false, &ldst_helper_param);
+-    tcg_out_a32_restore_io(s, l);
++    tcg_out_a32_can_do_io(s, l, true);
+ 
+     tcg_out_jmp(s, l->raddr);
+     return true;
+@@ -2122,10 +2113,10 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+         tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
+     }
+ 
+-    tcg_out_a32_clear_io(s, l);
++    tcg_out_a32_can_do_io(s, l, false);
+     tcg_out_st_helper_args(s, l, &ldst_helper_param);
+     tcg_out_branch(s, 1, qemu_st_helpers[opc & MO_SIZE]);
+-    tcg_out_a32_restore_io(s, l);
++    tcg_out_a32_can_do_io(s, l, true);
+ 
+     tcg_out_jmp(s, l->raddr);
+     return true;
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -108,8 +108,7 @@ typedef struct QEMU_PACKED {
+ struct TCGLabelQemuLdst {
+     bool is_ld;             /* qemu_ld: true, qemu_st: false */
+ #ifdef TCG_A32_LATE_IO
+-    bool clear_io;
+-    bool restore_io;
++    bool no_io;             /* can_do_io must be false during the helper call */
+ #endif
+     MemOpIdx oi;
+     TCGType type;           /* result type of a load */
+@@ -6543,24 +6542,29 @@ static bool a32_io_store(const TCGOp *op, bool value)
+ }
+ 
+ /*
+- * translator_loop sets can_do_io=false before the first instruction and
+- * true before the last. In an ordinary ARM block, without icount or plugins,
+- * only a slow guest access can observe the false value. Don't cross a call,
+- * an exit, or unknown side effects. Branches and labels don't matter: every
+- * path leads to the second store.
++ * can_do_io is true whenever a block is entered or left: C code sets it, and
++ * so does every block, because translator_loop sets it to false before the
++ * first instruction, but to true before the last. (A block of one instruction
++ * has only the second store.)
++ *
++ * Without icount or plugins, only the slow path of a guest access looks at
++ * the flag. If an ordinary ARM block makes no other call before its last
++ * instruction, tcg_gen_code leaves out all of these stores. Slow accesses
++ * before the last instruction then set the flag to false for their helper
++ * call, and back to true after it.
++ *
++ * If @op is the first store of such a block, return the store before the last
++ * instruction, which can be the same one. Otherwise return NULL.
+  */
+ static TCGOp *a32_io_end(TCGContext *s, TCGOp *op)
+ {
+     if (!s->a32.helper || !tcg_use_softmmu || s->addr_type != TCG_TYPE_I32 ||
+         s->page_bits != 12 || !QSIMPLEQ_EMPTY(&s->ldst_labels) ||
+-        (tb_cflags(s->gen_tb) & ~(CF_PARALLEL | CF_CLUSTER_MASK)) != CF_PCREL ||
+-        !a32_io_store(op, false)) {
++        (tb_cflags(s->gen_tb) & ~(CF_PARALLEL | CF_CLUSTER_MASK)) != CF_PCREL) {
+         return NULL;
+     }
+-    while ((op = QTAILQ_NEXT(op, link)) != NULL) {
++    for (; op && !a32_io_store(op, true); op = QTAILQ_NEXT(op, link)) {
+         switch (op->opc) {
+-        case INDEX_op_st8_i32:
+-            return a32_io_store(op, true) ? op : NULL;
+         case INDEX_op_qemu_ld_i32:
+         case INDEX_op_qemu_st_i32:
+         case INDEX_op_qemu_st8_i32:
+@@ -6577,30 +6581,7 @@ static TCGOp *a32_io_end(TCGContext *s, TCGOp *op)
+             break;
+         }
+     }
+-    return NULL;
+-}
+-
+-/*
+- * All possible successors of the last instruction are in this suffix; check
+- * both sides of conditional exits.
+- * The native lookup sets true before any observable operation, as does
+- * cpu_tb_exec on return. Cold prefix accesses restore true on return.
+- */
+-static bool a32_io_clean_tail(TCGContext *s, TCGOp *end)
+-{
+-    TCGOp *op = end;
+-
+-    while ((op = QTAILQ_NEXT(op, link)) != NULL) {
+-        if (op->opc == INDEX_op_call && (tcg_call_func(op) == s->a32.helper ||
+-                                         tcg_call_func(op) == s->a32.jump)) {
+-            continue;
+-        }
+-        if (tcg_op_defs[op->opc].flags & (TCG_OPF_CALL_CLOBBER |
+-                                         TCG_OPF_SIDE_EFFECTS)) {
+-            return false;
+-        }
+-    }
+-    return true;
++    return op;
+ }
+ #endif
+ 
+@@ -6741,24 +6722,18 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+         switch (opc) {
+ #ifdef TCG_A32_LATE_IO
+         case INDEX_op_st8_i32:
+-            if (io_end == op) {
+-                TCGLabelQemuLdst *l;
+-                bool clean = a32_io_clean_tail(s, op);
+-
+-                /* The queue was empty before the prefix. Mark every stub
+-                 * in it, independent of any stores emitted after a load. */
+-                QSIMPLEQ_FOREACH(l, &s->ldst_labels, next) {
+-                    l->clear_io = true;
+-                    l->restore_io = clean;
+-                }
+-                io_end = NULL;
+-                if (clean) {
+-                    if (op->life & DEAD_ARG) {
+-                        temp_dead(s, arg_temp(op->args[0]));
++            if (num_insns < 0) {
++                io_end = a32_io_end(s, op);
++            }
++            if (io_end && (a32_io_store(op, false) || a32_io_store(op, true))) {
++                if (op == io_end) {
++                    TCGLabelQemuLdst *l;
++
++                    /* All accesses so far are before the last instruction. */
++                    QSIMPLEQ_FOREACH(l, &s->ldst_labels, next) {
++                        l->no_io = true;
+                     }
+-                    break;
+                 }
+-            } else if (num_insns < 0 && (io_end = a32_io_end(s, op))) {
+                 if (op->life & DEAD_ARG) {
+                     temp_dead(s, arg_temp(op->args[0]));
+                 }

@@ -1,0 +1,214 @@
+target/arm: continue a block past forward conditional branches
+
+A translated block ends at its first branch. Going on to the next one
+costs a jump and usually a check for interrupts, and the guest registers
+have to be loaded from memory again, because they do not stay in host
+registers from one block to the next. Conditional branches are frequent,
+so most blocks are short.
+
+A forward conditional branch is usually not taken. Let the block go on
+after such a branch. This applies to a B with a condition and to CBZ and
+CBNZ. A conditional call still ends the block. If the branch is taken,
+the block is left through a side exit, which uses a side jump of the
+previous patch. It is linked, checked and reset like the jump at the end
+of a block. If it leads to another page, that needs the links of 0036.
+Where they are not used, as in Hyp mode, the side exit looks up the next
+block instead.
+
+The code of the side exits comes after the end of the block, so the
+usual path does not have to jump over it. A side exit usually does not
+pass the store of can_do_io before the last instruction, so each has one
+of its own, which is left out like the others.
+
+A block can have four side exits, and none is made from the 64th
+instruction on. This limits the time between two checks for interrupts
+and the amount of code that is lost when a page is written to. A
+backward branch still ends the block, because it usually closes a loop.
+So does a branch in an IT block.
+
+Only qemu-system-arm makes side exits, and only with TCG_A32_EDGE. They
+are not used with icount, single stepping, breakpoints in the page,
+one-insn-per-tb, "log nochain", plugins that watch the translation or
+pages smaller than 4 KiB, nor for M-profile and XScale CPUs. Other
+guests are translated as before.
+---
+--- a/docs/devel/tcg.rst
++++ b/docs/devel/tcg.rst
+@@ -129,7 +129,8 @@ branch. A translator may also continue past such a branch and leave the
+ TB from its middle when the branch is taken. The jump for that is called
+ a side jump. It uses one of ``TCG_SIDE_JUMPS`` further slots, numbered
+ from ``TB_EXIT_SIDE0``, which only take up memory in the TBs that use
+-them. At present this needs an x86 host.
++them. At present this needs an x86 host, and only the translator for
++AArch32 guests makes use of it.
+ 
+ Self-modifying code and translated code invalidation
+ ----------------------------------------------------
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -2741,9 +2741,13 @@ static void gen_goto_tb(DisasContext *s, int n, target_long diff)
+          */
+         if (tb_cflags(s->base.tb) & CF_PCREL) {
+ #if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
+-            /* Never elide a forced TB boundary (notably ISB). */
++            /*
++             * Never elide a forced TB boundary (notably ISB). For a side
++             * exit pc_curr is the branch itself, not the end of the TB.
++             */
++            QEMU_BUILD_BUG_ON(TB_EXIT_IDXMAX >= 8);
+             if ((s->base.is_jmp == DISAS_NEXT ||
+-                 s->base.is_jmp == DISAS_NORETURN) &&
++                 s->base.is_jmp == DISAS_NORETURN || n > TB_EXIT_IDX1) &&
+                 s->pc_curr >= s->base.pc_first && dest > s->pc_curr &&
+                 (dest ^ s->base.pc_first) < A32_POLL_SPAN &&
+                 use_fetch_records(s)) {
+@@ -2771,6 +2775,61 @@ static void gen_goto_tb(DisasContext *s, int n, target_long diff)
+     s->base.is_jmp = DISAS_NORETURN;
+ }
+ 
++/*
++ * Past this many insns, end the TB at the next conditional branch. It bounds
++ * the time to the next check for interrupts, and what one write to the page
++ * can invalidate.
++ */
++#define SIDE_EXIT_MAX_INSNS 64
++
++/*
++ * Whether the TB may go on after the current insn, a conditional branch by
++ * @diff, and leave through a side exit if the branch is taken. That is only
++ * worth while if it usually is not, which is so for forward branches.
++ */
++static bool use_side_exit(DisasContext *s, target_long diff)
++{
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    return diff > 0 && s->nb_side_exits < TCG_SIDE_JUMPS &&
++        s->base.num_insns < MIN(s->base.max_insns, SIDE_EXIT_MAX_INSNS) &&
++        !s->condexec_mask && !s->condexec_stored && use_a32_exits(s);
++#else
++    return false;
++#endif
++}
++
++/*
++ * Make a side exit of the current insn, a conditional branch by @diff.
++ * Return the label to go to if the branch is taken. See use_side_exit().
++ */
++static TCGLabel *new_side_exit(DisasContext *s, target_long diff)
++{
++    DisasSideExit *e = &s->side_exits[s->nb_side_exits++];
++
++    e->label = gen_disas_label(s);
++    e->pc_curr = s->pc_curr;
++    e->diff = diff;
++    return e->label.label;
++}
++
++/* Generate the code for the side exits, once all other code is there. */
++static void gen_side_exits(DisasContext *s)
++{
++    for (int i = 0; i < s->nb_side_exits; i++) {
++        const DisasSideExit *e = &s->side_exits[i];
++
++        set_disas_label(s, e->label);
++        s->pc_curr = e->pc_curr;
++        /* No path to the branch had stored any IT bits. */
++        s->condexec_stored = false;
++        /* translator_loop() does this only before the last insn. */
++        tcg_gen_st8_i32(tcg_constant_i32(true), tcg_env,
++                        offsetof(ARMCPU, parent_obj.neg.can_do_io) -
++                        offsetof(ARMCPU, env));
++        gen_goto_tb(s, TB_EXIT_SIDE0 + i, e->diff);
++    }
++}
++
+ /* Jump, specifying which TB number to use if we gen_goto_tb() */
+ static void gen_jmp_tb(DisasContext *s, target_long diff, int tbno)
+ {
+@@ -7044,6 +7103,10 @@ static bool trans_B_cond_thumb(DisasContext *s, arg_ci *a)
+         unallocated_encoding(s);
+         return true;
+     }
++    if (use_side_exit(s, jmp_diff(s, a->imm))) {
++        arm_gen_test_cc(a->cond, new_side_exit(s, jmp_diff(s, a->imm)));
++        return true;
++    }
+     arm_skip_unless(s, a->cond);
+     gen_jmp(s, jmp_diff(s, a->imm));
+     return true;
+@@ -7453,6 +7516,12 @@ static bool trans_CBZ(DisasContext *s, arg_CBZ *a)
+ 
+     tmp = load_reg(s, a->rn);
+ 
++    if (use_side_exit(s, jmp_diff(s, a->imm))) {
++        tcg_gen_brcondi_i32(a->nz ? TCG_COND_NE : TCG_COND_EQ, tmp, 0,
++                            new_side_exit(s, jmp_diff(s, a->imm)));
++        return true;
++    }
++
+     arm_gen_condlabel(s);
+     tcg_gen_brcondi_i32(a->nz ? TCG_COND_EQ : TCG_COND_NE,
+                         tmp, 0, s->condlabel.label);
+@@ -7842,6 +7911,15 @@ static void disas_arm_insn(DisasContext *s, unsigned int insn)
+         goto illegal_op;
+     }
+     if (cond != 0xe) {
++        /* B is tested for here because trans_B() comes after the condition. */
++        if ((insn & 0x0f000000) == 0x0a000000) {
++            target_long diff = jmp_diff(s, sextract32(insn, 0, 24) * 4);
++
++            if (use_side_exit(s, diff)) {
++                arm_gen_test_cc(cond, new_side_exit(s, diff));
++                return;
++            }
++        }
+         /* if not always execute, we generate a conditional jump to
+            next instruction */
+         arm_skip_unless(s, cond);
+@@ -8610,6 +8688,8 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+             gen_goto_tb(dc, 1, curr_insn_len(dc));
+         }
+     }
++
++    gen_side_exits(dc);
+ }
+ 
+ static const TranslatorOps arm_translator_ops = {
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -22,6 +22,15 @@ typedef struct DisasLabel {
+     target_ulong pc_save;
+ } DisasLabel;
+ 
++/* A conditional branch that leaves the TB from its middle. */
++typedef struct DisasSideExit {
++    /* Where the code for the taken branch starts, after all other code. */
++    DisasLabel label;
++    /* The address of the branch, and the distance from it to the target. */
++    target_ulong pc_curr;
++    target_long diff;
++} DisasSideExit;
++
+ typedef struct DisasContext {
+     DisasContextBase base;
+     const ARMISARegisters *isar;
+@@ -53,6 +62,9 @@ typedef struct DisasContext {
+     int condexec_cond;
+     /* Whether env may hold IT bits other than zero at this point.  */
+     bool condexec_stored;
++    /* The side exits so far, in the order of their branches. */
++    DisasSideExit side_exits[TCG_SIDE_JUMPS];
++    int nb_side_exits;
+     /* M-profile ECI/ICI exception-continuable instruction state */
+     int eci;
+     /*
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -6554,7 +6554,7 @@ static bool a32_io_store(const TCGOp *op, bool value)
+  * can_do_io is true whenever a block is entered or left: C code sets it, and
+  * so does every block, because translator_loop sets it to false before the
+  * first instruction, but to true before the last. (A block of one instruction
+- * has only the second store.)
++ * has only the second store, and a side exit has one of its own.)
+  *
+  * Without icount or plugins, only the slow path of a guest access looks at
+  * the flag. If an ordinary ARM block makes no other call before its last

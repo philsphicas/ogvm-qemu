@@ -1,0 +1,609 @@
+accel/tcg: let a block have more than two direct jumps
+
+A block has two direct jumps, which is enough if it ends with its first
+conditional branch. The next patch lets a block go on past such a
+branch, so that it can be left in more places.
+
+Let a block have up to four more jumps, called side jumps. They are
+linked, reset and unlinked like the other two. Jumps 0 and 1 stay in
+TranslationBlock. Side jumps are numbered from 2. They are stored after
+the search data, with 32 bytes each on 64-bit hosts. A block has room
+for all of them up to the last one that it uses, and for none if it uses
+none. TranslationBlock gets two fields that say how many there are and
+where. On 64-bit hosts they fill a hole, so the struct does not grow.
+
+The number of a jump now needs three bits, both in the value that a
+block returns and in the lists of incoming jumps. These bits are free,
+because every TranslationBlock starts at a host cache line.
+
+Only the x86 backend supports side jumps, and nothing makes one until
+the next patch. "info jit" still counts only jumps 0 and 1. The code
+that handles jumps is shared by all guests, so qemu-system-x86_64
+changes too. It translates blocks as before, except for the number that
+stands for an exit request.
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -596,7 +596,7 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
+ 
+     trace_exec_tb_exit(last_tb, *tb_exit);
+ 
+-    if (*tb_exit > TB_EXIT_IDX1) {
++    if (*tb_exit > TB_EXIT_IDXMAX) {
+         /* We didn't start executing this TB (eg because the instruction
+          * counter hit zero); we must restore the guest PC to the address
+          * of the start of the TB.
+@@ -754,11 +754,15 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
+      * produce a pc-relative displacement to jmp_target_addr[n].
+      */
+     const TranslationBlock *c_tb = tcg_splitwx_to_rx(tb);
+-    uintptr_t offset = tb->jmp_insn_offset[n];
++    uintptr_t offset = tb_jmp_insn_offset(tb, n);
+     uintptr_t jmp_rx = (uintptr_t)tb->tc.ptr + offset;
+     uintptr_t jmp_rw = jmp_rx - tcg_splitwx_diff;
+ 
+-    tb->jmp_target_addr[n] = addr;
++    if (tb_is_side_jump(tb, n)) {
++        tb_side_jump(tb, n)->target_addr = addr;
++    } else {
++        tb->jmp_target_addr[n] = addr;
++    }
+     tb_target_set_jmp_target(c_tb, n, jmp_rx, jmp_rw);
+ }
+ 
+@@ -768,7 +772,7 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
+     uintptr_t old;
+ 
+     qemu_thread_jit_write();
+-    assert(n < ARRAY_SIZE(tb->jmp_list_next));
++    assert(n < tb_nb_jumps(tb));
+     qemu_spin_lock(&tb_next->jmp_lock);
+ 
+     /* make sure the destination TB is valid */
+@@ -776,7 +780,7 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
+         goto out_unlock_next;
+     }
+     /* Atomically claim the jump destination slot only if it was NULL */
+-    old = qatomic_cmpxchg(&tb->jmp_dest[n], (uintptr_t)NULL,
++    old = qatomic_cmpxchg(tb_jmp_dest(tb, n), (uintptr_t)NULL,
+                           (uintptr_t)tb_next);
+     if (old) {
+         goto out_unlock_next;
+@@ -786,7 +790,7 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
+     tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr + entry_offset);
+ 
+     /* add in TB jmp list */
+-    tb->jmp_list_next[n] = tb_next->jmp_list_head;
++    *tb_jmp_list_next(tb, n) = tb_next->jmp_list_head;
+     tb_next->jmp_list_head = (uintptr_t)tb | n;
+ 
+     qemu_spin_unlock(&tb_next->jmp_lock);
+@@ -979,8 +983,8 @@ static void a32_add_link(uintptr_t ra, uint32_t key, uint32_t cflags,
+     if (!tb || tb_cflags(tb) != cflags) {
+         return;
+     }
+-    for (int n = 0; n < ARRAY_SIZE(tb->jmp_insn_offset); n++) {
+-        if ((uintptr_t)tb->tc.ptr + tb->jmp_insn_offset[n] ==
++    for (int n = 0; n < tb_nb_jumps(tb); n++) {
++        if ((uintptr_t)tb->tc.ptr + tb_jmp_insn_offset(tb, n) ==
+             ra - A32_LINK_DISP) {
+             old = qatomic_cmpxchg(key_rw, A32_LINK_UNBOUND, key);
+             if (old == key || old == A32_LINK_UNBOUND) {
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -44,8 +44,16 @@
+          tb; tb = (TranslationBlock *)tb->field[n], n = (uintptr_t)tb & 1, \
+              tb = (TranslationBlock *)((uintptr_t)tb & ~1))
+ 
++/* The entries of a list of jumps are tagged with the number of the jump. */
++static inline TranslationBlock *tb_from_jmp_list(uintptr_t entry, int *n)
++{
++    *n = entry & TB_EXIT_MASK;
++    return (TranslationBlock *)(entry & ~TB_EXIT_MASK);
++}
++
+ #define TB_FOR_EACH_JMP(head_tb, tb, n)                                 \
+-    TB_FOR_EACH_TAGGED((head_tb)->jmp_list_head, tb, n, jmp_list_next)
++    for (tb = tb_from_jmp_list((head_tb)->jmp_list_head, &n);           \
++         tb; tb = tb_from_jmp_list(*tb_jmp_list_next(tb, n), &n))
+ 
+ static bool tb_cmp(const void *ap, const void *bp)
+ {
+@@ -817,6 +825,7 @@ void tb_flush(CPUState *cpu)
+ /* remove @orig from its @n_orig-th jump list */
+ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+ {
++    uintptr_t *orig_dest = tb_jmp_dest(orig, n_orig);
+     uintptr_t ptr, ptr_locked;
+     TranslationBlock *dest;
+     TranslationBlock *tb;
+@@ -824,7 +833,7 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+     int n;
+ 
+     /* mark the LSB of jmp_dest[] so that no further jumps can be inserted */
+-    ptr = qatomic_or_fetch(&orig->jmp_dest[n_orig], 1);
++    ptr = qatomic_or_fetch(orig_dest, 1);
+     dest = (TranslationBlock *)(ptr & ~1);
+     if (dest == NULL) {
+         return;
+@@ -835,7 +844,7 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+      * While acquiring the lock, the jump might have been removed if the
+      * destination TB was invalidated; check again.
+      */
+-    ptr_locked = qatomic_read(&orig->jmp_dest[n_orig]);
++    ptr_locked = qatomic_read(orig_dest);
+     if (ptr_locked != ptr) {
+         qemu_spin_unlock(&dest->jmp_lock);
+         /*
+@@ -868,12 +877,12 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+     pprev = &dest->jmp_list_head;
+     TB_FOR_EACH_JMP(dest, tb, n) {
+         if (tb == orig && n == n_orig) {
+-            *pprev = tb->jmp_list_next[n];
++            *pprev = *tb_jmp_list_next(tb, n);
+             /* no need to set orig->jmp_dest[n]; setting the LSB was enough */
+             qemu_spin_unlock(&dest->jmp_lock);
+             return;
+         }
+-        pprev = &tb->jmp_list_next[n];
++        pprev = tb_jmp_list_next(tb, n);
+     }
+     g_assert_not_reached();
+ }
+@@ -883,7 +892,7 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+  */
+ void tb_reset_jump(TranslationBlock *tb, int n)
+ {
+-    uintptr_t addr = (uintptr_t)(tb->tc.ptr + tb->jmp_reset_offset[n]);
++    uintptr_t addr = (uintptr_t)(tb->tc.ptr + tb_jmp_reset_offset(tb, n));
+     tb_set_jmp_target(tb, n, addr);
+ }
+ 
+@@ -901,16 +910,15 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
+      * TB, which overwrites the list entry. So take it off the list first.
+      */
+     while (dest->jmp_list_head) {
+-        n = dest->jmp_list_head & 1;
+-        tb = (TranslationBlock *)(dest->jmp_list_head & ~1);
+-        dest->jmp_list_head = tb->jmp_list_next[n];
++        tb = tb_from_jmp_list(dest->jmp_list_head, &n);
++        dest->jmp_list_head = *tb_jmp_list_next(tb, n);
+         tb_reset_jump(tb, n);
+-        qatomic_and(&tb->jmp_dest[n], (uintptr_t)NULL | 1);
++        qatomic_and(tb_jmp_dest(tb, n), (uintptr_t)NULL | 1);
+     }
+ #else
+     TB_FOR_EACH_JMP(dest, tb, n) {
+         tb_reset_jump(tb, n);
+-        qatomic_and(&tb->jmp_dest[n], (uintptr_t)NULL | 1);
++        qatomic_and(tb_jmp_dest(tb, n), (uintptr_t)NULL | 1);
+         /* No need to clear the list entry; setting the dest ptr is enough */
+     }
+     dest->jmp_list_head = (uintptr_t)NULL;
+@@ -1016,9 +1024,10 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
+         tb_jmp_cache_inval_tb(tb);
+         tb_jump_table_inval_tb(tb);
+ 
+-        /* suppress this TB from the two jump lists */
+-        tb_remove_from_jmp_list(tb, 0);
+-        tb_remove_from_jmp_list(tb, 1);
++        /* suppress this TB from the jump lists */
++        for (int n = 0; n < tb_nb_jumps(tb); n++) {
++            tb_remove_from_jmp_list(tb, n);
++        }
+ 
+         /* suppress any remaining jumps to this TB */
+         tb_jmp_unlink(tb);
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -295,6 +295,38 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
+     return tcg_gen_code(tcg_ctx, tb, pc);
+ }
+ 
++/*
++ * Give @tb the side jumps that tcg_gen_code() found, if any, at or after
++ * @end. The search data end below the high water mark, so there is room.
++ * Return the new end.
++ */
++static void *tb_init_side_jumps(TranslationBlock *tb, void *end)
++{
++    TBSideJump *jump = QEMU_ALIGN_PTR_UP(end, TB_SIDE_JUMP_ALIGN);
++    size_t offset = (void *)jump - (void *)tb;
++    int i, n = TCG_SIDE_JUMPS;
++
++    QEMU_BUILD_BUG_ON(ARRAY_SIZE(tb->jmp_dest) != TB_EXIT_SIDE0);
++
++    while (n > 0 &&
++           tcg_ctx->a32.side_reset[n - 1] == TB_JMP_OFFSET_INVALID) {
++        n--;
++    }
++    tb->nb_side_jumps = n;
++    tb->side_jump_offset = 0;
++    if (n == 0) {
++        return end;
++    }
++
++    assert(offset / TB_SIDE_JUMP_ALIGN <= UINT16_MAX);
++    tb->side_jump_offset = offset / TB_SIDE_JUMP_ALIGN;
++    for (i = 0; i < n; i++) {
++        jump[i].reset_offset = tcg_ctx->a32.side_reset[i];
++        jump[i].insn_offset = tcg_ctx->a32.side_insn[i];
++    }
++    return jump + n;
++}
++
+ /* Called with mmap_lock held for user mode emulation.  */
+ TranslationBlock *tb_gen_code(CPUState *cpu,
+                               vaddr pc, uint64_t cs_base,
+@@ -304,9 +336,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+     TranslationBlock *tb, *existing_tb;
+     tb_page_addr_t phys_pc, phys_p2;
+     tcg_insn_unit *gen_code_buf;
+-    int gen_code_size, search_size, max_insns;
++    int gen_code_size, search_size, max_insns, n;
+     int64_t ti;
+-    void *host_pc;
++    void *host_pc, *end;
+ 
+ #ifdef ARM_TCG_PL0_TLB
+     /* A guest translation before the machine-done seal opts out forever. */
+@@ -548,24 +580,30 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+         }
+     }
+ 
+-    qatomic_set(&tcg_ctx->code_gen_ptr, (void *)
+-        ROUND_UP((uintptr_t)gen_code_buf + gen_code_size + search_size,
+-                 CODE_GEN_ALIGN));
++    end = (void *)gen_code_buf + gen_code_size;
++#ifdef TCG_COLD_PARTS
++    if (tcg_cold_in_use()) {
++        /* The side records follow the search data in the same cold chunk. */
++        tcg_cold_set_ptr(tb_init_side_jumps(tb, tcg_cold_ptr()));
++    } else
++#endif
++    {
++        end = tb_init_side_jumps(tb, end + search_size);
++    }
++    qatomic_set(&tcg_ctx->code_gen_ptr,
++                (void *)ROUND_UP((uintptr_t)end, CODE_GEN_ALIGN));
+ 
+     /* init jump list */
+     qemu_spin_init(&tb->jmp_lock);
+     tb->jmp_list_head = (uintptr_t)NULL;
+-    tb->jmp_list_next[0] = (uintptr_t)NULL;
+-    tb->jmp_list_next[1] = (uintptr_t)NULL;
+-    tb->jmp_dest[0] = (uintptr_t)NULL;
+-    tb->jmp_dest[1] = (uintptr_t)NULL;
++    for (n = 0; n < tb_nb_jumps(tb); n++) {
++        *tb_jmp_list_next(tb, n) = (uintptr_t)NULL;
++        *tb_jmp_dest(tb, n) = (uintptr_t)NULL;
+ 
+-    /* init original jump addresses which have been set during tcg_gen_code() */
+-    if (tb->jmp_reset_offset[0] != TB_JMP_OFFSET_INVALID) {
+-        tb_reset_jump(tb, 0);
+-    }
+-    if (tb->jmp_reset_offset[1] != TB_JMP_OFFSET_INVALID) {
+-        tb_reset_jump(tb, 1);
++        /* init original jump address set during tcg_gen_code() */
++        if (tb_jmp_reset_offset(tb, n) != TB_JMP_OFFSET_INVALID) {
++            tb_reset_jump(tb, n);
++        }
+     }
+ 
+     /*
+--- a/docs/devel/tcg-ops.rst
++++ b/docs/devel/tcg-ops.rst
+@@ -669,8 +669,9 @@ QEMU specific operations
+ 
+      - | Exit the current TB and jump to the TB index *index* (constant) if the
+          current TB was linked to this TB. Otherwise execute the next
+-         instructions. Only indices 0 and 1 are valid and tcg_gen_goto_tb may be issued
+-         at most once with each slot index per TB.
++         instructions. Indices 0 and 1 are always valid. Those from TB_EXIT_SIDE0
++         to TB_EXIT_IDXMAX are only valid on hosts that support side jumps.
++         tcg_gen_goto_tb may be issued at most once with each slot index per TB.
+ 
+    * - lookup_and_goto_ptr *tb_addr*
+ 
+--- a/docs/devel/tcg.rst
++++ b/docs/devel/tcg.rst
+@@ -124,6 +124,13 @@ This address corresponds to the TB that will be patched; it may be
+ different than the one that was directly executed from the main loop
+ if the latter had already been chained to other TBs.
+ 
++Two jump slots are enough for a TB that ends with its first conditional
++branch. A translator may also continue past such a branch and leave the
++TB from its middle when the branch is taken. The jump for that is called
++a side jump. It uses one of ``TCG_SIDE_JUMPS`` further slots, numbered
++from ``TB_EXIT_SIDE0``, which only take up memory in the TBs that use
++them. At present this needs an x86 host.
++
+ Self-modifying code and translated code invalidation
+ ----------------------------------------------------
+ 
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -131,20 +131,25 @@ struct TranslationBlock {
+      * the code of this one. This can be done either by emitting direct or
+      * indirect native jump instructions. These jumps are reset so that the TB
+      * just continues its execution. The TB can be linked to another one by
+-     * setting one of the jump targets (or patching the jump instruction). Only
+-     * two of such jumps are supported.
++     * setting one of the jump targets (or patching the jump instruction). Every
++     * TB has room for two of such jumps here. One that continues past
++     * conditional branches keeps the jumps for those in an array of
++     * TBSideJump after its search data; see tb_side_jump().
+      */
+ #define TB_JMP_OFFSET_INVALID 0xffff /* indicates no jump generated */
+     uint16_t jmp_reset_offset[2]; /* offset of original jump target */
+     uint16_t jmp_insn_offset[2];  /* offset of direct jump insn */
++#define TB_SIDE_JUMP_ALIGN 8
++    uint16_t side_jump_offset;    /* from this struct, / TB_SIDE_JUMP_ALIGN */
++    uint16_t nb_side_jumps;
+     uintptr_t jmp_target_addr[2]; /* target address */
+ 
+     /*
+      * Each TB has a NULL-terminated list (jmp_list_head) of incoming jumps.
+-     * Each TB can have two outgoing jumps, and therefore can participate
+-     * in two lists. The list entries are kept in jmp_list_next[2]. The least
+-     * significant bit (LSB) of the pointers in these lists is used to encode
+-     * which of the two list entries is to be used in the pointed TB.
++     * Each outgoing jump of a TB can participate in one such list. The list
++     * entries are kept in jmp_list_next[2], or in the TBSideJump. The least
++     * significant bits (TB_EXIT_MASK) of the pointers in these lists are used
++     * to encode which of the list entries is to be used in the pointed TB.
+      *
+      * List traversals are protected by jmp_lock. The destination TB of each
+      * outgoing jump is kept in jmp_dest[] so that the appropriate jmp_lock
+@@ -161,6 +166,63 @@ struct TranslationBlock {
+     uintptr_t jmp_dest[2];
+ };
+ 
++/* One of the jumps numbered from TB_EXIT_SIDE0 on; fields as above. */
++typedef struct TBSideJump {
++    uintptr_t target_addr;
++    uintptr_t list_next;
++    uintptr_t dest;
++    uint16_t reset_offset;
++    uint16_t insn_offset;
++} TBSideJump;
++
++/* The number of jumps, including any that were not generated. */
++static inline int tb_nb_jumps(const TranslationBlock *tb)
++{
++    return ARRAY_SIZE(tb->jmp_dest) + tb->nb_side_jumps;
++}
++
++static inline TBSideJump *tb_side_jump(const TranslationBlock *tb, int n)
++{
++    uintptr_t base = (uintptr_t)tb + tb->side_jump_offset * TB_SIDE_JUMP_ALIGN;
++
++    return (TBSideJump *)base + (n - ARRAY_SIZE(tb->jmp_dest));
++}
++
++static inline bool tb_is_side_jump(const TranslationBlock *tb, int n)
++{
++    return n >= ARRAY_SIZE(tb->jmp_dest);
++}
++
++static inline uintptr_t *tb_jmp_dest(TranslationBlock *tb, int n)
++{
++    return tb_is_side_jump(tb, n) ? &tb_side_jump(tb, n)->dest
++                                  : &tb->jmp_dest[n];
++}
++
++static inline uintptr_t *tb_jmp_list_next(TranslationBlock *tb, int n)
++{
++    return tb_is_side_jump(tb, n) ? &tb_side_jump(tb, n)->list_next
++                                  : &tb->jmp_list_next[n];
++}
++
++static inline uintptr_t tb_jmp_target_addr(const TranslationBlock *tb, int n)
++{
++    return tb_is_side_jump(tb, n) ? tb_side_jump(tb, n)->target_addr
++                                  : tb->jmp_target_addr[n];
++}
++
++static inline uint16_t tb_jmp_reset_offset(const TranslationBlock *tb, int n)
++{
++    return tb_is_side_jump(tb, n) ? tb_side_jump(tb, n)->reset_offset
++                                  : tb->jmp_reset_offset[n];
++}
++
++static inline uint16_t tb_jmp_insn_offset(const TranslationBlock *tb, int n)
++{
++    return tb_is_side_jump(tb, n) ? tb_side_jump(tb, n)->insn_offset
++                                  : tb->jmp_insn_offset[n];
++}
++
+ /* The alignment given to TranslationBlock during allocation. */
+ #define CODE_GEN_ALIGN  16
+ 
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -50,10 +50,13 @@ void tcg_gen_exit_tb(const TranslationBlock *tb, unsigned idx);
+ 
+ /**
+  * tcg_gen_goto_tb() - output goto_tb TCG operation
+- * @idx: Direct jump slot index (0 or 1)
++ * @idx: Direct jump slot index (0 or 1, or that of a side jump)
+  *
+  * See tcg/README for more info about this TCG operation.
+  *
++ * Side jumps are numbered from TB_EXIT_SIDE0 to TB_EXIT_IDXMAX. Only the i386
++ * backend supports them.
++ *
+  * NOTE: In system emulation, direct jumps with goto_tb are only safe within
+  * the pages this TB resides in because we don't take care of direct jumps when
+  * address mapping changes, e.g. in tlb_flush(). In user mode, there's only a
+@@ -65,7 +68,7 @@ void tcg_gen_goto_tb(unsigned idx);
+ 
+ /**
+  * tcg_gen_goto_page() - output a guarded goto_tb for another guest page
+- * @idx: Direct jump slot index (0 or 1)
++ * @idx: Direct jump slot index, as for tcg_gen_goto_tb()
+  * @level: Which of the vCPU's fetch records to check (0 or 1)
+  *
+  * Each time the jump is reached it checks, with the vCPU's own record, that
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -358,6 +358,13 @@ static inline TCGRegSet output_pref(const TCGOp *op, unsigned i)
+ /* Neither a known PC (physical PC + 1) nor an unknown one (even). */
+ #define A32_LINK_UNBOUND  0xffffffffu
+ 
++/*
++ * Besides the two jumps that every TB may have, a TB may have this many side
++ * jumps: one for each conditional branch that it continues past. Only the
++ * i386 backend supports them.
++ */
++#define TCG_SIDE_JUMPS     4
++
+ struct TCGContext {
+     uint8_t *pool_cur, *pool_end;
+     TCGPool *pool_first, *pool_current, *pool_first_large;
+@@ -380,6 +387,8 @@ struct TCGContext {
+         /* Computed branches: C helper and native probe. */
+         const void *jump, *jump_entry;
+         int pc;
++        /* As jmp_reset_offset[] and jmp_insn_offset[], for side jumps. */
++        uint16_t side_reset[TCG_SIDE_JUMPS], side_insn[TCG_SIDE_JUMPS];
+     } a32;
+     int page_mask;
+     uint8_t page_bits;
+@@ -943,24 +952,24 @@ static inline size_t tcg_current_code_size(TCGContext *s)
+  *
+  * Return: The return value is the value passed to the corresponding
+  * tcg_gen_exit_tb() at translation time of the last TB attempted to execute.
+- * The value is either zero or a 4-byte aligned pointer to that TB combined
+- * with additional information in its two least significant bits. The
++ * The value is either zero or an 8-byte aligned pointer to that TB combined
++ * with additional information in its three least significant bits. The
+  * additional information is encoded as follows:
+- *  0, 1: the link between this TB and the next is via the specified
+- *        TB index (0 or 1). That is, we left the TB via (the equivalent
+- *        of) "goto_tb <index>". The main loop uses this to determine
+- *        how to link the TB just executed to the next.
+- *  2:    we are using instruction counting code generation, and we
+- *        did not start executing this TB because the instruction counter
+- *        would hit zero midway through it. In this case the pointer
+- *        returned is the TB we were about to execute, and the caller must
+- *        arrange to execute the remaining count of instructions.
+- *  3:    we stopped because the CPU's exit_request flag was set
++ *  0 to TB_EXIT_IDXMAX:
++ *        the link between this TB and the next is via the specified
++ *        TB index: 0 or 1, or a side jump from TB_EXIT_SIDE0 on. That
++ *        is, we left the TB via (the equivalent of) "goto_tb <index>".
++ *        The main loop uses this to determine how to link the TB just
++ *        executed to the next.
++ *  TB_EXIT_REQUESTED:
++ *        we stopped because the CPU's exit_request flag was set
+  *        (usually meaning that there is an interrupt that needs to be
+- *        handled). The pointer returned is the TB we were about to execute
+- *        when we noticed the pending exit request.
++ *        handled), or because we are using instruction counting code
++ *        generation and the instruction counter would hit zero midway
++ *        through this TB. The pointer returned is the TB we were about
++ *        to execute.
+  *
+- * If the bottom two bits indicate an exit-via-index then the CPU
++ * If the bottom three bits indicate an exit-via-index then the CPU
+  * state is correctly synchronised and ready for execution of the next
+  * TB (and in particular the guest PC is the address to execute next).
+  * Otherwise, we gave up on execution of this TB before it started, and
+@@ -973,11 +982,14 @@ static inline size_t tcg_current_code_size(TCGContext *s)
+  * to this default (which just calls the prologue.code emitted by
+  * tcg_target_qemu_prologue()).
+  */
+-#define TB_EXIT_MASK      3
++#define TB_EXIT_MASK      7
+ #define TB_EXIT_IDX0      0
+ #define TB_EXIT_IDX1      1
+-#define TB_EXIT_IDXMAX    1
+-#define TB_EXIT_REQUESTED 3
++#define TB_EXIT_SIDE0     2
++#define TB_EXIT_IDXMAX    (TB_EXIT_SIDE0 + TCG_SIDE_JUMPS - 1)
++#define TB_EXIT_REQUESTED 7
++
++QEMU_BUILD_BUG_ON(TB_EXIT_IDXMAX >= TB_EXIT_REQUESTED);
+ 
+ #ifdef CONFIG_TCG_INTERPRETER
+ uintptr_t tcg_qemu_tb_exec(CPUArchState *env, const void *tb_ptr);
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -2722,7 +2722,8 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
+ #ifdef TCG_A32_EDGE
+     if (which > TB_EXIT_IDXMAX) {
+         which -= TB_EXIT_IDXMAX + 1;
+-        tcg_out_goto_page(s, which & TB_EXIT_IDXMAX, which >> 1);
++        tcg_out_goto_page(s, which % (TB_EXIT_IDXMAX + 1),
++                          which / (TB_EXIT_IDXMAX + 1));
+         return;
+     }
+ #endif
+@@ -2744,7 +2745,7 @@ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
+                               uintptr_t jmp_rx, uintptr_t jmp_rw)
+ {
+     /* patch the branch destination */
+-    uintptr_t addr = tb->jmp_target_addr[n];
++    uintptr_t addr = tb_jmp_target_addr(tb, n);
+     qatomic_set((int32_t *)jmp_rw, addr - (jmp_rx + 4));
+     /* no need to flush icache explicitly */
+ }
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -3414,7 +3414,7 @@ void tcg_gen_goto_tb(unsigned idx)
+ {
+     /* We tested CF_NO_GOTO_TB in translator_use_goto_tb. */
+     tcg_debug_assert(!(tcg_ctx->gen_tb->cflags & CF_NO_GOTO_TB));
+-    /* We only support two chained exits.  */
++    /* Two chained exits, and side exits on hosts that support them.  */
+     tcg_debug_assert(idx <= TB_EXIT_IDXMAX);
+ #ifdef CONFIG_DEBUG_TCG
+     /* Verify that we haven't seen this numbered exit before.  */
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -410,7 +410,11 @@ static void set_jmp_reset_offset(TCGContext *s, int which)
+      * We will check for overflow at the end of the opcode loop in
+      * tcg_gen_code, where we bound tcg_current_code_size to UINT16_MAX.
+      */
+-    s->gen_tb->jmp_reset_offset[which] = tcg_current_code_size(s);
++    if (which >= TB_EXIT_SIDE0) {
++        s->a32.side_reset[which - TB_EXIT_SIDE0] = tcg_current_code_size(s);
++    } else {
++        s->gen_tb->jmp_reset_offset[which] = tcg_current_code_size(s);
++    }
+ }
+ 
+ static void G_GNUC_UNUSED set_jmp_insn_offset(TCGContext *s, int which)
+@@ -419,7 +423,11 @@ static void G_GNUC_UNUSED set_jmp_insn_offset(TCGContext *s, int which)
+      * We will check for overflow at the end of the opcode loop in
+      * tcg_gen_code, where we bound tcg_current_code_size to UINT16_MAX.
+      */
+-    s->gen_tb->jmp_insn_offset[which] = tcg_current_code_size(s);
++    if (which >= TB_EXIT_SIDE0) {
++        s->a32.side_insn[which - TB_EXIT_SIDE0] = tcg_current_code_size(s);
++    } else {
++        s->gen_tb->jmp_insn_offset[which] = tcg_current_code_size(s);
++    }
+ }
+ 
+ static uintptr_t G_GNUC_UNUSED get_jmp_target_addr(TCGContext *s, int which)
+@@ -428,6 +436,7 @@ static uintptr_t G_GNUC_UNUSED get_jmp_target_addr(TCGContext *s, int which)
+      * Return the read-execute version of the pointer, for the benefit
+      * of any pc-relative addressing mode.
+      */
++    tcg_debug_assert(which < TB_EXIT_SIDE0);
+     return (uintptr_t)tcg_splitwx_to_rx(&s->gen_tb->jmp_target_addr[which]);
+ }
+ 
+@@ -6689,6 +6698,10 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     tb->jmp_reset_offset[1] = TB_JMP_OFFSET_INVALID;
+     tb->jmp_insn_offset[0] = TB_JMP_OFFSET_INVALID;
+     tb->jmp_insn_offset[1] = TB_JMP_OFFSET_INVALID;
++    for (i = 0; i < TCG_SIDE_JUMPS; i++) {
++        s->a32.side_reset[i] = TB_JMP_OFFSET_INVALID;
++        s->a32.side_insn[i] = TB_JMP_OFFSET_INVALID;
++    }
+ 
+     tcg_reg_alloc_start(s);
+ 
