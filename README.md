@@ -282,10 +282,12 @@ packages:
   pages and with a fault halfway, literals that change, and the flags of
   additions and subtractions. Code in user mode runs under two ASIDs, a call
   returns into a page that was remapped meanwhile, and a loop with a forward
-  jump waits for an interrupt from the other CPU. A fourth run, with
-  `virtualization=on`, starts in Hyp mode and has a single stage. It checks
-  that overwritten code is noticed there, although the same address leads to
-  another page in supervisor mode.
+  jump waits for an interrupt from the other CPU. Several conditional branches
+  in a row are taken in turn, also after the code that they lead to has
+  changed, another one leads to a page that is remapped, and a fault follows a
+  branch that is not taken. A fourth run, with `virtualization=on`, starts in
+  Hyp mode and has a single stage. It checks that overwritten code is noticed
+  there, although the same address leads to another page in supervisor mode.
 
 The archive ships what ogvm runs:
 

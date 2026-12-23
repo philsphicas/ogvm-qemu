@@ -102,6 +102,23 @@
     probe   r6, \value, \value
     .endm
 
+    @ Run the code at offset 36 of the page at VA 0. Depending on r3, its
+    @ conditional branch goes to the page at r6 or not.
+    .macro side_cross code
+    add     r2, r4, #36
+    mov     r3, #0
+    blx     r2
+    cmp     r1, #0
+    bne     fail
+    add     r2, r4, #36
+    mov     r3, #1
+    blx     r2
+    add     r2, r6, #12
+    cmp     r0, r2
+    cmpeq   r1, #\code
+    bne     fail
+    .endm
+
     @ Run the code at offset 20 of the page at VA 0. It calls the function
     @ at r7, and returns the number of its page after that.
     .macro call_from_page number
@@ -320,6 +337,15 @@ _start:
     remap   low_pt+4, r6, page_b+SMALL, c7
     cross   2
 
+    @ The same for a conditional branch in the middle of a block.
+    side_cross 2
+    side_cross 2
+    remap   low_pt+4, r6, page_a+SMALL, c7
+    side_cross 1
+    side_cross 1
+    remap   low_pt+4, r6, page_b+SMALL, c7
+    side_cross 2
+
     @ A translation for one ASID must not be used under another one, nor
     @ after a TLBIASID.
     mov     r6, #0x2000
@@ -467,6 +493,20 @@ _start:
     cmpeq   r6, r7
     bne     fail
 
+    @ A fault behind an untaken branch reports its own address. VA 0x4000
+    @ is not mapped either.
+    mov     r2, #0x4000
+    adr     r9, 1f
+    cmp     r4, #0
+    bne     3f
+2:  ldr     r0, [r2]
+3:  b       fail
+1:  adr     r2, 2b
+    add     r2, r2, #8               @ LR of the abort
+    cmp     r12, r2
+    cmpeq   r0, #0x4000
+    bne     fail
+
     @ Combine the flags of comparisons, additions and subtractions, and the
     @ conditions that use them, into one number for all pairs of operands.
     @ QEMU can test a condition that needs C or V on the operands, but not
@@ -521,6 +561,32 @@ _start:
     ldr     r0, =0x9003ef6d
     cmp     r7, r0
     bne     fail
+
+    @ Take each of five conditional branches in a row, and none of them.
+    mov     r6, #4
+2:  mov     r0, #6
+1:  bl      side
+    add     r1, r1, r0
+    cmp     r1, #6
+    bne     fail
+    subs    r0, r0, #1
+    bne     1b
+    subs    r6, r6, #1
+    bne     2b
+
+    @ Change an instruction that all five branches lead to. Their own block
+    @ stays as it is, so the jumps that have been linked must be undone.
+    ldr     r1, =scratch
+    ldr     r3, =side_end
+    ldr     r2, =0xe2811003          @ add r1, r1, #3
+    bl      patch
+    mov     r0, #5
+1:  bl      side
+    add     r1, r1, r0
+    cmp     r1, #8
+    bne     fail
+    subs    r0, r0, #1
+    bne     1b
 
     @ Let a pending interrupt in: SGI 0, which this CPU sends to itself,
     @ in three ways, and then that of the UART, which is number 33. Until
@@ -707,6 +773,29 @@ swap:
     remap   low_pt, r4, page_b+SMALL, c7
     bx      lr
 
+    @ Return 6 - r0 in r1.
+side:
+    mov     r1, #0
+    cmp     r0, #1
+    beq     1f
+    cmp     r0, #2
+    beq     2f
+    cmp     r0, #3
+    beq     3f
+    cmp     r0, #4
+    beq     4f
+    cmp     r0, #5
+    beq     5f
+    bx      lr
+1:  add     r1, r1, #1
+2:  add     r1, r1, #1
+3:  add     r1, r1, #1
+4:  add     r1, r1, #1
+5:
+side_end:
+    add     r1, r1, #1
+    bx      lr
+
     @ In User mode, call the code at offset 20 of the page at r6 three
     @ times. Return the sum of its results in r12, and go back to r9.
 user:
@@ -806,6 +895,7 @@ pabt:
     mrc     p15, 0, r0, c6, c0, 2    @ IFAR
     movs    pc, r9
 dabt:
+    mov     r12, lr
     mrc     p15, 0, r0, c6, c0, 0    @ DFAR
     movs    pc, r9
 irq:                                 @ uses SP_irq, which is free
@@ -826,6 +916,10 @@ page_a:
     blx     r7
     mov     r1, #1
     bx      r8
+    cmp     r3, #0                   @ offset 36
+    bne     page_a+4096+4
+    mov     r1, #0
+    bx      lr
     .balign 4096
 page_b:
     .word   2
