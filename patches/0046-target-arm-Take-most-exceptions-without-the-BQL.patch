@@ -1,0 +1,117 @@
+target/arm: take most exceptions without the BQL
+
+cpu_handle_exception() takes the BQL for every exception of the guest,
+such as a system call, a page fault or an undefined instruction.
+
+For most exceptions, arm_cpu_do_interrupt() changes only registers of
+the vCPU that takes them. The vCPU's own thread changes the same
+registers without the BQL elsewhere, for example with CPS and with
+exception returns. Add an optional hook, do_interrupt_unlocked, with
+which the target can allow this for the exception at hand. Arm does, but
+keeps the lock for:
+
+- semihosting and PSCI calls, which act on more than this vCPU;
+- hooks for the exception level that have work to do, see 0039;
+- CPUs with EL2 or EL3, because other threads may look at the security
+  state, which an exception can change;
+- logging of exceptions with -d int, so that the lines of one exception
+  stay together.
+
+Interrupts are still taken under the BQL, in cpu_handle_interrupt().
+
+The PMU timer of a vCPU can still fire after the last counter has been
+disabled. Its callback then reads the exception level from another
+thread, perhaps while an exception changes it. That was already possible
+while CPS or MSR changes the mode. Which level it reads makes no
+difference, because no counter can count at any level when an exception
+is taken without the lock.
+---
+--- a/include/accel/tcg/cpu-ops.h
++++ b/include/accel/tcg/cpu-ops.h
+@@ -127,6 +127,14 @@ struct TCGCPUOps {
+ #else
+     /** @do_interrupt: Callback for interrupt handling.  */
+     void (*do_interrupt)(CPUState *cpu);
++    /**
++     * @do_interrupt_unlocked: Whether @do_interrupt can do without the BQL.
++     *
++     * Optional. Return true only if @do_interrupt would use nothing but the
++     * state of this vCPU to handle @cpu->exception_index. This is called by
++     * the vCPU's own thread without the BQL.
++     */
++    bool (*do_interrupt_unlocked)(CPUState *cpu);
+     /** @cpu_exec_interrupt: Callback for processing interrupts in cpu_exec */
+     bool (*cpu_exec_interrupt)(CPUState *cpu, int interrupt_request);
+     /**
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -1180,9 +1180,14 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+     if (replay_exception()) {
+         const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+ 
+-        bql_lock();
+-        tcg_ops->do_interrupt(cpu);
+-        bql_unlock();
++        if (tcg_ops->do_interrupt_unlocked &&
++            tcg_ops->do_interrupt_unlocked(cpu)) {
++            tcg_ops->do_interrupt(cpu);
++        } else {
++            bql_lock();
++            tcg_ops->do_interrupt(cpu);
++            bql_unlock();
++        }
+         cpu->exception_index = -1;
+ 
+         if (unlikely(cpu->singlestep_enabled)) {
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -935,6 +935,25 @@ static bool arm_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+     return true;
+ }
+ 
++/*
++ * Exception entry itself changes only this vCPU. PSCI and semihosting calls
++ * do more, and so may the hooks for a change of the exception level. With EL2
++ * or EL3, other threads may look at the security state that it changes. The
++ * BQL also keeps the log lines of one exception together.
++ */
++static bool arm_cpu_do_interrupt_unlocked(CPUState *cs)
++{
++    CPUARMState *env = cpu_env(cs);
++    ARMCPU *cpu = env_archcpu(env);
++
++    return !arm_feature(env, ARM_FEATURE_EL2) &&
++           !arm_feature(env, ARM_FEATURE_EL3) &&
++           cs->exception_index != EXCP_SEMIHOST &&
++           !arm_is_psci_call(cpu, cs->exception_index) &&
++           !arm_el_change_hooks_needed(cpu) &&
++           !qemu_loglevel_mask(CPU_LOG_INT);
++}
++
+ static bool arm_cpu_interrupts_masked(CPUState *cs, int interrupt_request)
+ {
+     CPUARMState *env = cpu_env(cs);
+@@ -2706,6 +2725,7 @@ static const TCGCPUOps arm_tcg_ops = {
+     .cpu_interrupts_masked = arm_cpu_interrupts_masked,
+     .cpu_exec_halt = arm_cpu_exec_halt,
+     .do_interrupt = arm_cpu_do_interrupt,
++    .do_interrupt_unlocked = arm_cpu_do_interrupt_unlocked,
+     .do_transaction_failed = arm_cpu_do_transaction_failed,
+     .do_unaligned_access = arm_cpu_do_unaligned_access,
+     .adjust_watchpoint_address = arm_adjust_watchpoint_address,
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -11001,8 +11001,11 @@ void arm_cpu_do_interrupt(CPUState *cs)
+     }
+ #endif
+ 
+-    /* Hooks may change global state so BQL should be held. */
+-    g_assert(bql_locked());
++    /*
++     * Hooks may change global state so BQL should be held, except when they
++     * have nothing to do.
++     */
++    g_assert(bql_locked() || !arm_el_change_hooks_needed(cpu));
+ 
+     arm_call_pre_el_change_hook(cpu);
+ 

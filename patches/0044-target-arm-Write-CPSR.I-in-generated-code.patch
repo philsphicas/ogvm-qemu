@@ -1,0 +1,150 @@
+target/arm: write CPSR.I in generated code
+
+CPSID i, CPSIE i and MSR CPSR_c call a helper and then return to the
+main loop, which looks for interrupts and looks up the next block. An
+AArch32 Linux kernel uses them each time it masks and restores
+interrupts.
+
+Write CPSR.I in generated code if nothing else in the CPSR changes. No
+TB flag depends on it. After masking with CPSID, the block goes on.
+After unmasking, the code reads interrupt_request. If that is zero, the
+block ends like any other, with a direct jump. Otherwise it returns to
+the main loop, which takes an interrupt that is now allowed before the
+next instruction. MSR CPSR_c from a register also writes M and F. The
+code compares them with the current values and takes the old path if
+either changes.
+
+interrupt_request has to be checked. An interrupt that arrives while it
+is masked makes the vCPU return to the main loop once. That clears
+icount_decr.u16.high, so afterwards only interrupt_request shows that
+the interrupt is pending. An interrupt that arrives after the check sets
+icount_decr.u16.high. It is noticed like any other, at the start of the
+next block that checks it.
+
+The old path stays with icount, one-insn-per-tb, "log nochain",
+single-stepping or plugins, in a page with a breakpoint, with pages
+smaller than 4 KiB, and on XScale and M-profile CPUs. It also stays
+inside an IT block and for an MSR CPSR_c with a constant. Exception
+returns still go through the main loop. As with other direct jumps, a
+running loop notices a change of one-insn-per-tb only at its next exit.
+---
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -2586,7 +2586,8 @@ static void gen_branch_lookup(DisasContext *s)
+     if (use_a32_exits(s)) {
+         /*
+          * Only an ordinary branch can use the source's FP and MMU
+-         * state. VMSR and PSR/control changes end the TB generically.
++         * state. VMSR and PSR/control changes end the TB generically,
++         * except for CPSR.I, which is not part of that state.
+          * Thumb and IT state are live at the probe.
+          */
+         uint32_t stable = s->base.tb->cs_base &
+@@ -2751,6 +2752,85 @@ static uint32_t msr_mask(DisasContext *s, int flags, int spsr)
+     return mask;
+ }
+ 
++/*
++ * Whether this insn may write CPSR.I without a helper and go on without the
++ * main loop. No TB flag depends on it. An IT block has more state to store.
++ */
++static bool use_inline_cpsr_i(DisasContext *s)
++{
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    return use_a32_exits(s) && !s->condexec_mask;
++#else
++    return false;
++#endif
++}
++
++/*
++ * Go to @label if an interrupt or another request is pending, after CPSR.I has
++ * been cleared. If it arrived while interrupts were masked, the main loop has
++ * already seen it once and reset icount_decr, so that the next TB would not
++ * notice it. Everything that arrives after this sets icount_decr again.
++ */
++static void gen_brcond_request(TCGLabel *label)
++{
++    TCGv_i32 request = tcg_temp_new_i32();
++
++    tcg_gen_ld_i32(request, tcg_env,
++                   offsetof(ARMCPU, parent_obj.interrupt_request) -
++                   offsetof(ARMCPU, env));
++    tcg_gen_brcondi_i32(TCG_COND_NE, request, 0, label);
++}
++
++/* CPSID i and CPSIE i */
++static void gen_cps_i(DisasContext *s, bool disable)
++{
++    TCGv_i32 daif = load_cpu_field_low32(daif);
++    TCGLabel *out;
++
++    if (disable) {
++        tcg_gen_ori_i32(daif, daif, PSTATE_I);
++        store_cpu_field_low32(daif, daif);
++        return;
++    }
++
++    out = gen_new_label();
++    tcg_gen_andi_i32(daif, daif, ~PSTATE_I);
++    store_cpu_field_low32(daif, daif);
++    gen_update_pc(s, curr_insn_len(s));
++    gen_brcond_request(out);
++    gen_goto_tb(s, 0, curr_insn_len(s));
++
++    gen_set_label(out);
++    tcg_gen_exit_tb(NULL, 0);
++}
++
++/* MSR CPSR_c, which also writes M and F. Usually only I changes, if at all. */
++static void gen_msr_cpsr_c(DisasContext *s, int rn)
++{
++    TCGLabel *masked = gen_new_label();
++    TCGLabel *general = gen_new_label();
++    TCGLabel *out = gen_new_label();
++    TCGv_i32 daif = load_cpu_field_low32(daif);
++    TCGv_i32 diff = load_cpu_field(uncached_cpsr);
++
++    gen_update_pc(s, curr_insn_len(s));
++    tcg_gen_xor_i32(diff, diff, daif);
++    tcg_gen_xor_i32(diff, diff, load_reg(s, rn));
++    tcg_gen_brcondi_i32(TCG_COND_TSTNE, diff, CPSR_M | CPSR_F, general);
++    tcg_gen_andi_i32(diff, diff, CPSR_I);
++    tcg_gen_xor_i32(daif, daif, diff);
++    store_cpu_field_low32(daif, daif);
++    tcg_gen_brcondi_i32(TCG_COND_TSTNE, daif, PSTATE_I, masked);
++    gen_brcond_request(out);
++    gen_set_label(masked);
++    gen_goto_tb(s, 0, curr_insn_len(s));
++
++    gen_set_label(general);
++    gen_set_cpsr(load_reg(s, rn), CPSR_M | CPSR_F | CPSR_I);
++    gen_set_label(out);
++    tcg_gen_exit_tb(NULL, 0);
++}
++
+ /* Returns nonzero if access to the PSR is not permitted. Marks t0 as dead. */
+ static int gen_set_psr(DisasContext *s, uint32_t mask, int spsr, TCGv_i32 t0)
+ {
+@@ -4777,6 +4857,10 @@ static bool trans_MSR_reg(DisasContext *s, arg_MSR_reg *a)
+     if (arm_dc_feature(s, ARM_FEATURE_M)) {
+         return false;
+     }
++    if (!a->r && mask == (CPSR_M | CPSR_F | CPSR_I) && use_inline_cpsr_i(s)) {
++        gen_msr_cpsr_c(s, a->rn);
++        return true;
++    }
+     tmp = load_reg(s, a->rn);
+     if (gen_set_psr(s, mask, a->r, tmp)) {
+         unallocated_encoding(s);
+@@ -7241,6 +7325,10 @@ static bool trans_CPS(DisasContext *s, arg_CPS *a)
+         mask |= CPSR_M;
+         val |= a->mode;
+     }
++    if (mask == CPSR_I && use_inline_cpsr_i(s)) {
++        gen_cps_i(s, val);
++        return true;
++    }
+     if (mask) {
+         gen_set_psr_im(s, mask, 0, val);
+     }

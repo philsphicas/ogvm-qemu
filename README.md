@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus sixteen patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus twenty-six patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the build it
 pins, checks it against a SHA256 pinned in ogvm and
 installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
@@ -43,6 +43,16 @@ name. Keep the previous build for instances that require that board.
 | 0036 | Link direct jumps to other pages, behind a check that the page is still mapped to the same memory. |
 | 0037 | Fix an upstream bug: while QEMU was discarding a block, another vCPU could link one of the jumps that led there to a different block. QEMU could then miss the remaining jumps, which still led to the discarded block. |
 | 0038 | Fix an upstream bug: a page with translated code could lose its write protection. The guest could then overwrite the code without QEMU noticing, and the old code kept running. |
+| 0039 | Skip the hooks for a change of the exception level, and the big QEMU lock (BQL) that they need, when an ARM exception return has nothing to do for them. |
+| 0040 | Read the ARM timer counters `CNTPCT` and `CNTVCT` without the BQL. |
+| 0041 | Do not send the main loop back to the BQL after each ARM exception. It already makes sure that no jump is linked across the exception. |
+| 0042 | Leave interrupts that the vCPU masks pending without taking the BQL each time the main loop runs. |
+| 0043 | Remember when no enabled shared interrupt is pending for a CPU in a GICv2, so that only its 32 private ones have to be scanned. |
+| 0044 | Change the ARM interrupt mask in generated code, so that the vCPU can go on without the main loop if nothing is pending. |
+| 0045 | Go on in the translated block after `MSR SPSR`. |
+| 0046 | Take most ARM exceptions, such as system calls and page faults, without the BQL. |
+| 0047 | Check the dirty bits of a page in one RCU section when the TLB is filled. |
+| 0048 | Skip empty MMU indexes when a page is flushed. |
 
 ### ARM translation tradeoffs
 
@@ -84,13 +94,14 @@ name. Keep the previous build for instances that require that board.
   floating point, memory and alignment. An ARMv7-A CPU without EL2 or EL3,
   which is how `virt-8.2` presents the Cortex-A15 by default, has only one
   possible answer to most of that, so `qemu-system-arm` fills in all the
-  flags in one pass over the live registers. The flags are still
-  recalculated just as often. Other CPUs, monitor and hyp modes, PAN, a
-  floating-point trap in `CPTR_EL3` and a caller whose exception level
-  does not match still use the original code. The shortcut repeats
-  upstream's rules for one kind of CPU, so compare it with
-  `target/arm/tcg/hflags.c` and `target/arm/helper.c` when changing the
-  QEMU version.
+  flags in one pass over the live registers. They are still recalculated
+  just as often, except that 0039 leaves out repetitions, and that
+  `MSR CPSR_c` does not need it where 0044 handles it in generated code.
+  Other CPUs, monitor and hyp modes, PAN, a floating-point trap in
+  `CPTR_EL3` and a caller whose exception level does not match still use
+  the original code. The shortcut repeats upstream's rules for one kind of
+  CPU, so compare it with `target/arm/tcg/hflags.c` and
+  `target/arm/helper.c` when changing the QEMU version.
 - **Jumps between pages.** QEMU links translated blocks directly only
   within a 4 KiB page, because the guest may later map any other page to
   different memory. It looks up every other destination each time. With
@@ -113,6 +124,21 @@ name. Keep the previous build for instances that require that board.
   be removed from the table of every vCPU. On these new paths, a jump to a
   block that spans two pages always goes through C code, and so does a
   linked jump whose destination has moved to different memory.
+- **Interrupts and exceptions.** Upstream QEMU takes the BQL for every
+  exception that an ARM vCPU takes or returns from, for each read of a timer
+  counter, and each time the main loop runs while a masked interrupt is
+  pending. 0039 to 0042 and 0046 avoid it where the vCPU can safely do
+  without it. It is still taken to deliver an interrupt, and for semihosting
+  and PSCI calls. CPUs with EL2 or EL3 also take it for exceptions and masked
+  interrupts, though not for every exception return. Other cases are
+  exceptions with `-d int`, timer reads with instruction counting, and
+  exceptions and their returns with a GICv3 or while a PMU counter can count.
+  With 0044, a guest that changes only its interrupt mask, with `CPS` or with
+  `MSR CPSR_c` from a register, can stay in translated code if nothing is
+  pending. This is not used with instruction counting, single stepping or
+  `one-insn-per-tb`, nor in a page with a breakpoint. 0047 and 0048 are in
+  code that `qemu-system-x86_64` shares, so it uses them too, but only under
+  TCG.
 - **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037
   and 0038 fix, and the fixes are compiled only into `qemu-system-arm`.
   `qemu-system-x86_64` still has those that 0031, 0037 and 0038 fix, but
@@ -123,7 +149,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-53517113e3d9`. The archive's full SHA256 is in
+`10.0.16-3420bf6797f1`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
