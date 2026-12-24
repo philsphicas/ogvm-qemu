@@ -1,0 +1,290 @@
+@ SPDX-License-Identifier: GPL-2.0-only
+@ Two Cortex-A15s on virt-8.2. Each completed stage writes one byte to
+@ PL011, including stores in the middle of a block. Expect exactly PASS.
+    .syntax unified
+    .arm
+    .global _start
+
+    .equ UART,     0x09000000
+    .equ ALIAS,    0x10000000
+    .equ EXEC_A,   0x42100000
+    .equ EXEC_B,   0x42200000
+    .equ BOUNDARY, 0x43000000
+    @ ARMv7 short descriptors: shareable normal memory, RW at both PLs.
+    .equ SECTION,  0x11c0e
+    .equ SMALL,    0x47e
+
+    @ Break before make. c7 invalidates locally, c3 inner-shareable.
+    .macro remap pte, va, descriptor, scope
+    ldr     r0, =\pte
+    mov     r1, #0
+    str     r1, [r0]
+    dsb     ishst
+    mcr     p15, 0, \va, c8, \scope, 1
+    dsb     ish
+    isb
+    ldr     r1, =\descriptor
+    str     r1, [r0]
+    dsb     ishst
+    isb
+    .endm
+
+    @ LDRT accesses PL0 from supervisor mode. Each page also contains
+    @ a function at +4 returning its virtual PC (+12) and a code marker.
+    .macro probe va, data, code
+    ldrt    r0, [\va], #0
+    cmp     r0, #\data
+    bne     fail
+    add     r2, \va, #4
+    blx     r2
+    add     r2, \va, #12
+    cmp     r0, r2
+    cmpeq   r1, #\code
+    bne     fail
+    .endm
+
+    .macro signal phase
+    dmb     ish
+    mov     r0, #\phase
+    str     r0, [r10]
+    .endm
+
+    .macro wait_for phase
+1:  yield
+    ldr     r0, [r10]
+    cmp     r0, #\phase
+    bne     1b
+    dmb     ish
+    isb
+    .endm
+
+_start:
+    @ Identity map RAM through the section containing BOUNDARY and the UART.
+    ldr     r4, =l1
+    add     r0, r4, #0x1000
+    ldr     r1, =0x40000000+SECTION
+    ldr     r2, =BOUNDARY+SECTION
+1:  str     r1, [r0], #4
+    cmp     r1, r2
+    add     r1, r1, #0x100000
+    blo     1b
+    ldr     r0, =UART+0x10416          @ shareable device, XN
+    str     r0, [r4, #(UART >> 18)]
+
+    @ These VAs collide in the PL0 table, but start on distinct pages.
+    ldr     r0, =low_pt+1
+    str     r0, [r4]
+    ldr     r0, =alias_pt+1
+    str     r0, [r4, #(ALIAS >> 18)]
+    ldr     r0, =low_pt
+    ldr     r1, =page_a+SMALL
+    str     r1, [r0]
+    ldr     r0, =alias_pt
+    ldr     r1, =page_b+SMALL
+    str     r1, [r0]
+    bl      enable_mmu
+    movw    r0, #0x101                @ UARTEN | TXE
+    str     r0, [r11, #0x30]
+
+    @ Fill 8192 different slots. The second half of the unaligned load
+    @ needs slot 8193: eviction must not lose the first translation.
+    ldr     r7, =BOUNDARY
+    mov     r0, #0x11
+    strh    r0, [r7, #-2]
+    mov     r0, #0x22
+    strh    r0, [r7]
+    ldr     r6, =BOUNDARY-0x2000000
+    mov     r1, #4096
+1:  ldrt    r0, [r6], r1
+    cmp     r6, r7
+    blo     1b
+    sub     r6, r7, #2
+    ldrt    r0, [r6], #0
+    ldr     r1, =0x00220011
+    cmp     r0, r1
+    bne     fail
+
+    @ A TLBI anywhere in the same 1 MiB section must cover the cached
+    @ second page of that load, even immediately after log overflow.
+    ldr     r0, =0x42f00000
+    mov     r1, #0x33
+    str     r1, [r0]
+    add     r6, r7, #4096
+    remap   l1+(BOUNDARY>>18), r6, 0x42f00000+SECTION, c7
+    ldrt    r0, [r7], #0
+    cmp     r0, #0x33
+    bne     fail
+
+    @ After remapping, the halves of a split store must reach two
+    @ non-contiguous physical pages. Read both back independently.
+    sub     r6, r7, #2
+    ldr     r0, =0x00aa0055
+    strt    r0, [r6], #0
+    ldrh    r0, [r6]
+    ldrh    r1, [r7]
+    cmp     r0, #0x55
+    cmpeq   r1, #0xaa
+    bne     fail
+    mov     r0, #'P'
+    str     r0, [r11]
+
+    @ Prime executable code in a 1 MiB section, then change its mapping.
+    @ Offset 4 hashes to jump-cache row 4; TLBI at +0x2000 normally
+    @ clears only rows 6 and 5. The entire section must be invalidated.
+    ldr     r6, =EXEC_A
+    ldr     r7, =EXEC_B
+    ldr     r8, =page_a
+    ldm     r8, {r0-r3}
+    stm     r6, {r0-r3}
+    ldr     r8, =page_b
+    ldm     r8, {r0-r3}
+    stm     r7, {r0-r3}
+    dsb     sy
+    isb
+    probe   r6, 1, 1
+    probe   r6, 1, 1
+    add     r8, r6, #0x2000
+    remap   l1+(EXEC_A>>18), r8, EXEC_B+SECTION, c7
+    probe   r6, 2, 2
+
+    ldr     r0, =0x84000003           @ PSCI CPU_ON
+    mov     r1, #1
+    ldr     r2, =secondary
+    mov     r3, #0
+    hvc     #0
+    cmp     r0, #0
+    bne     fail
+    probe   r4, 1, 1
+    probe   r5, 2, 2
+    probe   r4, 1, 1
+    probe   r5, 2, 2
+    wait_for 1
+    remap   low_pt, r4, page_b+SMALL, c3
+    add     r8, r6, #0x2000
+    remap   l1+(EXEC_A>>18), r8, EXEC_A+SECTION, c3
+    signal  2
+    probe   r6, 1, 1
+    probe   r4, 2, 2
+    probe   r5, 2, 2
+    probe   r4, 2, 2
+    wait_for 3
+    remap   low_pt, r4, page_a+SMALL, c7
+    probe   r4, 1, 1
+    mov     r0, #'A'
+    str     r0, [r11]
+
+    @ Change only the instruction that supplies the marker, through the
+    @ identity mapping. A cached translation at VA 4 must not survive.
+    ldr     r0, =page_b+8
+    ldr     r1, [r0]
+    ldr     r0, =page_a+8
+    str     r1, [r0]
+    mcr     p15, 0, r0, c7, c11, 1   @ DCCMVAU
+    dsb     ish
+    mov     r0, #0
+    mcr     p15, 0, r0, c7, c5, 0    @ ICIALLU
+    dsb     ish
+    isb
+    probe   r4, 1, 2
+    mov     r0, #'S'
+    str     r0, [r11]
+
+    @ Re-enter a two-page Thumb block after dropping the jump cache.
+    ldr     r2, =thumb_fn
+    mov     r0, #0
+    blx     r2
+    cmp     r1, #3
+    bne     fail
+    mov     r3, #0
+    mcr     p15, 0, r3, c8, c7, 0    @ TLBIALL
+    dsb     ish
+    isb
+    blx     r2
+    cmp     r1, #4
+    bne     fail
+    mov     r0, #'S'
+    b       finish
+
+secondary:
+    bl      enable_mmu
+    @ The intervening TLBI in another section (rows 8 and 7) drops
+    @ large-page tracking. It must not leave our old code in row 4.
+    ldr     r6, =EXEC_A
+    probe   r6, 2, 2
+    probe   r6, 2, 2
+    ldr     r8, =0x40008000
+    ldrt    r0, [r8], #0
+    mcr     p15, 0, r8, c8, c7, 1
+    dsb     ish
+    isb
+    @ Both functions hash to the same jump-cache slot. Leave VA 4 hot
+    @ here while the primary keeps VA 0 in its victim TLB.
+    probe   r5, 2, 2
+    probe   r4, 1, 1
+    signal  1
+    wait_for 2
+    probe   r4, 2, 2
+    probe   r6, 1, 1
+    signal  3
+1:  wfi
+    b       1b
+
+enable_mmu:
+    dsb     sy
+    mov     r0, #0
+    mcr     p15, 0, r0, c2, c0, 2    @ TTBCR
+    ldr     r0, =l1
+    mcr     p15, 0, r0, c2, c0, 0    @ TTBR0
+    mov     r0, #1
+    mcr     p15, 0, r0, c3, c0, 0    @ domain 0 client
+    isb
+    mrc     p15, 0, r0, c1, c0, 0
+    orr     r0, r0, #1
+    mcr     p15, 0, r0, c1, c0, 0
+    isb
+    mov     r4, #0
+    mov     r5, #ALIAS
+    ldr     r10, =phase
+    mov     r11, #UART
+    bx      lr
+
+fail:
+    mov     r0, #'!'
+finish:
+    str     r0, [r11]
+    dsb     sy
+    ldr     r0, =0x84000008           @ PSCI SYSTEM_OFF
+    hvc     #0
+    b       .
+    .ltorg
+
+    .balign 4096
+page_a:
+    .word   1
+    mov     r0, pc
+    mov     r1, #1
+    bx      lr
+    .balign 4096
+page_b:
+    .word   2
+    mov     r0, pc
+    mov     r1, #2
+    bx      lr
+
+    .org    page_b+4094
+    .thumb
+    .thumb_func
+thumb_fn:
+    add.w   r0, r0, #1
+    cmp     r0, #1
+    ite     eq
+    moveq   r1, #3
+    movne   r1, #4
+    bx      lr
+
+    .bss
+    .balign 16384
+l1:       .space 16384
+low_pt:   .space 1024
+alias_pt: .space 1024
+phase:    .space 4

@@ -1,0 +1,162 @@
+accel/tcg: add per-vCPU physical-PC hint in tb_htable_lookup for ARM32 system mode
+
+On primary tb_jmp_cache misses (such as after CONTEXTIDR/TLBIASID flushes),
+tb_htable_lookup() translates the guest virtual PC via get_page_addr_code()
+and then pays tb_hash_func() + qht_lookup_custom().
+
+Add an owner-only, direct-mapped per-vCPU physical-PC hint table
+(CPUPhysTBHint, 4096 entries = 32 KiB) for ARM32 system mode
+(TARGET_ARM && !TARGET_AARCH64 && !CONFIG_USER_ONLY), consulted only in
+tb_htable_lookup() after get_page_addr_code() succeeds (phys_pc != -1),
+leaving the primary jump-cache hit path and tb_lookup_cmp() unchanged:
+- Supports single-page CF_PCREL and non-CF_PCREL TBs by rejecting
+  tb_page_addr1(tb) != -1 before calling unchanged tb_lookup_cmp(tb, &desc)
+  (which never reads tb->pc in CF_PCREL mode, verifies exact phys_pc,
+  cs_base, flags, and atomically checks tb_cflags(tb) == cflags to reject
+  CF_INVALID).
+- Seeded strictly from successful single-page QHT lookups; cross-page TBs
+  and misses clear the slot and fall back to QHT.
+- Uses QEMU's RCU lifetime pattern (struct rcu_head rcu first in
+  CPUPhysTBHint, freed via guarded g_free_rcu without a racy NULL
+  overwrite) and keeps CPUState layout consistent across all targets.
+- Cleared for every vCPU inside serialized do_tb_flush() before
+  tcg_region_reset_all() can reuse TranslationBlock memory.
+---
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -505,6 +505,7 @@
+     MemoryRegion *memory;
+ 
+     struct CPUJumpCache *tb_jmp_cache;
++    struct CPUPhysTBHint *tb_phys_hint;
+ 
+     GArray *gdb_regs;
+     int gdb_num_regs;
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -30,4 +30,19 @@
+     } array[TB_JMP_CACHE_SIZE];
+ } CPUJumpCache;
+ 
++#define TB_PHYS_HINT_BITS 12
++#define TB_PHYS_HINT_SIZE (1 << TB_PHYS_HINT_BITS)
++
++/*
++ * Per-vCPU direct-mapped physical-PC hint table consulted only on primary
++ * jump-cache misses after get_page_addr_code() succeeds. Owner-only during
++ * execution; cleared for every vCPU inside serialized do_tb_flush() before
++ * tcg_region_reset_all() can reuse any TranslationBlock memory.
++ * Freed via g_free_rcu() matching CPUJumpCache's RCU lifetime.
++ */
++typedef struct CPUPhysTBHint {
++    struct rcu_head rcu;
++    TranslationBlock *array[TB_PHYS_HINT_SIZE];
++} CPUPhysTBHint;
++
+ #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
+--- a/accel/tcg/internal-common.h
++++ b/accel/tcg/internal-common.h
+@@ -50,6 +50,7 @@
+                               int cflags);
+ void page_init(void);
+ void tb_htable_init(void);
++void tcg_flush_phys_hint(CPUState *cpu);
+ void tb_reset_jump(TranslationBlock *tb, int n);
+ TranslationBlock *tb_link_page(TranslationBlock *tb);
+ void cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -676,3 +676,13 @@
+         qatomic_set(&jc->array[i].tb, NULL);
+     }
+ }
++
++void tcg_flush_phys_hint(CPUState *cpu)
++{
++    CPUPhysTBHint *hint = cpu->tb_phys_hint;
++
++    if (unlikely(hint == NULL)) {
++        return;
++    }
++    memset(hint->array, 0, sizeof(hint->array));
++}
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -773,6 +773,9 @@
+ 
+     CPU_FOREACH(cpu) {
+         tcg_flush_jmp_cache(cpu);
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64) && !defined(CONFIG_USER_ONLY)
++        tcg_flush_phys_hint(cpu);
++#endif
+     }
+ 
+     qht_reset_size(&tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -200,6 +200,7 @@
+     tb_page_addr_t phys_pc;
+     struct tb_desc desc;
+     uint32_t h;
++    TranslationBlock *tb;
+ 
+     desc.env = cpu_env(cpu);
+     desc.cs_base = cs_base;
+@@ -211,9 +212,31 @@
+         return NULL;
+     }
+     desc.page_addr0 = phys_pc;
++
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64) && !defined(CONFIG_USER_ONLY)
++    CPUPhysTBHint *hint = cpu->tb_phys_hint;
++    unsigned int idx = ((phys_pc >> 1) ^ (phys_pc >> (TB_PHYS_HINT_BITS + 1))) &
++                       (TB_PHYS_HINT_SIZE - 1);
++    tb = hint->array[idx];
++    if (tb != NULL &&
++        tb_page_addr1(tb) == -1 &&
++        tb_lookup_cmp(tb, &desc)) {
++        return tb;
++    }
++#endif
++
+     h = tb_hash_func(phys_pc, (cflags & CF_PCREL ? 0 : pc),
+                      flags, cs_base, cflags);
+-    return qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
++    tb = qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
++
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64) && !defined(CONFIG_USER_ONLY)
++    if (tb != NULL && tb_page_addr1(tb) == -1) {
++        hint->array[idx] = tb;
++    } else {
++        hint->array[idx] = NULL;
++    }
++#endif
++    return tb;
+ }
+ 
+ /**
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -1141,6 +1141,9 @@
+     }
+ 
+     cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64) && !defined(CONFIG_USER_ONLY)
++    cpu->tb_phys_hint = g_new0(CPUPhysTBHint, 1);
++#endif
+     tlb_init(cpu);
+ #ifndef CONFIG_USER_ONLY
+     tcg_iommu_init_notifier_list(cpu);
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -1161,5 +1161,10 @@
+ #endif /* !CONFIG_USER_ONLY */
+ 
+     tlb_destroy(cpu);
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64) && !defined(CONFIG_USER_ONLY)
++    if (cpu->tb_phys_hint) {
++        g_free_rcu(cpu->tb_phys_hint, rcu);
++    }
++#endif
+     g_free_rcu(cpu->tb_jmp_cache, rcu);
+ }

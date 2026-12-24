@@ -10,14 +10,9 @@ rules match a network interface by the IDs of any device above it can
 then be given the topology they expect: an emulated NIC behind a root
 port that carries the IDs of the board's real NIC.
 ---
- hw/pci-bridge/gen_pcie_root_port.c | 13 +++++++++++++
- 1 file changed, 13 insertions(+)
-
-diff --git a/hw/pci-bridge/gen_pcie_root_port.c b/hw/pci-bridge/gen_pcie_root_port.c
-index 784507c..ffbeef0 100644
 --- a/hw/pci-bridge/gen_pcie_root_port.c
 +++ b/hw/pci-bridge/gen_pcie_root_port.c
-@@ -37,6 +37,10 @@ struct GenPCIERootPort {
+@@ -37,6 +37,10 @@
  
      bool migrate_msix;
  
@@ -28,7 +23,7 @@ index 784507c..ffbeef0 100644
      /* additional resources to reserve */
      PCIResReserve res_reserve;
  };
-@@ -87,6 +91,13 @@ static void gen_rp_realize(DeviceState *dev, Error **errp)
+@@ -87,6 +91,13 @@
          return;
      }
  
@@ -42,15 +37,12 @@ index 784507c..ffbeef0 100644
      /*
       * reserving IO space led to worse issues in 6.1, when this hunk was
       * introduced. (see commit: 211afe5c69b59). Keep this broken for 6.1
-@@ -145,6 +156,8 @@ static Property gen_rp_props[] = {
+@@ -145,6 +156,8 @@
                                  speed, PCIE_LINK_SPEED_16),
      DEFINE_PROP_PCIE_LINK_WIDTH("x-width", PCIESlot,
                                  width, PCIE_LINK_WIDTH_32),
 +    DEFINE_PROP_UINT16("x-pci-vendor-id", GenPCIERootPort, vendor_id, 0),
 +    DEFINE_PROP_UINT16("x-pci-device-id", GenPCIERootPort, device_id, 0),
-     DEFINE_PROP_END_OF_LIST()
  };
  
--- 
-2.43.0
-
+ static void gen_rp_dev_class_init(ObjectClass *klass, void *data)

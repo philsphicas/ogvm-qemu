@@ -1,31 +1,77 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 9.2.4 plus a small patch series, built
-reproducibly and published as a portable Linux x86_64 binary archive. ogvm
-downloads the build it pins, checks it against a SHA256 pinned in ogvm and
+ogvm's QEMU: upstream QEMU 10.0.16 plus seven patches, built reproducibly
+as a portable Linux x86_64 binary archive. ogvm downloads the build it
+pins, checks it against a SHA256 pinned in ogvm and
 installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
 and every disk image operation with it, so hosts need no QEMU packages and
 nobody has to build QEMU to use ogvm.
+
+## Guest compatibility
+
+| Appliance | Machine | Execution |
+|-----------|---------|-----------|
+| CM8148 | `virt-8.2`, `cortex-a15` | ARMv7 system emulation under TCG, with a kernel built for `virt` |
+| OM22xx | `pc-q35-8.2` | x86_64, with KVM where available |
+
+This build **does not provide `armada388`**. Its board model, interrupt
+controller, timers, Ethernet and PCIe devices, SPI/TPM transport, SD card
+changes and DACR shortcuts (0002-0016) were for the old stock-kernel boot
+path. Neither guest above needs them. A CM8100 stock kernel that expects
+the Armada hardware will not boot on `virt` just by changing the machine
+name. Keep the previous build for instances that require that board.
 
 ## Patches
 
 [`patches/`](patches) applies to the upstream release in order, with fuzz 0:
 
-| Patches | Change |
-|---------|--------|
+| Patch | Change |
+|-------|--------|
 | 0001 | A model of the Exar XR17V35x PCIe multi-port UARTs (the XR17V8358 16-port cards behind the appliances' RJ45 serial ports). |
-| 0002-0005 | SD card: erase high-capacity cards with one write, bulk data transfer, read-ahead, and qtests. |
-| 0006-0007 | ARM: flush only what a DACR write changes, rather than the whole TLB. |
-| 0008-0009 | The Marvell Orion/Armada SPI controller, and TPM TIS over SPI. |
-| 0010 | SD card: flush the backend shortly after writes. |
-| 0011-0016 | The `armada388` machine, which boots a CM8100's stock kernel: Armada 38x MPIC, timers, NETA Ethernet, PCIe ports and a Pericom PCIe switch. |
 | 0017 | Vendor and device ID properties for `pcie-root-port`, so the OM2200 10G ports sit where the stock udev rules expect them. |
+| 0018 | A guarded jump-cache lookup in `helper_lookup_tb_ptr` for AArch32 with 4 KiB pages. |
+| 0019 | A per-vCPU hint for finding a translation block (TB) by physical address after a jump-cache miss. |
+| 0027 | Specialize ordinary ARM branch dispatch and I/O bookkeeping on x86_64, enlarge the ARM user-access TLB and narrow unnecessary large-page flushes. |
+| 0028 | Invalidate cached code across a large mapping when a page or range flush drops the whole MMU index. |
+| 0029 | Backport QEMU's AArch32 `pointer_wrap` behavior for accesses spanning two pages. Only virtual addresses use the guest width; page-table walks can still use wider physical addresses. |
 
-Each patch's commit message explains it.
+### ARM translation tradeoffs
+
+- **Branch targets.** For ordinary PC-relative ARM and Thumb branches,
+  the x86_64 code generator emits a shared jump-cache probe. It checks
+  the virtual PC, CPU state and TB flags. A miss can reuse a valid
+  instruction translation; the physical hint is not a substitute for
+  translating the guest address. Each ARM vCPU holds 4,096 hints (32 KiB
+  of pointers). Only matching, valid, single-page blocks qualify. The
+  normal lookup handles blocks that straddle pages, and a full TB flush
+  clears the hints before code storage is reused.
+- **I/O and debugging.** In eligible straight-line blocks, TCG moves the
+  `can_do_io` updates to slow memory paths so a block that only hits RAM
+  can avoid those stores. The branch probe is not used for single stepping,
+  breakpoints, execution logging or one-instruction blocks requested with
+  `one-insn-per-tb`. Instruction counting also excludes the specialized
+  branch and I/O paths.
+- **User accesses.** On the Cortex-A15, each vCPU trades host memory for
+  a fixed 65,536-slot TLB for PL0 (unprivileged) accesses, plus full
+  descriptors, a bitmap and a log of up to 8,192 touched slots. Pages
+  256 MiB apart collide but still need matching tags. Flushes can walk
+  the log instead of scanning the whole table. Log overflow evicts entries
+  without forgetting large mappings. If allocation or the huge-page advice
+  fails, QEMU warns and uses its dynamic TLB.
+- **Large pages.** The common soft-MMU code, including x86 TCG, tracks
+  the span from the first to the last large page instead of rounding out
+  to a power of two. An invalidation inside that span can still flush
+  the entire TLB for that MMU index, even in a gap between mappings.
+  This also clears the vCPU's virtual jump cache: otherwise code on a
+  different 4 KiB subpage can keep executing after the mapping changes.
+  Ordinary single-page invalidations outside the span still clear just
+  the affected jump-cache rows. These TCG changes do not accelerate KVM.
 
 ## Build id
 
-A build id is `<QEMU version>-<12 hex digits>`, such as `9.2.4-374a7dd247f3`.
+A build id is `<QEMU version>-<12 hex digits>`. These inputs give
+`10.0.16-7d745d51738b`. The archive's full SHA256 is in
+[`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
 
@@ -54,11 +100,15 @@ work but are not tested.
 - **Every other library is linked statically**: glib, pcre, pixman, libslirp,
   libfdt and zlib. The toolchain image keeps only their static archives.
   There are no bundled shared libraries and no rpath.
-- **The toolchain is Ubuntu 22.04**, whose glibc 2.35 sets the floor. The
-  binaries actually need `GLIBC_2.34`, and `build-manifest.txt` records it.
+- **The toolchain is Ubuntu 22.04** with glibc 2.35. The newest symbol
+  version the binaries need is `GLIBC_2.34`, as recorded in `build-manifest.txt`.
+- **Link-time optimization is enabled**, but the build does not use
+  `-march=native`. `--enable-avx2` and `--enable-avx512bw` compile
+  runtime-selected helpers, not a requirement for those instructions
+  throughout the binaries. LTO costs build time and peak linker memory.
 - **A static musl build was not chosen.** It would avoid the NSS problem too,
   but it moves QEMU off glibc, its primary tested platform, and swaps in
-  musl's simpler allocator under allocation-heavy TCG, which runs the CM8100
+  musl's simpler allocator under allocation-heavy TCG, which runs the CM8148
   (ARM) VMs. The glibc build already meets the portability goal.
 
 `scripts/check-portable.sh` checks every build in fresh `ubuntu:22.04`,
@@ -67,14 +117,24 @@ work but are not tested.
 extracted archive as an unprivileged user with no network and no extra
 packages:
 
-- it lists the patched devices and machines;
+- it checks the machine versions, Cortex-A15, `xr17v8358`, the root-port
+  ID properties, `igb` and `xio3130-downstream`;
 - it runs `qemu-img` and `qemu-io` as ogvm does: it converts a raw image to
   qcow2, checks it, reads its info, writes to it and copies it back out with
   `qemu-img dd`;
-- it boots SeaBIOS from the archive's data files with a virtio NIC on user
-  networking and a TCP character device that resolves `localhost`;
-- it starts the `armada388` machine;
-- it also boots under KVM where `/dev/kvm` is available.
+- it boots SeaBIOS on `pc-q35-8.2` with a virtio NIC on user networking
+  and a TCP character device that resolves `localhost`, under TCG and
+  also under KVM where `/dev/kvm` is writable;
+- it boots the [two-vCPU ARM regression guest](tests/arm-tcg.s) on
+  `virt-8.2` under multi-threaded TCG, then with `one-insn-per-tb`, then
+  with single-threaded `icount`. Each run must shut down within 20 seconds
+  and write exactly `PASS` to the PL011 UART. The four bytes mark split
+  loads and stores, remapped data and code, self-modifying code, and a
+  Thumb instruction spanning two pages. The first stage fills the PL0 log
+  and checks a split load during eviction and a split store after remapping.
+  The remap stage covers 4 KiB aliases and executable 1 MiB sections
+  on both CPUs, including invalidation two pages away from cached code
+  and an intervening eviction of another section.
 
 The archive ships what ogvm runs:
 
@@ -101,7 +161,7 @@ no helper or QEMU package at all.
 | `qemu.meta` | Upstream QEMU version and tarball SHA256. |
 | `patches/` | The patch series. |
 | `toolchain/Dockerfile` | The pinned toolchain: Ubuntu 22.04 by digest, packages from one dated `snapshot.ubuntu.com` snapshot. |
-| `scripts/build.sh` | Builds from the committed inputs. It runs inside the container without network. It patches, configures, builds, runs the qtests that the patches add (XR17V35x, SD card, DACR and `armada388`), and packages the archive. |
+| `scripts/build.sh` | Patches, configures, builds, runs the XR17V35x and ARM `boot-serial-test` qtests and packages the archive, all without network access. |
 | `scripts/container-build.sh` | Fetches and verifies the upstream tarball, then runs `build.sh` in the toolchain container. |
 | `scripts/build-id.sh` | Prints the build id. |
 | `scripts/check-portable.sh` | The clean-distribution check described above. |
@@ -117,13 +177,21 @@ The archive is a function of the build id's inputs. These are fixed:
 - `SOURCE_DATE_EPOCH`, `PYTHONHASHSEED`, `LC_ALL` and `TZ`;
 - the archive's member order, owners, modes and times.
 
-Two independent builds give byte-identical archives, and CI checks every
-build against `expected.sha256`:
+Use Docker or Podman on x86_64 Linux. The portability check also needs
+Clang with the ARM target and LLD on the build host (`clang` and `lld`
+on Ubuntu). It assembles the test guest outside the archive; neither a
+guest OS nor appliance firmware is needed.
 
 ```bash
-scripts/container-build.sh out      # needs docker or podman, about 5 minutes
+scripts/container-build.sh out
 (cd out && sha256sum -c ../expected.sha256)
+scripts/check-portable.sh out
 ```
+
+The build uses all visible CPUs by default. To limit parallelism and
+memory use, set `OGVM_QEMU_CPUSET` to a list of CPUs available to the
+container. For a quick check on a single distribution, pass its image
+after the output directory, e.g. `scripts/check-portable.sh out debian:12`.
 
 ## Releases
 
@@ -157,8 +225,9 @@ archive downloads anonymously from
 2. Build twice and check that the archives match: `scripts/container-build.sh
    out/a` and `out/b`.
 3. Run `scripts/check-portable.sh out/a`.
-4. Record the archive's SHA256 in `expected.sha256`.
-5. Commit, push, tag `vN`, then update ogvm's QEMU manifest.
+4. Record the archive's SHA256 in `expected.sha256` and update the build
+   id and compatibility notes above. Publishing a release and changing
+   ogvm's pin are separate steps.
 
 `scripts/local-build.sh` installs a build for local testing. ogvm's `make
 qemu` runs it from the commit that ogvm pins, or from `OGVM_QEMU_DIR`.

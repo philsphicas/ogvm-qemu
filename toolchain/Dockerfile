@@ -27,7 +27,7 @@ RUN for kind in deb deb-src; do \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         dpkg-dev gcc libc6-dev libfdt-dev libglib2.0-dev libpcre3-dev libpixman-1-dev libslirp-dev make \
-        ninja-build patch pkg-config python3 python3-tomli python3-venv xz-utils zlib1g-dev && \
+        ninja-build patch pkg-config python3 python3-pip python3-setuptools python3-tomli python3-venv python3-wheel xz-utils zlib1g-dev && \
     rm -rf /var/lib/apt/lists/* && \
     # Only the static archives of these libraries remain, so every lookup
     # (pkg-config or a plain -l) links them statically.
