@@ -1,0 +1,489 @@
+tcg: keep the parts of blocks that seldom run away from the code
+
+In code_gen_buffer, every block has its TranslationBlock in front of the
+code. After the code come its slow paths for guest memory accesses, its
+constants and the data for restoring the guest state from a host PC. The
+usual path runs none of this, but it separates the code of one block
+from that of the next and spreads it over more pages.
+
+Put these parts into a second mapping, the cold pool, which lies below
+the buffer. A thread takes 4 MiB of it at a time, starting at the end
+next to the buffer, because code and cold parts must stay within reach
+of a 32-bit displacement. The data for restoring the state used to
+follow the code. A new field in the TranslationBlock now says where it
+is. A TB flush empties the pool too.
+
+If a block does not fit into what is left of its chunk, it is translated
+again with a new chunk. If there is no chunk left, all code is flushed,
+as when the buffer is full.
+
+The pool is used for all guests, in system emulation on 64-bit x86 Linux
+hosts. The parts stay together as before with split W^X, with
+--enable-debug-tcg, with the TCG interpreter and with regions of less
+than 1 MiB. They also do, with a warning, if the pool cannot be mapped
+or if fewer than two chunks for each possible vCPU are within reach of
+the code. With two vCPUs, a code buffer of up to 12 MiB is always too
+small for that.
+
+The pool takes as much address space as the buffer, rounded up to whole
+chunks, but the host only has to provide memory for chunks that have
+been used. A TB flush makes them free for new blocks. It does not give
+their memory back, just as for the buffer. "info jit" shows as "cold
+part size" how much has been handed out since the last flush, in whole
+chunks. "gen code size" no longer includes the cold parts.
+
+Only the code buffer is registered with a host debugger. A backtrace
+from a helper that a slow path has called can therefore end in the pool.
+---
+--- a/accel/tcg/monitor.c
++++ b/accel/tcg/monitor.c
+@@ -16,6 +16,7 @@
+ #include "system/cpu-timers.h"
+ #include "system/tcg.h"
+ #include "tcg/tcg.h"
++#include "tcg/cold.h"
+ #include "internal-common.h"
+ #include "tb-context.h"
+ 
+@@ -195,6 +196,9 @@ static void dump_exec_info(GString *buf)
+     g_string_append_printf(buf, "TLB full flushes    %zu\n", flush_full);
+     g_string_append_printf(buf, "TLB partial flushes %zu\n", flush_part);
+     g_string_append_printf(buf, "TLB elided flushes  %zu\n", flush_elide);
++#ifdef TCG_COLD_PARTS
++    g_string_append_printf(buf, "cold part size      %zu\n", tcg_cold_size());
++#endif
+     tcg_dump_info(buf);
+ }
+ 
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -66,6 +66,7 @@
+ #include "internal-common.h"
+ #include "internal-target.h"
+ #include "tcg/perf.h"
++#include "tcg/cold.h"
+ #include "tcg/insn-start-words.h"
+ 
+ TBContext tb_ctx;
+@@ -129,9 +130,9 @@ static int64_t decode_sleb128(const uint8_t **pp)
+    That is, the first column is seeded with the guest pc, the last column
+    with the host pc, and the middle columns with zeros.  */
+ 
+-static int encode_search(TranslationBlock *tb, uint8_t *block)
++static int encode_search(TranslationBlock *tb, uint8_t *block,
++                         uint8_t *highwater)
+ {
+-    uint8_t *highwater = tcg_ctx->code_gen_highwater;
+     uint64_t *insn_data = tcg_ctx->gen_insn_data;
+     uint16_t *insn_end_off = tcg_ctx->gen_insn_end_off;
+     uint8_t *p = block;
+@@ -172,6 +173,11 @@ static int cpu_unwind_data_from_tb(TranslationBlock *tb, uintptr_t host_pc,
+     const uint8_t *p = tb->tc.ptr + tb->tc.size;
+     int i, j, num_insns = tb->icount;
+ 
++#ifdef TCG_COLD_PARTS
++    if (tcg_cold_in_use()) {
++        p = (void *)tb + tb->search_offset;
++    }
++#endif
+     host_pc -= GETPC_ADJ;
+ 
+     if (host_pc < iter_pc) {
+@@ -385,6 +391,12 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+                           "code_gen_buffer overflow\n");
+             tb_unlock_pages(tb);
+             tcg_ctx->gen_tb = NULL;
++#ifdef TCG_COLD_PARTS
++            if (tcg_cold_in_use()) {
++                /* The code itself fits; see tcg_tb_alloc(). */
++                tcg_cold_overflow();
++            }
++#endif
+             goto buffer_overflow;
+ 
+         case -2:
+@@ -433,7 +445,24 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+     }
+     tcg_ctx->gen_tb = NULL;
+ 
+-    search_size = encode_search(tb, (void *)gen_code_buf + gen_code_size);
++#ifdef TCG_COLD_PARTS
++    if (tcg_cold_in_use()) {
++        void *search = tcg_cold_ptr();
++
++        search_size = encode_search(tb, search, tcg_cold_highwater());
++        if (search_size >= 0) {
++            tb->search_offset = search - (void *)tb;
++            tcg_cold_set_ptr(search + search_size);
++            search_size = 0;
++        } else {
++            tcg_cold_overflow();
++        }
++    } else
++#endif
++    {
++        search_size = encode_search(tb, (void *)gen_code_buf + gen_code_size,
++                                    tcg_ctx->code_gen_highwater);
++    }
+     if (unlikely(search_size < 0)) {
+         tb_unlock_pages(tb);
+         goto buffer_overflow;
+@@ -576,7 +605,14 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+     if (unlikely(existing_tb != tb)) {
+         uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
+ 
+-        orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
++#ifdef TCG_COLD_PARTS
++        if (tcg_cold_in_use()) {
++            tcg_cold_set_ptr(tb);
++        } else
++#endif
++        {
++            orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
++        }
+         qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
+         tcg_tb_remove(tb);
+         return existing_tb;
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -11,6 +11,7 @@
+ #include "qemu/thread.h"
+ #include "exec/cpu-common.h"
+ #include "exec/vaddr.h"
++#include "tcg/cold.h"
+ #ifdef CONFIG_USER_ONLY
+ #include "qemu/interval-tree.h"
+ #endif
+@@ -33,7 +34,8 @@ typedef ram_addr_t tb_page_addr_t;
+  * This struct exists just for convenience; we keep track of TB's in a binary
+  * search tree, and the only fields needed to compare TB's in the tree are
+  * @ptr and @size.
+- * Note: the address of search data can be obtained by adding @size to @ptr.
++ * Note: the address of search data can be obtained by adding @size to @ptr,
++ * unless tcg_cold_in_use().
+  */
+ struct tb_tc {
+     const void *ptr;    /* pointer to the translated code */
+@@ -92,6 +94,11 @@ struct TranslationBlock {
+     uint16_t size;
+     uint16_t icount;
+ 
++#ifdef TCG_COLD_PARTS
++    /* From here to the unwind data, if tcg_cold_in_use(). Fills a hole. */
++    uint32_t search_offset;
++#endif
++
+     struct tb_tc tc;
+ 
+     /*
+--- /dev/null
++++ b/include/tcg/cold.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Cold parts of translation blocks
++ *
++ * A block's header, slow paths, constants and unwind data go to a pool of
++ * their own, so that code_gen_buffer holds little but the code that runs.
++ */
++#ifndef TCG_COLD_H
++#define TCG_COLD_H
++
++/*
++ * Not for debug builds, which assert that a TranslationBlock is in
++ * code_gen_buffer. Not for user mode, where the number of threads that may
++ * translate has no bound, and each one would take a chunk of the pool.
++ */
++#if defined(HOST_X86_64) && defined(__LP64__) && defined(CONFIG_LINUX) && \
++    !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_DEBUG_TCG) && \
++    !defined(CONFIG_USER_ONLY)
++#define TCG_COLD_PARTS 1
++
++/* False if the pool could not be placed; all parts then stay together. */
++bool tcg_cold_in_use(void);
++
++/*
++ * Where this thread's next block puts its cold parts. NULL if the pool is
++ * used up, and only a flush can make room.
++ */
++void *tcg_cold_reserve(void);
++
++/* The rest is only valid after that. First the thread's position. */
++void *tcg_cold_ptr(void);
++void tcg_cold_set_ptr(void *p);
++
++/* As code_gen_highwater: past this, no more than TCG_HIGHWATER may follow. */
++void *tcg_cold_highwater(void);
++
++/* A block ran past that: make the next one start in a chunk of its own. */
++void tcg_cold_overflow(void);
++
++/* Bytes taken from the pool, in whole chunks. */
++size_t tcg_cold_size(void);
++#endif
++
++#endif
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -29,8 +29,11 @@
+ #include "qemu/memalign.h"
+ #include "qemu/cacheinfo.h"
+ #include "qemu/qtree.h"
++#include "qemu/lockable.h"
++#include "qemu/error-report.h"
+ #include "qapi/error.h"
+ #include "tcg/tcg.h"
++#include "tcg/cold.h"
+ #include "exec/translation-block.h"
+ #include "tcg-internal.h"
+ #include "host/cpuinfo.h"
+@@ -76,6 +79,31 @@ struct tcg_region_state {
+ 
+ static struct tcg_region_state region;
+ 
++#ifdef TCG_COLD_PARTS
++/*
++ * The pool for the cold parts of blocks; see tcg/cold.h. It lies below
++ * code_gen_buffer, so that the high-water tests pass for it. Threads take a
++ * chunk at a time, from the top down: the chunks in use stay as close to the
++ * code as they can, within reach of a 32-bit displacement.
++ */
++#define COLD_CHUNK      (4 * MiB)
++#define COLD_MARGIN     (256 * KiB)     /* nearly any block fits in this */
++#define COLD_REACH      (2 * GiB - 1 * MiB)
++
++static struct {
++    uint8_t *end;
++    size_t n;                   /* number of chunks; 0 if there is no pool */
++    size_t used;                /* protected by region.lock */
++    unsigned int gen;           /* number of flushes; likewise */
++} cold;
++
++static __thread struct {
++    uint8_t *ptr;
++    uint8_t *end;
++    unsigned int gen;
++} cold_chunk;
++#endif
++
+ /*
+  * This is an array of struct tcg_region_tree's, with padding.
+  * We use void * to simplify the computation of region_trees[i]; each
+@@ -432,6 +460,10 @@ void tcg_region_reset_all(void)
+     qemu_mutex_lock(&region.lock);
+     region.current = 0;
+     region.agg_size_full = 0;
++#ifdef TCG_COLD_PARTS
++    cold.used = 0;
++    qatomic_set(&cold.gen, cold.gen + 1);
++#endif
+ 
+     for (i = 0; i < n_ctxs; i++) {
+         TCGContext *s = qatomic_read(&tcg_ctxs[i]);
+@@ -472,6 +504,92 @@ static size_t tcg_n_regions(size_t tb_size, unsigned max_cpus)
+ #endif
+ }
+ 
++#ifdef TCG_COLD_PARTS
++bool tcg_cold_in_use(void)
++{
++    return cold.n != 0;
++}
++
++void *tcg_cold_reserve(void)
++{
++    if (!cold_chunk.ptr || cold_chunk.gen != qatomic_read(&cold.gen) ||
++        cold_chunk.end - cold_chunk.ptr < COLD_MARGIN) {
++        QEMU_LOCK_GUARD(&region.lock);
++        if (cold.used == cold.n) {
++            return NULL;
++        }
++        cold.used++;
++        cold_chunk.ptr = cold.end - cold.used * COLD_CHUNK;
++        cold_chunk.end = cold_chunk.ptr + COLD_CHUNK;
++        cold_chunk.gen = cold.gen;
++    }
++    return cold_chunk.ptr;
++}
++
++void *tcg_cold_ptr(void)
++{
++    return cold_chunk.ptr;
++}
++
++void tcg_cold_set_ptr(void *p)
++{
++    g_assert(p <= (void *)cold_chunk.end);
++    cold_chunk.ptr = p;
++}
++
++void *tcg_cold_highwater(void)
++{
++    return cold_chunk.end - TCG_HIGHWATER;
++}
++
++void tcg_cold_overflow(void)
++{
++    cold_chunk.ptr = cold_chunk.end;
++}
++
++size_t tcg_cold_size(void)
++{
++    QEMU_LOCK_GUARD(&region.lock);
++    return cold.used * COLD_CHUNK;
++}
++
++/* Call as soon as code_gen_buffer is mapped: the pool must be next to it. */
++static void tcg_cold_init(unsigned max_cpus)
++{
++    size_t size = QEMU_ALIGN_UP(region.total_size, COLD_CHUNK);
++    void *code = region.start_aligned, *p;
++    size_t span = COLD_REACH, n = 0;
++
++    /* tcg_tb_alloc() leaves up to 128 KiB of each region unused. */
++    if (tcg_splitwx_diff ||
++        region.total_size / tcg_n_regions(region.total_size, max_cpus) < MiB) {
++        return;
++    }
++    p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
++             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    if (p == MAP_FAILED) {
++        warn_report("cannot map a pool for the cold parts of blocks");
++        return;
++    }
++    if (p < code) {
++        /* From the end of the pool to the end of the code. */
++        span = code + region.total_size - (p + size);
++    }
++    if (span < COLD_REACH) {
++        n = MIN(size, COLD_REACH - span) / COLD_CHUNK;
++    }
++    /* With fewer than one chunk per thread, some could only ever flush. */
++    if (n < 2 * (size_t)max_cpus) {
++        warn_report("no room near the code for the cold parts of blocks");
++        munmap(p, size);
++        return;
++    }
++    cold.end = p + size;
++    cold.n = n;
++    qemu_madvise(p, size, QEMU_MADV_HUGEPAGE);
++}
++#endif
++
+ /*
+  * Minimum size of the code gen buffer.  This number is randomly chosen,
+  * but not so small that we can't have a fair number of TB's live.
+@@ -794,6 +912,9 @@ void tcg_region_init(size_t tb_size, int splitwx, unsigned max_cpus)
+ 
+     have_prot = alloc_code_gen_buffer(tb_size, splitwx, &error_fatal);
+     assert(have_prot >= 0);
++#ifdef TCG_COLD_PARTS
++    tcg_cold_init(max_cpus);
++#endif
+ 
+     /* Request large pages for the buffer and the splitwx.  */
+     qemu_madvise(region.start_aligned, region.total_size, QEMU_MADV_HUGEPAGE);
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -27,6 +27,7 @@
+ /* Define to jump the ELF file used to communicate with GDB.  */
+ #undef DEBUG_JIT
+ 
++#include "qemu/units.h"
+ #include "qemu/error-report.h"
+ #include "qemu/cutils.h"
+ #include "qemu/host-utils.h"
+@@ -55,6 +56,7 @@
+ #include "exec/log.h"
+ #include "tcg/tcg-ldst.h"
+ #include "tcg/tcg-temp-internal.h"
++#include "tcg/cold.h"
+ #include "tcg-internal.h"
+ #include "tcg/perf.h"
+ #include "tcg-has.h"
+@@ -1586,6 +1588,37 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
+     TranslationBlock *tb;
+     void *next;
+ 
++#ifdef TCG_COLD_PARTS
++    if (tcg_cold_in_use()) {
++        void *cold = tcg_cold_reserve();
++
++        if (!cold) {
++            return NULL;
++        }
++        while (1) {
++            /*
++             * Never let tcg_gen_code() overflow the region: the next attempt
++             * would start at the same place, as there is no header here to
++             * move it on. It gives up with -2 on the first op that takes the
++             * code past 64 KiB, so that has to come before the high-water
++             * mark. See below for a NULL code_gen_ptr.
++             */
++            next = (void *)ROUND_UP((uintptr_t)s->code_gen_ptr,
++                                    CODE_GEN_ALIGN);
++            if (next && next + 128 * KiB <= s->code_gen_highwater) {
++                break;
++            }
++            if (!tcg_region_alloc(s)) {
++                return NULL;
++            }
++        }
++        qatomic_set(&s->code_gen_ptr, next);
++        tb = (void *)ROUND_UP((uintptr_t)cold, align);
++        tcg_cold_set_ptr(tb + 1);
++        return tb;
++    }
++#endif
++
+     while (1) {
+         tb = (void *)ROUND_UP((uintptr_t)s->code_gen_ptr, align);
+ 
+@@ -6661,6 +6694,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     s->code_buf = tcg_splitwx_to_rw(tb->tc.ptr);
+     s->code_ptr = s->code_buf;
+     s->data_gen_ptr = NULL;
++#ifdef TCG_COLD_PARTS
++    if (tcg_cold_in_use()) {
++        tcg_cold_set_ptr(tb + 1);
++    }
++#endif
+ 
+     QSIMPLEQ_INIT(&s->ldst_labels);
+     s->pool_labels = NULL;
+@@ -6780,11 +6818,31 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     s->gen_insn_end_off[num_insns] = tcg_current_code_size(s);
+ 
+     /* Generate TB finalization at the end of block */
+-    i = tcg_out_ldst_finalize(s);
+-    if (i < 0) {
+-        return i;
++#ifdef TCG_COLD_PARTS
++    if (tcg_cold_in_use()) {
++        tcg_insn_unit *end = s->code_ptr;
++        void *highwater = s->code_gen_highwater;
++
++        s->code_ptr = tcg_cold_ptr();
++        s->code_gen_highwater = tcg_cold_highwater();
++        i = tcg_out_ldst_finalize(s);
++        if (i >= 0) {
++            i = tcg_out_pool_finalize(s);
++        }
++        if (i >= 0) {
++            tcg_cold_set_ptr(s->code_ptr);
++        }
++        s->code_ptr = end;
++        s->code_gen_highwater = highwater;
++        s->data_gen_ptr = NULL;
++    } else
++#endif
++    {
++        i = tcg_out_ldst_finalize(s);
++        if (i >= 0) {
++            i = tcg_out_pool_finalize(s);
++        }
+     }
+-    i = tcg_out_pool_finalize(s);
+     if (i < 0) {
+         return i;
+     }

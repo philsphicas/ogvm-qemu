@@ -102,6 +102,27 @@
     probe   r6, \value, \value
     .endm
 
+    @ Run the code at offset 20 of the page at VA 0. It calls the function
+    @ at r7, and returns the number of its page after that.
+    .macro call_from_page number
+    add     r2, r4, #20
+    blx     r2
+    cmp     r1, #\number
+    bne     fail
+    .endm
+
+    @ Run the same code of the page at r6 three times in User mode, and
+    @ check the sum of the numbers.
+    .macro user_page number
+    mov     r0, #0xd0                @ User mode, IRQ and FIQ masked
+    msr     spsr_cxsf, r0
+    ldr     lr, =user
+    adr     r9, 1f
+    movs    pc, lr
+1:  cmp     r12, #3*\number
+    bne     fail
+    .endm
+
     @ Branch to a misaligned ARM PC. The architecture leaves this open;
     @ QEMU takes a prefetch abort, and pabt returns IFAR in r0.
     .macro misaligned pc
@@ -317,11 +338,26 @@ _start:
     map_asid page_a
     both_levels 1
     asid    0
+
+    @ Remap the page of the caller during a call. The return goes to the
+    @ same address, but to different code there. After the three calls
+    @ before that, QEMU can have the address in all tables of jump targets.
+    ldr     r7, =stay
+    call_from_page 1
+    call_from_page 1
+    call_from_page 1
+    ldr     r7, =swap
+    call_from_page 2
+    remap   low_pt, r4, page_a+SMALL, c7
+    ldr     r7, =stay
+    call_from_page 1
     mov     r0, #'A'
     str     r0, [r11]
 
     @ Change only the instruction that supplies the marker, through the
     @ identity mapping. A cached translation at VA 4 must not survive.
+    probe   r4, 1, 1
+    probe   r4, 1, 1
     probe   r4, 1, 1
     ldr     r0, =page_b+8
     ldr     r1, [r0]
@@ -397,6 +433,26 @@ _start:
     add     r7, r4, #6
     misaligned r6
     misaligned r7
+
+    @ A jump target for one ASID must not be used under another one, nor
+    @ after a TLBIASID. QEMU keeps those of User mode in tables of their own.
+    mov     r6, #0x2000
+    ldr     r7, =stay
+    asid    1
+    map_asid page_a
+    user_page 1
+    unmap_asid
+    asid    2
+    map_asid page_b
+    user_page 2
+    unmap_asid
+    mov     r1, #2
+    mcr     p15, 0, r1, c8, c7, 2    @ TLBIASID
+    dsb     ish
+    isb
+    map_asid page_a
+    user_page 1
+    asid    0
 
     @ A block transfer that faults halfway reports the word that faulted,
     @ and leaves the base as it was. VA 0x3000 is not mapped. The page
@@ -492,6 +548,14 @@ _start:
     mov     r8, #0x20                @ TXIM
     unmasks with_cps
 
+    @ Wait for an interrupt from the other CPU in a loop with a forward
+    @ jump. Nothing else ends it.
+    mov     r3, #0
+    mov     r6, #0xff
+    mov     r0, #4
+    mov     r1, #16
+    bl      wait_irq
+
     @ MSR CPSR_c also changes the mode, and SVC saves the mask.
     mov     lr, #1
     mov     r0, #0xdf                @ System mode
@@ -532,6 +596,11 @@ secondary:
     probe   r4, 2, 2
     probe   r6, 1, 1
     signal  3
+    @ Interrupt the primary, which waits in a loop.
+    wait_for 4
+    ldr     r8, =GIC+0xf00           @ GICD_SGIR
+    mov     r0, #0x10000             @ SGI 0 to CPU 0
+    str     r0, [r8]
 1:  wfi
     b       1b
 
@@ -632,6 +701,25 @@ patched:
     mov     r0, #1
     bx      lr
 
+stay:
+    bx      lr
+swap:
+    remap   low_pt, r4, page_b+SMALL, c7
+    bx      lr
+
+    @ In User mode, call the code at offset 20 of the page at r6 three
+    @ times. Return the sum of its results in r12, and go back to r9.
+user:
+    mov     r12, #0
+    mov     r3, #3
+1:  add     r2, r6, #20
+    blx     r2
+    add     r12, r12, r1
+    subs    r3, r3, #1
+    bne     1b
+    svc     #0
+    .ltorg
+
 literal:
     ldr     r0, 1f
     bx      lr
@@ -687,6 +775,18 @@ with_return:
 1:  mov     r3, #1
     bx      r0
 
+    @ Loop until the handler changes r6. Only ask for the interrupt, by
+    @ storing r0 as the phase, when the jumps of the loop have been linked.
+    .balign 64
+wait_irq:
+    b       1f
+    b       fail
+1:  subs    r1, r1, #1
+    streq   r0, [r10]
+    cmp     r6, #0xff
+    beq     wait_irq
+    bx      lr
+
     .balign 32
 vectors:
     b       fail
@@ -699,6 +799,8 @@ vectors:
     b       fail
 svc:
     mrs     r0, spsr
+    tst     r0, #0xf                 @ zero for User mode
+    bxeq    r9
     movs    pc, lr
 pabt:
     mrc     p15, 0, r0, c6, c0, 2    @ IFAR
@@ -720,12 +822,21 @@ page_a:
     mov     r1, #1
     bx      lr
     b       page_a+4096+4
+    mov     r8, lr                   @ offset 20
+    blx     r7
+    mov     r1, #1
+    bx      r8
     .balign 4096
 page_b:
     .word   2
     mov     r0, pc
     mov     r1, #2
     bx      lr
+    .org    page_b+20
+    mov     r8, lr
+    blx     r7
+    mov     r1, #2
+    bx      r8
 
     .org    page_b+4094
     .thumb

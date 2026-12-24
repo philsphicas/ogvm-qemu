@@ -1,0 +1,205 @@
+target/arm: skip the exit check on short forward jumps
+
+A block normally starts by checking whether its vCPU has to leave the
+translated code, for example for an interrupt. That takes a load, a test
+and a branch, also when one block jumps directly to the next.
+
+Let a direct jump enter the next block behind this check if it goes
+forward and stays within the same aligned 1 KiB of code. Every loop has
+a jump that goes back or a computed one, and those still enter at the
+check, as does a jump into another 1 KiB. So there are at most 512
+instructions between two checks. A single block can already be that
+long, so this limit is not new. A single request may still be noticed
+later than before.
+
+A jump keeps the check if the block had to end, as after an ISB, if it
+leads to another page, and wherever the links of 0036 are not used, as
+with instruction counting or single-stepping. A block can be entered
+this way only if all of it lies within one such 1 KiB. The place behind
+the check is noted while the code is generated. If the block does not
+start with exactly the expected check, there is no such place, and all
+jumps go to its start.
+
+The new fields use the space of the PC in the TranslationBlock, which
+blocks with CF_PCREL do not need.
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -763,7 +763,7 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
+ }
+ 
+ static inline void tb_add_jump(TranslationBlock *tb, int n,
+-                               TranslationBlock *tb_next)
++                               TranslationBlock *tb_next, unsigned entry_offset)
+ {
+     uintptr_t old;
+ 
+@@ -783,7 +783,7 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
+     }
+ 
+     /* patch the native jump address */
+-    tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr);
++    tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr + entry_offset);
+ 
+     /* add in TB jmp list */
+     tb->jmp_list_next[n] = tb_next->jmp_list_head;
+@@ -984,7 +984,7 @@ static void a32_add_link(uintptr_t ra, uint32_t key, uint32_t cflags,
+             ra - A32_LINK_DISP) {
+             old = qatomic_cmpxchg(key_rw, A32_LINK_UNBOUND, key);
+             if (old == key || old == A32_LINK_UNBOUND) {
+-                tb_add_jump(tb, n, tb_next);
++                tb_add_jump(tb, n, tb_next, 0);
+             }
+             return;
+         }
+@@ -1490,7 +1490,17 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+ #endif
+             /* See if we can patch the calling TB. */
+             if (last_tb) {
+-                tb_add_jump(last_tb, tb_exit, tb);
++                unsigned offset = 0;
++
++#ifdef TCG_A32_LINKS
++                if ((cflags & CF_PCREL) && tb_cflags(last_tb) == cflags &&
++                    tb_cflags(tb) == cflags &&
++                    (last_tb->a32.forward & (1u << tb_exit)) &&
++                    a32_links_allowed(cpu)) {
++                    offset = tb->a32.body_offset;
++                }
++#endif
++                tb_add_jump(last_tb, tb_exit, tb, offset);
+             }
+ 
+             cpu_loop_exec_tb(cpu, tb, pc, &last_tb, &tb_exit);
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -56,7 +56,15 @@ struct TranslationBlock {
+      * Unwind information is taken as offsets from the page, to be
+      * deposited into the "current" PC.
+      */
+-    vaddr pc;
++    union {
++        vaddr pc;
++        /* With CF_PCREL, A32 can use the space for direct-link metadata. */
++        struct {
++            uint8_t forward;      /* slots allowed to skip the next poll */
++            bool allow_body;      /* this TB can be entered after its poll */
++            uint16_t body_offset; /* zero unless the emitter found the poll */
++        } a32;
++    };
+ 
+     /*
+      * Target-specific data associated with the TranslationBlock, e.g.:
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -2716,13 +2716,21 @@ static void gen_branch_lookup(DisasContext *s)
+     tcg_gen_lookup_and_goto_ptr();
+ }
+ 
+-/* This will end the TB but doesn't guarantee we'll return to
+- * cpu_loop_exec. Any live exit_requests will be processed as we
+- * enter the next TB.
++/*
++ * Within one aligned span, even a chain of 16-bit Thumb branches runs
++ * at most TCG_MAX_INSNS instructions between polls. Both the branch PC
++ * and the target are relative to the same page in every alias.
++ */
++#define A32_POLL_SPAN (2 * TCG_MAX_INSNS)
++
++/* This ends the TB but doesn't guarantee a return to cpu_exec_loop.
++ * Exit requests are processed at the next checked entry.
+  */
+ static void gen_goto_tb(DisasContext *s, int n, target_long diff)
+ {
+-    if (translator_use_goto_tb(&s->base, s->pc_curr + diff)) {
++    target_ulong dest = s->pc_curr + diff;
++
++    if (translator_use_goto_tb(&s->base, dest)) {
+         /*
+          * For pcrel, the pc must always be up-to-date on entry to
+          * the linked TB, so that it can use simple additions for all
+@@ -2732,6 +2740,16 @@ static void gen_goto_tb(DisasContext *s, int n, target_long diff)
+          * can thus avoid many updates to the PC.
+          */
+         if (tb_cflags(s->base.tb) & CF_PCREL) {
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++            /* Never elide a forced TB boundary (notably ISB). */
++            if ((s->base.is_jmp == DISAS_NEXT ||
++                 s->base.is_jmp == DISAS_NORETURN) &&
++                s->pc_curr >= s->base.pc_first && dest > s->pc_curr &&
++                (dest ^ s->base.pc_first) < A32_POLL_SPAN &&
++                use_fetch_records(s)) {
++                s->base.tb->a32.forward |= 1u << n;
++            }
++#endif
+             gen_update_pc(s, diff);
+             tcg_gen_goto_tb(n);
+         } else {
+@@ -8626,5 +8644,18 @@ void arm_translate_code(CPUState *cpu, TranslationBlock *tb,
+     }
+ #endif
+ 
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    if (tb_cflags(tb) & CF_PCREL) {
++        /* Also reset on retranslation after a size or page-lock retry. */
++        tb->a32.forward = 0;
++        tb->a32.body_offset = 0;
++    }
++#endif
+     translator_loop(cpu, tb, max_insns, pc, host_pc, ops, &dc.base);
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    if (tb_cflags(tb) & CF_PCREL) {
++        tb->a32.allow_body = use_fetch_records(&dc) &&
++            (pc & (A32_POLL_SPAN - 1)) + tb->size <= A32_POLL_SPAN;
++    }
++#endif
+ }
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -6603,6 +6603,30 @@ static bool a32_io_clean_tail(TCGContext *s, TCGOp *end)
+ }
+ #endif
+ 
++#ifdef TCG_A32_EDGE
++/*
++ * Recognize only gen_tb_start's plain exit check after optimization and
++ * register allocation. Neither operand may leave a live register behind.
++ * The body must still execute all target setup and can_do_io stores.
++ */
++static bool a32_entry_poll(TCGContext *s, const TCGOp *br)
++{
++    const TCGOp *ld = QTAILQ_FIRST(&s->ops);
++    const TCGTemp *count = arg_temp(br->args[0]);
++    const TCGTemp *zero = arg_temp(br->args[1]);
++    intptr_t off = (intptr_t)offsetof(CPUState, neg.icount_decr.u32) -
++                   (intptr_t)sizeof(CPUState);
++
++    return ld->opc == INDEX_op_ld_i32 && QTAILQ_NEXT(ld, link) == br &&
++           ld->args[1] == tcgv_ptr_arg(tcg_env) &&
++           (intptr_t)ld->args[2] == off && ld->args[0] == br->args[0] &&
++           count->kind == TEMP_EBB && count->val_type == TEMP_VAL_DEAD &&
++           zero->kind == TEMP_CONST && zero->val_type == TEMP_VAL_CONST &&
++           zero->val == 0 && br->args[2] == TCG_COND_LT &&
++           arg_label(br->args[3]) == s->exitreq_label;
++}
++#endif
++
+ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+ {
+     int i, start_words, num_insns;
+@@ -6741,6 +6765,15 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+             }
+             tcg_reg_alloc_op(s, op);
+             break;
++#endif
++#ifdef TCG_A32_EDGE
++        case INDEX_op_brcond_i32:
++            tcg_reg_alloc_op(s, op);
++            if (num_insns < 0 && s->a32.helper && (tb_cflags(tb) & CF_PCREL) &&
++                tb->a32.allow_body && a32_entry_poll(s, op)) {
++                tb->a32.body_offset = tcg_current_code_size(s);
++            }
++            break;
+ #endif
+         case INDEX_op_mov_i32:
+         case INDEX_op_mov_i64:

@@ -1,0 +1,113 @@
+accel/tcg: give the table of computed branches 4,096 sets
+
+Bits 2 to 11 of the PC select one of 1,024 sets in the table of 0035.
+All blocks that start at the same offset in any page therefore compete
+for the eight places of one set.
+
+Use 4,096 sets, and bits 2 to 13 of the physical PC to select one. The
+two new bits are above the page offset. They have to come from the
+physical address, so that a block is in the same set for each of its
+virtual addresses, and discarding it still has to check only one set per
+vCPU. The fetch record supplies them. The generated code can therefore
+load the set only after the record, and no longer at the same time.
+
+The table grows from about 65 KiB to about 260 KiB per vCPU.
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -1039,11 +1039,10 @@ static void jump_table_free(CPUJumpTable *jt)
+     qemu_vfree(jt);
+ }
+ 
+-static void jump_table_set(CPUState *cpu, uint32_t pc, uint32_t tag,
++static void jump_table_set(CPUState *cpu, unsigned i, uint32_t tag,
+                            TranslationBlock *tb)
+ {
+     CPUJumpTable *jt = cpu->neg.jump_table;
+-    unsigned i = jump_table_index(pc);
+     CPUJumpSet *set = &jt->set[i];
+     unsigned way;
+ 
+@@ -1081,6 +1080,7 @@ const void *HELPER(lookup_a32_jump)(CPUArchState *env, uint32_t state,
+     TranslationBlock *tb;
+     uint32_t key, tag;
+     CPUJumpSet *set;
++    unsigned i;
+ 
+     /* See helper_lookup_tb_ptr. */
+     cpu->neg.can_do_io = true;
+@@ -1093,7 +1093,8 @@ const void *HELPER(lookup_a32_jump)(CPUArchState *env, uint32_t state,
+     tag = (key & JUMP_TAG_PC) | state | (env->thumb << JUMP_TAG_THUMB_SHIFT);
+ 
+     /* Usually only the record was missing, after a TLB flush. */
+-    set = &cpu->neg.jump_table->set[jump_table_index(pc)];
++    i = jump_table_index(key);
++    set = &cpu->neg.jump_table->set[i];
+     for (unsigned way = 0; way < JUMP_TABLE_WAYS; way++) {
+         if (qatomic_read(&set->tag[way]) == tag) {
+             return a32_enter(env, (void *)tcg_qemu_tb_exec + set->code[way]);
+@@ -1106,7 +1107,7 @@ const void *HELPER(lookup_a32_jump)(CPUArchState *env, uint32_t state,
+         return tcg_code_gen_epilogue;
+     }
+     if (tb_page_addr1(tb) == -1) {
+-        jump_table_set(cpu, pc, tag, tb);
++        jump_table_set(cpu, i, tag, tb);
+     }
+     return a32_enter(env, tb->tc.ptr);
+ }
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -103,7 +103,7 @@ static inline void fetch_map_set(CPUState *cpu, unsigned level,
+     map->page[level][pc >> 12] = phys_pc - pc + 1;
+ }
+ 
+-#define JUMP_TABLE_SETS 1024
++#define JUMP_TABLE_SETS 4096
+ #define JUMP_TABLE_WAYS 8
+ 
+ #define JUMP_TAG_PC           0xfffff003u
+@@ -113,9 +113,9 @@ static inline void fetch_map_set(CPUState *cpu, unsigned level,
+ /*
+  * Blocks reached by computed AArch32 branches, by physical address.
+  *
+- * A set holds blocks that begin at the same offset in any page. It can be
+- * chosen before the PC is translated, and invalidation can find it without
+- * knowing where a block is mapped. A tag is
++ * A set is selected by bits 13:2 of the physical PC. This splits a page
++ * offset across four sets while keeping all virtual aliases in the same
++ * set for invalidation. A tag is
+  *     ((PC + fetch record) & JUMP_TAG_PC) | exit state | Thumb
+  * so it has the physical page, everything else that selects a block, and
+  * bit 0 set if the page is known. Without a record bit 0 is clear and no
+@@ -139,9 +139,10 @@ typedef struct CPUJumpTable {
+     uint8_t next[JUMP_TABLE_SETS];
+ } CPUJumpTable;
+ 
+-static inline unsigned jump_table_index(uint32_t pc)
++/* Adding one to an even PC to form the fetch key leaves bits 13:2 intact. */
++static inline unsigned jump_table_index(uint32_t phys_pc)
+ {
+-    return (pc >> 2) % JUMP_TABLE_SETS;
++    return (phys_pc >> 2) % JUMP_TABLE_SETS;
+ }
+ 
+ #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -4670,7 +4670,7 @@ static void tcg_out_a32_jump(TCGContext *s)
+ 
+ #define CPU_OFS(m) ((int)offsetof(CPUState, m) - (int)sizeof(CPUState))
+     QEMU_BUILD_BUG_ON(sizeof(CPUJumpSet) != 64 || JUMP_TABLE_WAYS != 8);
+-    QEMU_BUILD_BUG_ON(JUMP_TABLE_SETS * 4 != 1 << 12);
++    QEMU_BUILD_BUG_ON(JUMP_TABLE_SETS * 4 != 1 << 14);
+     QEMU_BUILD_BUG_ON(offsetof(CPUJumpTable, set) % 16);
+     tcg_out_label(s, &slow);
+     tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R8, (uintptr_t)s->a32.jump);
+@@ -4685,6 +4685,7 @@ static void tcg_out_a32_jump(TCGContext *s)
+     tcg_out_shifti(s, SHIFT_SHR, tag, 12);
+     tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv, tag, map, tag, 2, 0);
+     tgen_arithr(s, ARITH_ADD, tag, pc);
++    tcg_out_mov(s, TCG_TYPE_I32, set, tag);
+     tcg_out_modrm_offset(s, OPC_MOVZBL, thumb, env, s->a32.thumb);
+     tgen_arithi(s, ARITH_AND, tag, JUMP_TAG_PC, 0);
+     tgen_arithr(s, ARITH_OR, tag, state);
