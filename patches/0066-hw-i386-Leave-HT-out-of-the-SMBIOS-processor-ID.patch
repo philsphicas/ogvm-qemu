@@ -1,0 +1,108 @@
+hw/i386: leave HT out of the processor ID in the SMBIOS tables
+
+The type 4 structure of the SMBIOS tables contains the processor ID,
+which is EAX and EDX of CPUID leaf 1. In QEMU 10.0.16, EDX has CPUID_HT
+set there as soon as the VM has more than one vCPU for each socket,
+because commit c6bd2dd63420 made this bit one of the vCPU's features. Up
+to 9.2, QEMU only added it when the guest executed CPUID, so the tables
+did not have it.
+
+Firmware may measure these tables into a TPM, and the guest may have
+sealed its disk keys to the result. With one bit changed, it can no
+longer unlock its disk after an update of QEMU.
+
+Leave the bit out again, so that the processor ID is the same as before.
+This does not change what the guest sees when it executes CPUID.
+
+Up to 9.2, the tables had the bit if a user had asked for it with "+ht"
+under KVM. Now they do not have it in this case either.
+
+fw_cfg-test now reads the processor ID from a VM with two vCPUs.
+---
+--- a/hw/i386/fw_cfg.c
++++ b/hw/i386/fw_cfg.c
+@@ -78,8 +78,14 @@ void fw_cfg_build_smbios(PCMachineState *pcms, FWCfgState *fw_cfg,
+         smbios_set_defaults("QEMU", mc->desc, mc->name);
+     }
+ 
+-    /* tell smbios about cpuid version and features */
+-    smbios_set_cpuid(cpu->env.cpuid_version, cpu->env.features[FEAT_1_EDX]);
++    /*
++     * Tell smbios about cpuid version and features, but not about HT. Before
++     * QEMU 10.0, that bit was only added when the guest executed CPUID, so
++     * the tables did not have it. They have to stay the same: firmware may
++     * measure them, and the guest may have sealed its disk keys to that.
++     */
++    smbios_set_cpuid(cpu->env.cpuid_version,
++                     cpu->env.features[FEAT_1_EDX] & ~CPUID_HT);
+ 
+     if (pcmc->smbios_legacy_mode) {
+         smbios_tables = smbios_get_table_legacy(&smbios_tables_len,
+--- a/tests/qtest/fw_cfg-test.c
++++ b/tests/qtest/fw_cfg-test.c
+@@ -15,6 +15,7 @@
+ #include "libqtest.h"
+ #include "standard-headers/linux/qemu_fw_cfg.h"
+ #include "libqos/fw_cfg.h"
++#include "hw/firmware/smbios.h"
+ #include "qemu/bswap.h"
+ 
+ static uint64_t ram_size = 128 << 20;
+@@ -233,6 +234,48 @@ static void test_fw_cfg_splash_time(void)
+     qtest_quit(s);
+ }
+ 
++/*
++ * Firmware may measure the SMBIOS tables, so the processor ID has to stay as
++ * it was before QEMU 10.0: without CPUID_HT, also if there is more than one
++ * CPU in a socket.
++ */
++static void test_fw_cfg_smbios_processor_id(void)
++{
++    const uint32_t cpuid_ht = 1U << 28;
++    const struct smbios_type_4 *cpu;
++    uint8_t tables[4096] = { 0 };
++    size_t filesize, i = 0;
++    QFWCFG *fw_cfg;
++    QTestState *s;
++
++    s = qtest_init("-smp 2");
++    fw_cfg = pc_fw_cfg_init(s);
++
++    filesize = qfw_cfg_get_file(fw_cfg, "etc/smbios/smbios-tables",
++                                tables, sizeof(tables));
++    /* The zeros in the other half end the search below in any case. */
++    g_assert_cmpint(filesize, <=, sizeof(tables) / 2);
++
++    /* Strings and two zeros follow each structure. */
++    while (tables[i] != 4) {
++        i += tables[i + 1];
++        while (tables[i] || tables[i + 1]) {
++            i++;
++        }
++        i += 2;
++        g_assert_cmpint(i, <, filesize);
++    }
++    cpu = (const struct smbios_type_4 *)&tables[i];
++    g_assert_cmpint(cpu->header.length, >=,
++                    offsetofend(struct smbios_type_4, processor_id));
++    g_assert_cmpint(i + cpu->header.length, <=, filesize);
++    g_assert_cmphex(ldl_le_p(&cpu->processor_id[0]), !=, 0);
++    g_assert_cmphex(ldl_le_p(&cpu->processor_id[1]), !=, 0);
++    g_assert_cmphex(ldl_le_p(&cpu->processor_id[1]) & cpuid_ht, ==, 0);
++    pc_fw_cfg_uninit(fw_cfg);
++    qtest_quit(s);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -249,6 +292,8 @@ int main(int argc, char **argv)
+     qtest_add_func("fw_cfg/reboot_timeout", test_fw_cfg_reboot_timeout);
+     qtest_add_func("fw_cfg/no_reboot_timeout", test_fw_cfg_no_reboot_timeout);
+     qtest_add_func("fw_cfg/splash_time", test_fw_cfg_splash_time);
++    qtest_add_func("fw_cfg/smbios_processor_id",
++                   test_fw_cfg_smbios_processor_id);
+ 
+     return g_test_run();
+ }

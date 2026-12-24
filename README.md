@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus forty-three patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus forty-four patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the build it
 pins, checks it against a SHA256 pinned in ogvm and
 installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
@@ -70,6 +70,7 @@ name. Keep the previous build for instances that require that board.
 | 0063 | Compute two of these products at once on hosts with AVX. |
 | 0064 | Check the TLB once when `VLD1`, `VST1`, `VLDM`, `VSTM`, `VPUSH` or `VPOP` transfers several D registers. |
 | 0065 | Interleave the 16-bit elements of two D registers (`VZIP.16`) without calling a helper. |
+| 0066 | Leave the HT bit out of the processor ID in the SMBIOS tables of x86 machines, as QEMU 9.2 did by default. Firmware that measures these tables into a TPM then gets the same processor ID as before. |
 
 ### ARM translation tradeoffs
 
@@ -215,7 +216,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-fb442ee65a40`. The archive's full SHA256 is in
+`10.0.16-ac8d5b2ddad0`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -325,7 +326,7 @@ no helper or QEMU package at all.
 | `qemu.meta` | Upstream QEMU version and tarball SHA256. |
 | `patches/` | The patch series. |
 | `toolchain/Dockerfile` | The pinned toolchain: Ubuntu 22.04 by digest, packages from one dated `snapshot.ubuntu.com` snapshot. |
-| `scripts/build.sh` | Patches, configures, builds, runs the XR17V35x and ARM `boot-serial-test` qtests and packages the archive, all without network access. |
+| `scripts/build.sh` | Patches, configures, builds, runs the XR17V35x, `fw_cfg-test` and ARM `boot-serial-test` qtests and packages the archive, all without network access. |
 | `scripts/container-build.sh` | Fetches and verifies the upstream tarball, then runs `build.sh` in the toolchain container. |
 | `scripts/build-id.sh` | Prints the build id. |
 | `scripts/check-portable.sh` | The clean-distribution check described above. |

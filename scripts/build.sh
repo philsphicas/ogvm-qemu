@@ -61,11 +61,12 @@ mkdir "$work/build"
 make -C "$work/build" -s -j"$(nproc)"
 
 # Retained checks, as <target>:<test>. xr17v35x-test is the UART patch's
-# qtest. boot-serial-test is the existing ARM system-mode TCG check:
+# qtest. fw_cfg-test has the check that 0066 adds, for the SMBIOS tables.
+# boot-serial-test is the existing ARM system-mode TCG check:
 # raspi2b executes the 0018 leaf path (A-profile AArch32, 4 KiB pages);
 # microbit and stm32vldiscovery are M-profile, so they take the slow path
 # and still exercise the 0019 physical hint. None of them is virt-8.2.
-for qtest in x86_64:xr17v35x-test arm:boot-serial-test; do
+for qtest in x86_64:xr17v35x-test x86_64:fw_cfg-test arm:boot-serial-test; do
 	QTEST_QEMU_BINARY="$work/build/qemu-system-${qtest%%:*}" "$work/build/tests/qtest/${qtest#*:}" >/dev/null ||
 		{ echo "qtest ${qtest#*:} failed" >&2; exit 1; }
 done
