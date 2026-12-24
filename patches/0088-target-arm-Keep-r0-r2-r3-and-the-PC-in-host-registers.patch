@@ -1,0 +1,46 @@
+target/arm: keep r0, r2, r3 and the PC in host registers
+
+Every block loaded the registers of the guest that it needs from env,
+and stored those that it changes there. On a CM8148, programs did so 53
+times per 100 instructions for these four registers alone, and the
+kernel 37 times.
+
+Keep them in host registers across all blocks. The register allocator
+still has ten for everything else.
+---
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -70,6 +70,9 @@ void arm_translate_init(void)
+                                           offsetof(CPUARMState, regs[i]),
+                                           regnames[i]);
+     }
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    tcg_a32_set_homes(cpu_R);
++#endif
+     cpu_CF = tcg_global_mem_new_i32(tcg_env, offsetof(CPUARMState, CF), "CF");
+     cpu_NF = tcg_global_mem_new_i32(tcg_env, offsetof(CPUARMState, NF), "NF");
+     cpu_VF = tcg_global_mem_new_i32(tcg_env, offsetof(CPUARMState, VF), "VF");
+@@ -7077,7 +7080,7 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
+                             block_memop(list));
+         for (i = 0; i < 15; i++) {
+             if (list & (1 << i)) {
+-                /* The new value is in env. */
++                /* The new value is in env, or in the home register. */
+                 tcg_gen_discard_i32(cpu_R[i]);
+             }
+         }
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -5343,6 +5343,12 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+ {
+     int i, stack_addend;
+ 
++#ifdef TCG_A32_EDGE
++    if (s->a32.helper) {
++        s->a32.n_homes = A32_HOMES;
++    }
++#endif
++
+     /* TB prologue */
+ 
+     /* Reserve some stack space, also for TCG temps.  */

@@ -1,0 +1,857 @@
+tcg: let a global live in a host register
+
+Such a global has a host register of its own, its home. For liveness
+analysis and the register allocator, that takes the place of the slot in
+env.
+
+If an op computes the next value of the global and nothing needs the old
+one any more, it can do so in the home register. Other temps with the
+same value may share this register. Before it changes, they move to
+another one, or to memory if no register is free or only slow paths need
+them.
+
+A new value goes home at once, even if nothing needs it there yet. If
+that waited until something else needs its register, it could change a
+home register that another input of the same op has been found in.
+
+A call saves the home registers if the helper may read globals, and
+loads them again if it may write them.
+
+No global has a home register yet, so the generated code stays the same.
+---
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -328,6 +328,13 @@ typedef struct TCGTemp {
+     /* This condition flag is one of those in TCGLateCC. */
+     unsigned int late:1;
+ 
++    /*
++     * If not 0, this global has its place in that host register instead of
++     * memory: see tcg_a32_set_homes(). Other temps with the same value may
++     * share it, but whatever changes it calls home_free() first.
++     */
++    unsigned int home:5;
++
+     int64_t val;
+     struct TCGTemp *mem_base;
+     /* The next temp that has the same register: see reg_to_temp[]. */
+@@ -382,6 +389,9 @@ struct TCGOp {
+     /* Lifetime data of the operands.  */
+     TCGLifeData life;
+ 
++    /* If not 0, the home register that the first output should go to. */
++    uint8_t home;
++
+     /* Next and previous opcodes.  */
+     QTAILQ_ENTRY(TCGOp) link;
+ 
+@@ -462,6 +472,9 @@ struct TCGContext {
+          * before the prologue is generated, because that loads them.
+          */
+         uint8_t n_homes;
++        /* Their temps, and the host registers. */
++        uint8_t home_temp[A32_HOMES];
++        TCGRegSet home_regs;
+         /* These save the home registers and go on to the helper. */
+         const void *ldst_entry[2][4];
+         /* Slow paths and side exits store guest registers themselves. */
+@@ -551,7 +564,7 @@ struct TCGContext {
+     /*
+      * Tells which temporary holds a given register.
+      * It does not take into account fixed registers.
+-     * If several do, all behind the first one are cold.
++     * If several do, all behind the first one are cold, except in a home.
+      */
+     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
+ 
+@@ -828,6 +841,8 @@ void tcg_func_start(TCGContext *s);
+ 
+ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start);
+ 
++void tcg_a32_set_homes(const TCGv_i32 *regs);
++
+ void tb_target_set_jmp_target(const TranslationBlock *, int,
+                               uintptr_t, uintptr_t);
+ 
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -1896,6 +1896,36 @@ TCGv_ptr tcg_global_mem_new_ptr(TCGv_ptr reg, intptr_t off, const char *name)
+     return temp_tcgv_ptr(ts);
+ }
+ 
++#ifdef TCG_A32_EDGE
++/*
++ * Keep some of the AArch32 registers in host registers of their own while
++ * translated code runs. All blocks agree on them: the prologue loads them, the
++ * epilogue saves them, and so does shared code before it calls a C function that
++ * may look at them. In between, also from one block to the next, their slots in
++ * env may be out of date.
++ *
++ * For liveness analysis and the register allocator, the home register takes the
++ * place of the slot. So TS_MEM, SYNC_ARG and TEMP_VAL_MEM mean that the value
++ * has to be, or is, in the home register. It is also in reserved_regs, so that
++ * nothing else is ever allocated there.
++ *
++ * @regs has the globals of all 16 registers.
++ */
++void tcg_a32_set_homes(const TCGv_i32 *regs)
++{
++    TCGContext *s = tcg_ctx;
++
++    for (int i = 0; i < s->a32.n_homes; i++) {
++        TCGTemp *ts = tcgv_i32_temp(regs[a32_homes[i].guest]);
++
++        ts->home = a32_homes[i].host;
++        s->a32.home_temp[i] = temp_idx(ts);
++        tcg_regset_set_reg(s->a32.home_regs, ts->home);
++        tcg_regset_set_reg(s->reserved_regs, ts->home);
++    }
++}
++#endif
++
+ TCGTemp *tcg_temp_new_internal(TCGType type, TCGTempKind kind)
+ {
+     TCGContext *s = tcg_ctx;
+@@ -3868,7 +3898,15 @@ static TCGRegSet la_global_cold(TCGContext *s, int ng)
+     for (int i = 0; i < ng; ++i) {
+         TCGTemp *ts = &s->temps[i];
+ 
+-        if (ts->state == TS_DEAD && ts->kind == TEMP_GLOBAL) {
++        if (ts->home) {
++            /* The slow path saves this register, so the value must be there. */
++            const int state = ts->state;
++
++            ts->state = state | TS_MEM;
++            if (state == TS_DEAD) {
++                la_reset_pref(ts);
++            }
++        } else if (ts->state == TS_DEAD && ts->kind == TEMP_GLOBAL) {
+             ts->state = TS_COLD;
+             la_reset_pref(ts);
+             tcg_regset_set_reg(last, i);
+@@ -4086,6 +4124,104 @@ static TCGArg la_flags_late(TCGContext *s, TCGTemp **flag,
+     return ret;
+ }
+ 
++/* The index of home register @home in a32.home_temp[], or -1. */
++static int la_home_index(TCGContext *s, unsigned home)
++{
++    for (int h = 0; h < s->a32.n_homes; h++) {
++        if (s->temps[s->a32.home_temp[h]].home == home) {
++            return h;
++        }
++    }
++    return -1;
++}
++
++/*
++ * For liveness_pass_1: @wish has, for each home register, the temp that the
++ * global is going to take its next value from. The op that computes it may do
++ * so in the home register if nothing needs the old value from there on. That
++ * is the case if the state of the global is still what its next assignment
++ * has made of it: TS_DEAD, without TS_MEM.
++ *
++ * Return the home register that the first output of @op should go to, or 0.
++ */
++static unsigned la_home_output(TCGContext *s, const TCGOp *op, int nb_oargs,
++                               TCGTemp **wish)
++{
++    unsigned home = 0;
++
++    for (int h = 0; h < s->a32.n_homes; h++) {
++        TCGTemp *g = &s->temps[s->a32.home_temp[h]];
++
++        for (int i = 0; i < nb_oargs; i++) {
++            TCGTemp *ts = arg_temp(op->args[i]);
++
++            if (ts != g && ts != wish[h]) {
++                continue;
++            }
++            if (i == 0 && (ts == g) == (g->state != TS_DEAD)) {
++                home = g->home;
++            }
++            wish[h] = NULL;
++        }
++    }
++    return home;
++}
++
++/*
++ * The first output of @op goes to a home register, or @op copies a value to
++ * the global that lives there. Its input should be there already. A copy may
++ * leave it there, but another op only computes in place if the input ends.
++ */
++static void la_home_inputs(TCGContext *s, const TCGOp *op,
++                           TCGLifeData arg_life, TCGTemp **wish)
++{
++    const bool mov = op->opc == INDEX_op_mov_i32;
++    unsigned home = op->home;
++    int h, i = 1;
++    TCGTemp *ts;
++
++    if (mov) {
++        home = home ? home : arg_temp(op->args[0])->home;
++    } else if (home) {
++        const TCGArgConstraint *ct = opcode_args_ct(op);
++
++        if (!ct[0].oalias) {
++            return;
++        }
++        i = ct[0].alias_index;
++    }
++    h = home ? la_home_index(s, home) : -1;
++    if (h < 0) {
++        return;
++    }
++    ts = arg_temp(op->args[i]);
++    if ((ts->kind == TEMP_EBB || (ts->kind == TEMP_GLOBAL && !ts->home)) &&
++        ts->type == TCG_TYPE_I32 && (mov || IS_DEAD_ARG(i))) {
++        wish[h] = ts;
++    }
++}
++
++/* Put the global first if the op can then change its home register in place. */
++static void la_home_commute(TCGOp *op)
++{
++    switch (op->opc) {
++    case INDEX_op_and_i32:
++    case INDEX_op_or_i32:
++    case INDEX_op_xor_i32:
++    case INDEX_op_mul_i32:
++        if (arg_temp(op->args[2])->home == op->home &&
++            arg_temp(op->args[1])->home != op->home) {
++            TCGArg t = op->args[1];
++
++            op->args[1] = op->args[2];
++            op->args[2] = t;
++        }
++        break;
++    default:
++        break;
++    }
++}
++
+ /* Liveness analysis : update the opc_arg_life array to tell if a
+    given input arguments is dead. Instructions updating dead
+    temporaries are removed. */
+@@ -4096,6 +4232,7 @@ liveness_pass_1(TCGContext *s)
+     int nb_temps = s->nb_temps;
+     TCGOp *op, *op_prev;
+     TCGRegSet *prefs;
++    TCGTemp *wish[A32_HOMES] = { };
+     int i;
+ 
+     prefs = tcg_malloc(sizeof(TCGRegSet) * nb_temps);
+@@ -4151,6 +4288,8 @@ liveness_pass_1(TCGContext *s)
+                     la_reset_pref(ts);
+                 }
+ 
++                la_home_output(s, op, nb_oargs, wish);
++
+                 /* Not used -- it will be tcg_target_call_oarg_reg().  */
+                 memset(op->output_pref, 0, sizeof(op->output_pref));
+ 
+@@ -4248,6 +4387,7 @@ liveness_pass_1(TCGContext *s)
+             ts = arg_temp(op->args[0]);
+             ts->state = TS_DEAD;
+             la_reset_pref(ts);
++            la_home_output(s, op, 1, wish);
+             break;
+ 
+         case INDEX_op_add2_i32:
+@@ -4471,6 +4611,10 @@ liveness_pass_1(TCGContext *s)
+             break;
+ 
+         do_not_remove:
++            op->home = la_home_output(s, op, nb_oargs, wish);
++            if (op->home) {
++                la_home_commute(op);
++            }
+             for (i = 0; i < nb_oargs; i++) {
+                 ts = arg_temp(op->args[i]);
+ 
+@@ -4538,6 +4682,8 @@ liveness_pass_1(TCGContext *s)
+                 }
+             }
+ 
++            la_home_inputs(s, op, arg_life, wish);
++
+             /* Incorporate constraints for this operand.  */
+             switch (opc) {
+             case INDEX_op_mov_i32:
+@@ -4952,10 +5098,23 @@ static void set_temp_val_reg(TCGContext *s, TCGTemp *ts, TCGReg reg)
+     ts->reg = reg;
+ }
+ 
++/* Such a register is only read, except by what has called home_free(). */
++static bool is_home_reg(const TCGContext *s, TCGReg reg)
++{
++    return s->a32.home_regs >> reg & 1;
++}
++
++/* Is the value of @ts in home register @reg, its own or that of another? */
++static bool temp_is_in(const TCGTemp *ts, TCGReg reg)
++{
++    return ts->val_type == TEMP_VAL_REG ? ts->reg == reg
++           : ts->val_type == TEMP_VAL_MEM && ts->home == reg;
++}
++
+ /*
+  * The new value of @ts is in @reg already. If @cold, only slow paths need
+  * it, and it joins the temp that has @reg. Otherwise @ts gets @reg, and
+- * only globals that are cold may still be there.
++ * only globals that are cold may still be there, except in a home.
+  */
+ static void set_temp_val_shared(TCGContext *s, TCGTemp *ts, TCGReg reg,
+                                 bool cold)
+@@ -4972,7 +5131,7 @@ static void set_temp_val_shared(TCGContext *s, TCGTemp *ts, TCGReg reg,
+         if (cold) {
+             p = &(*p)->reg_next;
+         } else {
+-            tcg_debug_assert((*p)->cold);
++            tcg_debug_assert((*p)->cold || is_home_reg(s, reg));
+         }
+     }
+     ts->reg_next = *p;
+@@ -4996,6 +5155,26 @@ static void set_temp_val_nonreg(TCGContext *s, TCGTemp *ts, TCGTempVal type)
+ }
+ 
+ static void temp_load(TCGContext *, TCGTemp *, TCGRegSet, TCGRegSet, TCGRegSet);
++static void home_free(TCGContext *, TCGReg, const TCGTemp *, TCGRegSet);
++
++/* The value of this global is in its home register now. */
++static void home_enter(TCGContext *s, TCGTemp *ts)
++{
++    if (ts->val_type != TEMP_VAL_REG || ts->reg != ts->home) {
++        set_temp_val_shared(s, ts, ts->home, false);
++    }
++    ts->mem_coherent = 1;
++}
++
++/*
++ * Does this new value go to a home register although nothing needs it there
++ * yet? Always, because it must not happen later: when a register is freed for
++ * one input of an op, another one may have been found in the home register.
++ */
++static bool home_output(const TCGTemp *ts, bool dead)
++{
++    return ts->home && !dead;
++}
+ 
+ /* Mark a temporary as free or dead.  If 'free_or_dead' is negative,
+    mark it free; otherwise mark it dead.  */
+@@ -5047,7 +5226,21 @@ static void temp_cold(TCGContext *s, TCGTemp *ts)
+ static void temp_sync(TCGContext *s, TCGTemp *ts, TCGRegSet allocated_regs,
+                       TCGRegSet preferred_regs, int free_or_dead)
+ {
+-    if (!temp_readonly(ts) && !ts->mem_coherent) {
++    if (ts->home) {
++        if (!temp_is_in(ts, ts->home)) {
++            if (ts->val_type == TEMP_VAL_CONST) {
++                home_free(s, ts->home, NULL, allocated_regs);
++                tcg_out_movi(s, ts->type, ts->home, ts->val);
++            } else {
++                tcg_debug_assert(ts->val_type == TEMP_VAL_REG);
++                home_free(s, ts->home, NULL,
++                          allocated_regs | ((TCGRegSet)1 << ts->reg));
++                tcg_out_mov(s, ts->type, ts->home, ts->reg);
++            }
++            home_enter(s, ts);
++        }
++        ts->mem_coherent = 1;
++    } else if (!temp_readonly(ts) && !ts->mem_coherent) {
+         if (!ts->mem_allocated) {
+             temp_allocate_frame(s, ts);
+         }
+@@ -5093,10 +5286,84 @@ static void tcg_reg_free(TCGContext *s, TCGReg reg, TCGRegSet allocated_regs)
+         late_cc_sync(s);
+     }
+     while ((ts = s->reg_to_temp[reg]) != NULL) {
++        /* This must not change a home register: see home_output(). */
++        tcg_debug_assert(!ts->home || temp_is_in(ts, ts->home));
+         temp_sync(s, ts, allocated_regs, 0, -1);
+     }
+ }
+ 
++/* A register that nothing uses, or -1. Do not take one from another temp. */
++static int unused_reg(const TCGContext *s, TCGRegSet avoid)
++{
++    const TCGRegSet set = tcg_target_available_regs[TCG_TYPE_I32] &
++                          ~(avoid | s->reserved_regs);
++
++    for (int i = 0; i < ARRAY_SIZE(tcg_target_reg_alloc_order); i++) {
++        const TCGReg reg = tcg_target_reg_alloc_order[i];
++
++        if (tcg_regset_test_reg(set, reg) && !s->reg_to_temp[reg]) {
++            return reg;
++        }
++    }
++    return -1;
++}
++
++/*
++ * Home register @reg is about to change. Nothing needs the old value of its
++ * global any more, but maybe other temps share the register: let them have it
++ * elsewhere, but in no register of @avoid. @keep may stay, because it ends
++ * with the op that is being allocated.
++ *
++ * All of them have the same value, so one register is enough for as many as
++ * may share it. For a single global that only slow paths need, a store to env
++ * is as cheap, and final.
++ */
++static void home_free(TCGContext *s, TCGReg reg, const TCGTemp *keep,
++                      TCGRegSet avoid)
++{
++    const TCGTemp *operand = s->a32.late_cc.operand;
++    bool live = false;
++    int other = -1;
++    TCGTemp *ts;
++
++ again:
++    for (ts = s->reg_to_temp[reg]; ts; ts = ts->reg_next) {
++        const bool late = ts == &operand[0] || ts == &operand[1];
++        const bool cold = ts->cold;
++
++        if (ts == keep) {
++            continue;
++        }
++        if (late || (!ts->mem_coherent && ts->home != reg)) {
++            bool move = late || !cold;
++
++            for (const TCGTemp *ts2 = ts->reg_next; ts2; ts2 = ts2->reg_next) {
++                move |= ts2 != keep && !ts2->mem_coherent && ts2->home != reg;
++            }
++            if (other >= 0 ? !cold && live : move) {
++                /* The first one, or the last one has a value that is live. */
++                other = unused_reg(s, avoid);
++                live = false;
++                if (other >= 0) {
++                    tcg_debug_assert(ts->type == TCG_TYPE_I32);
++                    tcg_out_mov(s, TCG_TYPE_I32, other, reg);
++                }
++            }
++            if (other >= 0) {
++                live |= !cold;
++                set_temp_val_shared(s, ts, other, cold);
++                goto again;
++            }
++        }
++        if (late) {
++            late_cc_sync(s);
++        } else {
++            temp_sync(s, ts, avoid | s->reserved_regs, 0, -1);
++        }
++        goto again;
++    }
++}
++
+ /**
+  * tcg_reg_alloc:
+  * @required_regs: Set of registers in which we must allocate.
+@@ -5239,6 +5506,12 @@ static void temp_load(TCGContext *s, TCGTemp *ts, TCGRegSet desired_regs,
+ {
+     TCGReg reg;
+ 
++    if (ts->home && ts->val_type == TEMP_VAL_MEM) {
++        /* Not from DESIRED: the caller has to copy it if it needs that. */
++        home_enter(s, ts);
++        return;
++    }
++
+     switch (ts->val_type) {
+     case TEMP_VAL_REG:
+         return;
+@@ -5398,7 +5671,7 @@ static void tcg_reg_alloc_do_movi(TCGContext *s, TCGTemp *ots,
+     set_temp_val_nonreg(s, ots, TEMP_VAL_CONST);
+     ots->val = val;
+     ots->mem_coherent = 0;
+-    if (NEED_SYNC_ARG(0)) {
++    if (NEED_SYNC_ARG(0) || home_output(ots, IS_DEAD_ARG(0))) {
+         temp_sync(s, ots, s->reserved_regs, preferred_regs, IS_DEAD_ARG(0));
+     } else if (IS_DEAD_ARG(0)) {
+         temp_dead(s, ots);
+@@ -5438,6 +5711,33 @@ static void tcg_reg_alloc_mov(TCGContext *s, const TCGOp *op)
+         return;
+     }
+ 
++    if (ots->home) {
++        /* The new value goes straight home. */
++        if (ts->val_type == TEMP_VAL_MEM && !ts->home && IS_DEAD_ARG(1)) {
++            tcg_debug_assert(ts->mem_allocated);
++            home_free(s, ots->home, NULL, allocated_regs);
++            tcg_out_ld(s, itype, ots->home, ts->mem_base->reg, ts->mem_offset);
++        } else {
++            temp_load(s, ts, tcg_target_available_regs[itype],
++                      allocated_regs, 0);
++            if (ts->reg != ots->home) {
++                home_free(s, ots->home, NULL,
++                          allocated_regs | ((TCGRegSet)1 << ts->reg));
++                tcg_out_mov(s, otype, ots->home, ts->reg);
++            }
++        }
++        if (IS_DEAD_ARG(1)) {
++            temp_dead(s, ts);
++        } else if (IS_COLD_ARG(1)) {
++            temp_cold(s, ts);
++        }
++        home_enter(s, ots);
++        if (IS_DEAD_ARG(0)) {
++            temp_dead(s, ots);
++        }
++        return;
++    }
++
+     /* If the source value is in memory we're going to be forced
+        to have it in a register in order to perform the copy.  Copy
+        the SOURCE value into its own register first, that way we
+@@ -5466,7 +5766,15 @@ static void tcg_reg_alloc_mov(TCGContext *s, const TCGOp *op)
+         return;
+     }
+ 
+-    if (IS_COLD_ARG(1) || (IS_DEAD_ARG(1) && ts->kind != TEMP_FIXED)) {
++    if (is_home_reg(s, ireg)) {
++        /* It can stay there. If that changes, home_free() makes a copy. */
++        if (IS_DEAD_ARG(1)) {
++            temp_dead(s, ts);
++        } else if (IS_COLD_ARG(1)) {
++            temp_cold(s, ts);
++        }
++        set_temp_val_shared(s, ots, ireg, IS_COLD_ARG(0));
++    } else if (IS_COLD_ARG(1) || (IS_DEAD_ARG(1) && ts->kind != TEMP_FIXED)) {
+         /*
+          * The mov can be suppressed.  Kill input first, so that it
+          * is unlinked from reg_to_temp, then set the output to the
+@@ -5484,11 +5792,16 @@ static void tcg_reg_alloc_mov(TCGContext *s, const TCGOp *op)
+         set_temp_val_shared(s, ots, ireg, true);
+         oreg = ireg;
+     } else {
+-        if (ots->val_type == TEMP_VAL_REG && reg_is_shared(s, ots)) {
+-            /* Slow paths need the register for another global. */
++        if (ots->val_type == TEMP_VAL_REG &&
++            (reg_is_shared(s, ots) || is_home_reg(s, ots->reg))) {
++            /* Something else may need the register. */
+             temp_dead(s, ots);
+         }
+-        if (ots->val_type == TEMP_VAL_REG) {
++        if (op->home) {
++            /* This is on its way to the global that lives there. */
++            oreg = op->home;
++            home_free(s, oreg, NULL, allocated_regs | ((TCGRegSet)1 << ireg));
++        } else if (ots->val_type == TEMP_VAL_REG) {
+             oreg = ots->reg;
+         } else {
+             /* Make sure to not spill the input register during allocation. */
+@@ -5555,6 +5868,10 @@ static void tcg_reg_alloc_dup(TCGContext *s, const TCGOp *op)
+         return;
+     }
+ 
++    if (its->home) {
++        temp_load(s, its, 0, s->reserved_regs, 0);
++    }
++
+     dup_args_ct = opcode_args_ct(op);
+     dup_out_regs = dup_args_ct[0].regs;
+     dup_in_regs = dup_args_ct[1].regs;
+@@ -5586,7 +5903,7 @@ static void tcg_reg_alloc_dup(TCGContext *s, const TCGOp *op)
+             }
+             /* Try again from memory or a vector input register.  */
+         }
+-        if (!its->mem_coherent) {
++        if (!its->mem_coherent || its->home) {
+             /*
+              * The input register is not synced, and so an extra store
+              * would be required to use memory.  Attempt an integer-vector
+@@ -5647,6 +5964,7 @@ static bool tcg_reg_alloc_addi_mem(TCGContext *s, const TCGOp *op)
+ 
+     if (ts != arg_temp(op->args[1])
+         || ts->kind != TEMP_GLOBAL
++        || ts->home
+         || ts->val_type != TEMP_VAL_MEM
+         || cts->val_type != TEMP_VAL_CONST
+         || !IS_DEAD_ARG(0)
+@@ -5687,7 +6005,9 @@ static unsigned cold_stores(TCGContext *s, TCGColdVal *val)
+     for (int i = 0; i < s->nb_globals; i++) {
+         const TCGTemp *ts = &s->temps[i];
+ 
+-        if (ts->kind == TEMP_GLOBAL && !ts->mem_coherent
++        /* What has a home register is there: see la_global_cold(). */
++        tcg_debug_assert(!ts->home || temp_is_in(ts, ts->home));
++        if (ts->kind == TEMP_GLOBAL && !ts->mem_coherent && !ts->home
+             && ts->val_type == TEMP_VAL_REG) {
+             val[n++] = (TCGColdVal) {
+                 .kind = TCG_COLD_ENV,
+@@ -5718,6 +6038,22 @@ static unsigned cold_stores(TCGContext *s, TCGColdVal *val)
+     return n;
+ }
+ 
++/* The registers that tcg_out_cold_store() reads. */
++static TCGRegSet cold_regs(const TCGColdVal *val, unsigned n)
++{
++    TCGRegSet set = 0;
++
++    for (unsigned i = 0; i < n; i++) {
++        if (val[i].kind != TCG_COLD_CONST) {
++            tcg_regset_set_reg(set, val[i].reg);
++        }
++        if (val[i].kind == TCG_COLD_CC && !(val[i].type & TCG_CC_CONST)) {
++            tcg_regset_set_reg(set, val[i].base);
++        }
++    }
++    return set;
++}
++
+ /* After a call, where is the value of this register? The more the better. */
+ static int cold_source(const TCGTemp *ts)
+ {
+@@ -5820,9 +6156,18 @@ static void tcg_reg_alloc_late_cc(TCGContext *s, const TCGOp *op)
+             o->val_type = TEMP_VAL_CONST;
+             o->val = ts->val;
+         } else {
++            TCGReg reg;
++
+             temp_load(s, ts, tcg_target_available_regs[TCG_TYPE_I32], used, 0);
+-            tcg_regset_set_reg(used, ts->reg);
+-            set_temp_val_shared(s, o, ts->reg, true);
++            reg = ts->reg;
++            if (i && reg == l->operand[0].reg) {
++                /* They share a home, but tcg_out_late_cc() changes one. */
++                reg = tcg_reg_alloc(s, tcg_target_available_regs[TCG_TYPE_I32],
++                                    used, 0, false);
++                tcg_out_mov(s, TCG_TYPE_I32, reg, ts->reg);
++            }
++            tcg_regset_set_reg(used, reg);
++            set_temp_val_shared(s, o, reg, true);
+         }
+     }
+     for (int i = 0; i < ARRAY_SIZE(l->operand); i++) {
+@@ -5845,10 +6190,45 @@ static void tcg_reg_alloc_late_cc(TCGContext *s, const TCGOp *op)
+     }
+ }
+ 
++static bool reg_is_input(const TCGArg *args, const int *const_args,
++                         int first, int n, TCGReg reg)
++{
++    for (int j = first; j < first + n; j++) {
++        if (!const_args[j] && args[j] == reg) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/*
++ * True if an input of @op other than argument @i is in the home register, so
++ * that the output must not be computed there step by step. With @all, count
++ * the same temporary at another argument as well.
++ */
++static bool home_has_other_input(const TCGOp *op, int i, int first, int n,
++                                 bool all)
++{
++    const TCGTemp *ts = arg_temp(op->args[i]);
++
++    for (int j = first; j < first + n; j++) {
++        const TCGTemp *o = arg_temp(op->args[j]);
++
++        if (j != i && (o != ts || all) &&
++            (o->home == op->home || temp_is_in(o, op->home))) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+ {
+     const TCGLifeData arg_life = op->life;
+     const TCGOpDef * const def = &tcg_op_defs[op->opc];
++    const TCGReg home = op->home;
++    /* What the op changes besides its outputs. */
++    TCGRegSet clobber = 0;
+     TCGRegSet i_allocated_regs;
+     TCGRegSet o_allocated_regs;
+     int i, k, nb_iargs, nb_oargs;
+@@ -5946,6 +6326,35 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+ 
+         switch (arg_ct->pair) {
+         case 0: /* not paired */
++            if (home && arg_ct->ialias && arg_ct->alias_index == 0 &&
++                tcg_regset_test_reg(i_required_regs, home) &&
++                !home_has_other_input(op, i, nb_oargs, nb_iargs,
++                                      args_ct[0].newreg)) {
++                /*
++                 * Compute the new value of the global in its home register.
++                 * If the input is there but does not end here, it leaves. Its
++                 * value is still there until the op changes it.
++                 */
++                const bool there = temp_is_in(ts, home);
++
++                home_free(s, home, IS_DEAD_ARG(i) ? ts : NULL,
++                          i_allocated_regs);
++                reg = home;
++                if (there) {
++                    /* Nothing to do. */
++                } else if (ts->val_type == TEMP_VAL_CONST) {
++                    tcg_out_movi(s, ts->type, reg, ts->val);
++                } else if (ts->val_type == TEMP_VAL_MEM && !ts->home &&
++                           ts->mem_allocated && IS_DEAD_ARG(i)) {
++                    tcg_out_ld(s, ts->type, reg, ts->mem_base->reg,
++                               ts->mem_offset);
++                } else {
++                    temp_load(s, ts, tcg_target_available_regs[ts->type],
++                              i_allocated_regs, 0);
++                    copyto_new_reg = true;
++                }
++                break;
++            }
+             if (arg_ct->ialias) {
+                 i_preferred_regs = output_pref(op, arg_ct->alias_index);
+ 
+@@ -5956,6 +6365,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+                  * register and move it.
+                  */
+                 if (temp_readonly(ts) || !input_reg_ends(s, op, i)
++                    || (ts->home && temp_is_in(ts, ts->home))
+                     || args_ct[arg_ct->alias_index].newreg) {
+                     allocate_new_reg = true;
+                 } else if (ts->val_type == TEMP_VAL_REG) {
+@@ -6121,14 +6531,17 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+                 temp_dead(s, arg_temp(op->args[i]));
+             }
+         }
++        clobber = TCG_LATE_ACCESS_CLOBBER;
+         for (i = 0; i < TCG_TARGET_NB_REGS; i++) {
+-            if (tcg_regset_test_reg(TCG_LATE_ACCESS_CLOBBER, i)) {
+-                tcg_reg_free(s, i, i_allocated_regs);
++            if (tcg_regset_test_reg(clobber, i)) {
++                tcg_reg_free(s, i, i_allocated_regs | clobber);
+             }
+         }
+     }
+     if (late_op || late_branch(op)) {
+         nb_store = cold_stores(s, cold);
++        /* No longer in use after this, but home_free() copies before the op. */
++        clobber |= cold_regs(cold, nb_store);
+         for (TCGRegSet last = op->output_pref[1]; last; last &= last - 1) {
+             temp_dead(s, &s->temps[tcg_regset_first(last)]);
+         }
+@@ -6150,6 +6563,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+         addr_dead = (IS_DEAD_ARG(i) || IS_COLD_ARG(i)) &&
+                     !temp_readonly(arg_temp(op->args[i])) &&
+                     !s->reg_to_temp[new_args[i]] &&
++                    !is_home_reg(s, new_args[i]) &&
+                     (nb_iargs == 1 || new_args[i] != new_args[i - 1]);
+     }
+ #endif
+@@ -6166,9 +6580,22 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+             /* Its slow path takes care of everything else. */
+         } else if (def->flags & TCG_OPF_CALL_CLOBBER) {
+             /* XXX: permit generic clobber register list ? */
++            clobber = tcg_target_call_clobber_regs;
++#ifdef TCG_A32_EDGE
++            if (op->opc == INDEX_op_qemu_ld_i32 &&
++                (get_memop(op->args[2]) & MO_A32_BLOCK)) {
++                /* This changes home registers itself. */
++                for (i = 0; i < s->a32.n_homes; i++) {
++                    if (a32_block_list(op->args[2]) >> a32_homes[i].guest & 1) {
++                        tcg_reg_free(s, a32_homes[i].host,
++                                     i_allocated_regs | clobber);
++                    }
++                }
++            }
++#endif
+             for (i = 0; i < TCG_TARGET_NB_REGS; i++) {
+-                if (tcg_regset_test_reg(tcg_target_call_clobber_regs, i)) {
+-                    tcg_reg_free(s, i, i_allocated_regs);
++                if (tcg_regset_test_reg(clobber, i)) {
++                    tcg_reg_free(s, i, i_allocated_regs | clobber);
+                 }
+             }
+         }
+@@ -6192,6 +6619,18 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+             case 0: /* not paired */
+                 if (arg_ct->oalias && !const_args[arg_ct->alias_index]) {
+                     reg = new_args[arg_ct->alias_index];
++                } else if (home && i == 0 &&
++                           tcg_regset_test_reg(arg_ct->regs, home) &&
++                           !(arg_ct->newreg &&
++                             reg_is_input(new_args, const_args, nb_oargs,
++                                          nb_iargs, home))) {
++                    reg = home;
++                    if (temp_is_in(ts, home)) {
++                        /* Its older value ends here. */
++                        temp_dead(s, ts);
++                    }
++                    home_free(s, home, NULL,
++                              i_allocated_regs | o_allocated_regs | clobber);
+                 } else if (arg_ct->newreg) {
+                     reg = tcg_reg_alloc(s, arg_ct->regs,
+                                         i_allocated_regs | o_allocated_regs,
+@@ -6312,7 +6751,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+         /* ENV should not be modified.  */
+         tcg_debug_assert(!temp_readonly(ts));
+ 
+-        if (NEED_SYNC_ARG(i)) {
++        if (NEED_SYNC_ARG(i) || home_output(ts, IS_DEAD_ARG(i))) {
+             temp_sync(s, ts, o_allocated_regs, 0, IS_DEAD_ARG(i));
+         } else if (IS_DEAD_ARG(i)) {
+             temp_dead(s, ts);
+@@ -6410,6 +6849,9 @@ static bool tcg_reg_alloc_dup2(TCGContext *s, const TCGOp *op)
+ static void load_arg_reg(TCGContext *s, TCGReg reg, TCGTemp *ts,
+                          TCGRegSet allocated_regs)
+ {
++    if (ts->home && ts->val_type == TEMP_VAL_MEM) {
++        temp_load(s, ts, 0, allocated_regs, 0);
++    }
+     if (ts->val_type == TEMP_VAL_REG) {
+         if (ts->reg != reg) {
+             tcg_reg_free(s, reg, allocated_regs);
+@@ -6521,9 +6963,17 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
+     }
+ 
+     /* Clobber call registers.  */
++    if (!(info->flags & (TCG_CALL_NO_READ_GLOBALS |
++                         TCG_CALL_NO_WRITE_GLOBALS))) {
++        /* The home registers are loaded again after the call. */
++        for (i = 0; i < s->a32.n_homes; i++) {
++            tcg_reg_free(s, s->temps[s->a32.home_temp[i]].home,
++                         allocated_regs | tcg_target_call_clobber_regs);
++        }
++    }
+     for (i = 0; i < TCG_TARGET_NB_REGS; i++) {
+         if (tcg_regset_test_reg(tcg_target_call_clobber_regs, i)) {
+-            tcg_reg_free(s, i, allocated_regs);
++            tcg_reg_free(s, i, allocated_regs | tcg_target_call_clobber_regs);
+         }
+     }
+ 
+@@ -6552,7 +7002,21 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
+         load_arg_ref(s, 0, ts->mem_base->reg, ts->mem_offset, &allocated_regs);
+     }
+ 
++#ifdef TCG_A32_EDGE
++    /* The shared code for branches does this itself, but rarely. */
++    if (!(info->flags & TCG_CALL_NO_READ_GLOBALS) &&
++        !(s->a32.entry && tcg_call_func(op) == s->a32.helper) &&
++        !(s->a32.jump_entry && tcg_call_func(op) == s->a32.jump)) {
++        tcg_out_a32_homes(s, true);
++    }
++#endif
+     tcg_out_call(s, tcg_call_func(op), info);
++#ifdef TCG_A32_EDGE
++    if (!(info->flags & (TCG_CALL_NO_READ_GLOBALS |
++                         TCG_CALL_NO_WRITE_GLOBALS))) {
++        tcg_out_a32_homes(s, false);
++    }
++#endif
+ 
+     /* Assign output registers and emit moves if needed.  */
+     switch (info->out_kind) {
+@@ -6599,7 +7063,7 @@ static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
+     /* Flush or discard output registers as needed. */
+     for (i = 0; i < nb_oargs; i++) {
+         TCGTemp *ts = arg_temp(op->args[i]);
+-        if (NEED_SYNC_ARG(i)) {
++        if (NEED_SYNC_ARG(i) || home_output(ts, IS_DEAD_ARG(i))) {
+             temp_sync(s, ts, s->reserved_regs, 0, IS_DEAD_ARG(i));
+         } else if (IS_DEAD_ARG(i)) {
+             temp_dead(s, ts);

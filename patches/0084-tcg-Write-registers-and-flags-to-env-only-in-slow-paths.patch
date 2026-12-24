@@ -1,0 +1,1460 @@
+tcg: write registers and flags to env only in slow paths
+
+Every guest access to memory can raise an exception or reach a device.
+So translated code stored all registers and flags that it had changed in
+env before each access. That is rarely needed, but it was done every
+time.
+
+Leave these values in host registers, and store them in the slow path of
+the access. That also reloads the host registers that its call changes,
+so values can stay in all general registers but two during an access. A
+conditional branch out of a block stores what is missing on its way out.
+
+If only such a path needs the flags of an addition or subtraction, it
+computes them as well. The code before it just keeps the operands, or
+the result and one operand, where they are.
+
+For this, several temps with the same value can now share a register.
+Accesses that transfer a list of registers at once, such as LDM, still
+store everything first, because they use env themselves.
+
+This only applies to qemu-system-arm, on x86-64 Linux hosts and in builds
+without plugins. For all other guests, only one thing changes: if several
+globals have the same value, the optimizer may take another one of them.
+---
+--- a/include/tcg/tcg-opc.h
++++ b/include/tcg/tcg-opc.h
+@@ -92,6 +92,12 @@ DEF(bit_i32, 1, 1, 1, 0)
+ DEF(add_cvm_i32, 1, 2, 2, 0)
+ DEF(sub_cvm_i32, 1, 2, 2, 0)
+ DEF(bitm_i32, 0, 1, 2, 0)
++/*
++ * What liveness makes of add_cv and sub_cv if only slow paths and side exits
++ * need the flags: X, B, TCG_CC_*, and the indexes of the globals for N, Z, C
++ * and V, 8 bits each, 0 if unused. This op itself computes nothing.
++ */
++DEF(late_cc_i32, 0, 2, 2, 0)
+ DEF(mulu2_i32, 2, 2, 0, 0)
+ DEF(muls2_i32, 2, 2, 0, 0)
+ DEF(muluh_i32, 1, 2, 0, 0)
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -105,11 +105,51 @@ struct TCGLabelUse {
+     TCGOp *op;
+ };
+ 
++/*
++ * A value that only a slow path or a side exit has to move. It belongs at
++ * OFFSET of register BASE. If it has to be put there, it is in REG or the
++ * constant VAL. If REG needs it again after a call, it comes from there,
++ * from the constant, or from the stack, where it was saved before the call.
++ *
++ * TCG_COLD_CC stands for the condition flags of an addition or subtraction
++ * that nobody has computed yet: N, Z, C and V go to CC_OFFSET[], unless that
++ * is 0. The first operand is in REG, or with TCG_CC_RESULT the result. The
++ * second one is in BASE or, with TCG_CC_CONST, VAL.
++ */
++typedef struct TCGColdVal {
++    int64_t val;
++    union {
++        intptr_t offset;
++        uint16_t cc_offset[4];
++    };
++    enum {
++        TCG_COLD_ENV, TCG_COLD_CONST, TCG_COLD_STACK, TCG_COLD_CC
++    } kind : 8;
++    uint8_t reg, base, type;
++} TCGColdVal;
++
++/* In TYPE, with TCG_COLD_CC */
++#define TCG_CC_SUB     1
++#define TCG_CC_RESULT  2
++#define TCG_CC_CONST   4
++
++/* First the values to put into env, then those that a call would clobber. */
++typedef struct TCGCold {
++    unsigned nb_store, nb_live;
++    TCGColdVal val[];
++} TCGCold;
++
+ typedef struct TCGLabel TCGLabel;
+ struct TCGLabel {
+     bool present;
+     bool has_value;
+     uint16_t id;
++    /*
++     * The start of a side exit: only one conditional branch leads here, and
++     * nothing falls through. What is not in env yet is stored here.
++     */
++    bool side_exit;
++    TCGCold *cold;
+     union {
+         uintptr_t value;
+         const tcg_insn_unit *value_ptr;
+@@ -283,9 +323,15 @@ typedef struct TCGTemp {
+     unsigned int mem_allocated:1;
+     unsigned int temp_allocated:1;
+     unsigned int temp_subindex:2;
++    /* Only slow paths and side exits need this value in its register. */
++    unsigned int cold:1;
++    /* This condition flag is one of those in TCGLateCC. */
++    unsigned int late:1;
+ 
+     int64_t val;
+     struct TCGTemp *mem_base;
++    /* The next temp that has the same register: see reg_to_temp[]. */
++    struct TCGTemp *reg_next;
+     intptr_t mem_offset;
+     const char *name;
+ 
+@@ -296,6 +342,18 @@ typedef struct TCGTemp {
+     void *state_ptr;
+ } TCGTemp;
+ 
++/*
++ * Condition flags that only slow paths and side exits need and that nobody
++ * has computed yet, as in TCG_COLD_CC. The operands are no real temps: they
++ * only keep their registers from being used for something else.
++ */
++typedef struct TCGLateCC {
++    TCGTemp operand[2];
++    TCGTemp *flag[4];       /* N, Z, C, V, or NULL: not needed any more */
++    unsigned nb_flags;
++    unsigned type;          /* TCG_CC_* */
++} TCGLateCC;
++
+ typedef struct TCGContext TCGContext;
+ 
+ typedef struct TCGTempSet {
+@@ -309,6 +367,8 @@ typedef struct TCGTempSet {
+  */
+ #define DEAD_ARG  (1 << 4)
+ #define SYNC_ARG  (1 << 0)
++/* Not for calls: after the op, only slow paths and side exits need it. */
++#define COLD_ARG  (1 << 16)
+ typedef uint32_t TCGLifeData;
+ 
+ struct TCGOp {
+@@ -394,6 +454,11 @@ struct TCGContext {
+         int pc;
+         /* Nothing needs the address of this access after it. */
+         bool addr_dead;
++        /* Slow paths and side exits store guest registers themselves. */
++        bool late_store;
++        /* What the slow path of the next access stores and restores. */
++        TCGCold *cold;
++        TCGLateCC late_cc;
+         /* As jmp_reset_offset[] and jmp_insn_offset[], for side jumps. */
+         uint16_t side_reset[TCG_SIDE_JUMPS], side_insn[TCG_SIDE_JUMPS];
+     } a32;
+@@ -473,8 +538,11 @@ struct TCGContext {
+      */
+     TCGOp *emit_before_op;
+ 
+-    /* Tells which temporary holds a given register.
+-       It does not take into account fixed registers */
++    /*
++     * Tells which temporary holds a given register.
++     * It does not take into account fixed registers.
++     * If several do, all behind the first one are cold.
++     */
+     TCGTemp *reg_to_temp[TCG_TARGET_NB_REGS];
+ 
+     uint16_t gen_insn_end_off[TCG_MAX_INSNS];
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -2824,6 +2824,7 @@ static TCGLabel *new_side_exit(DisasContext *s, target_long diff)
+     DisasSideExit *e = &s->side_exits[s->nb_side_exits++];
+ 
+     e->label = gen_disas_label(s);
++    e->label.label->side_exit = true;
+     e->pc_curr = s->pc_curr;
+     e->diff = diff;
+     return e->label.label;
+--- a/tcg/i386/tcg-target-con-set.h
++++ b/tcg/i386/tcg-target-con-set.h
+@@ -20,6 +20,7 @@ C_O0_I2(L, L)
+ C_O0_I2(qi, r)
+ C_O0_I2(re, r)
+ C_O0_I2(ri, r)
++C_O0_I2(r, re)
+ C_O0_I2(r, reT)
+ C_O0_I2(s, L)
+ C_O0_I2(x, r)
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -176,6 +176,9 @@ static TCGReg tcg_target_call_oarg_reg(TCGCallReturnKind kind, int slot)
+ # define ALL_VECTOR_REGS       0x00ff0000u
+ # define ALL_BYTEL_REGS        0x0000000fu
+ #endif
++/* What a guest access changes if its slow path saves everything else. */
++#define TCG_LATE_ACCESS_CLOBBER  (SOFTMMU_RESERVE_REGS | ALL_VECTOR_REGS)
++
+ #define SOFTMMU_RESERVE_REGS \
+     (tcg_use_softmmu ? (1 << TCG_REG_L0) | (1 << TCG_REG_L1) : 0)
+ 
+@@ -1548,6 +1551,99 @@ static void tcg_out_setcc_env(TCGContext *s, int jcc, intptr_t ofs)
+     tcg_out_modrm_offset(s, (OPC_SETCC & ~P_REXB_RM) | jcc, 0, TCG_AREG0, ofs);
+ }
+ 
++/*
++ * Compute condition flags and put them into env: those of X + B or X - B, or
++ * with TCG_CC_RESULT those of the addition or subtraction of B that gave X.
++ * C and V of the latter come from the inverse operation, which has a carry or
++ * an overflow exactly if the original one had. Registers keep their values.
++ */
++static void tcg_out_late_cc(TCGContext *s, const TCGColdVal *v)
++{
++    const bool sub = v->type & TCG_CC_SUB;
++    const bool result = v->type & TCG_CC_RESULT;
++    int op = sub == result ? ARITH_ADD : ARITH_SUB;
++
++    for (int pass = 0; pass < 2; pass++) {
++        if (v->type & TCG_CC_CONST) {
++            tgen_arithi(s, op, v->reg, v->val, 1);
++        } else {
++            tgen_arithr(s, op, v->reg, v->base);
++        }
++        if (pass == 0) {
++            if (v->cc_offset[2]) {
++                tcg_out_setcc_env(s, sub ? JCC_JAE : JCC_JB, v->cc_offset[2]);
++            }
++            if (v->cc_offset[3]) {
++                tcg_out_setcc_env(s, JCC_JO, v->cc_offset[3]);
++            }
++            for (int i = 0; i < 2; i++) {
++                if (v->cc_offset[i]) {
++                    tcg_out_st(s, TCG_TYPE_I32, v->reg, TCG_AREG0,
++                               v->cc_offset[i]);
++                }
++            }
++            op ^= ARITH_ADD ^ ARITH_SUB;
++        }
++    }
++}
++
++/*
++ * Put the globals into env that the code up to here has left in registers.
++ * This only changes TCG_REG_L0, once nothing needs it any more.
++ */
++static void tcg_out_cold_store(TCGContext *s, const TCGCold *cold)
++{
++    const unsigned n = cold ? cold->nb_store : 0;
++
++    for (unsigned i = 0; i < n; i++) {
++        const TCGColdVal *v = &cold->val[i];
++
++        switch (v->kind) {
++        case TCG_COLD_ENV:
++            tcg_out_st(s, v->type, v->reg, v->base, v->offset);
++            break;
++        case TCG_COLD_CC:
++            tcg_out_late_cc(s, v);
++            break;
++        case TCG_COLD_CONST:
++            if (!tcg_out_sti(s, v->type, v->val, v->base, v->offset)) {
++                tcg_out_movi(s, v->type, TCG_REG_L0, v->val);
++                tcg_out_st(s, v->type, TCG_REG_L0, v->base, v->offset);
++            }
++            break;
++        default:
++            g_assert_not_reached();
++        }
++    }
++}
++
++/* Before a call in a slow path. Its arguments are all in registers. */
++static void tcg_out_cold_save(TCGContext *s, const TCGCold *cold)
++{
++    tcg_out_cold_store(s, cold);
++    for (unsigned i = 0; cold && i < cold->nb_live; i++) {
++        const TCGColdVal *v = &cold->val[cold->nb_store + i];
++
++        if (v->kind == TCG_COLD_STACK) {
++            tcg_out_st(s, v->type, v->reg, v->base, v->offset);
++        }
++    }
++}
++
++/* After the call, when its result has been moved to where it belongs. */
++static void tcg_out_cold_restore(TCGContext *s, const TCGCold *cold)
++{
++    for (unsigned i = 0; cold && i < cold->nb_live; i++) {
++        const TCGColdVal *v = &cold->val[cold->nb_store + i];
++
++        if (v->kind == TCG_COLD_CONST) {
++            tcg_out_movi(s, v->type, v->reg, v->val);
++        } else {
++            tcg_out_ld(s, v->type, v->reg, v->base, v->offset);
++        }
++    }
++}
++
+ static void tcg_out_addi(TCGContext *s, int reg, tcg_target_long val)
+ {
+     if (val != 0) {
+@@ -2349,10 +2445,12 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+     tcg_out_a32_flat_cold(s, l);
+ #endif
+     tcg_out_qemu_ldst_words(s, l);
++    tcg_out_cold_save(s, l->cold);
+     tcg_out_a32_can_do_io(s, l, false);
+     tcg_out_ld_helper_args(s, l, &ldst_helper_param);
+     tcg_out_branch(s, 1, qemu_ld_helpers[opc & MO_SIZE]);
+     tcg_out_ld_helper_ret(s, l, false, &ldst_helper_param);
++    tcg_out_cold_restore(s, l->cold);
+     tcg_out_a32_can_do_io(s, l, true);
+ 
+     tcg_out_jmp(s, l->raddr);
+@@ -2377,9 +2475,11 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+     tcg_out_a32_flat_cold(s, l);
+ #endif
+     tcg_out_qemu_ldst_words(s, l);
++    tcg_out_cold_save(s, l->cold);
+     tcg_out_a32_can_do_io(s, l, false);
+     tcg_out_st_helper_args(s, l, &ldst_helper_param);
+     tcg_out_branch(s, 1, qemu_st_helpers[opc & MO_SIZE]);
++    tcg_out_cold_restore(s, l->cold);
+     tcg_out_a32_can_do_io(s, l, true);
+ 
+     tcg_out_jmp(s, l->raddr);
+@@ -4318,6 +4418,8 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
+         return C_O1_I1(q, r);
+     case INDEX_op_bitm_i32:
+         return C_O0_I1(r);
++    case INDEX_op_late_cc_i32:
++        return C_O0_I2(r, re);
+ 
+     case INDEX_op_ctz_i32:
+     case INDEX_op_ctz_i64:
+--- a/tcg/optimize.c
++++ b/tcg/optimize.c
+@@ -206,7 +206,15 @@ static TCGTemp *find_better_copy(TCGTemp *ts)
+ 
+     ret = ts;
+     for (i = ts_info(ts)->next_copy; i != ts; i = ts_info(i)->next_copy) {
+-        ret = cmp_better_copy(ret, i);
++        if (ret->kind == TEMP_GLOBAL && i->kind == TEMP_GLOBAL) {
++            /*
++             * Prefer guest registers, which come first, to condition flags.
++             * Often, nothing but a slow path or a side exit needs the latter.
++             */
++            ret = MIN(ret, i);
++        } else {
++            ret = cmp_better_copy(ret, i);
++        }
+     }
+     return ret;
+ }
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -122,6 +122,7 @@ struct TCGLabelQemuLdst {
+     TCGReg addr_reg;        /* reg index for guest virtual addr */
+     TCGReg datalo_reg;      /* reg index for low word to be loaded or stored */
+     TCGReg datahi_reg;      /* reg index for high word to be loaded or stored */
++    const TCGCold *cold;    /* to store, save and restore around the call */
+     /* With word_pair, the TLB entry is at tlb_base + tlb_index + tlb_ofs. */
+     TCGReg tlb_base;
+     int tlb_index;          /* -1 for none */
+@@ -682,6 +683,7 @@ static TCGLabelQemuLdst *new_ldst_label(TCGContext *s)
+     TCGLabelQemuLdst *l = tcg_malloc(sizeof(*l));
+ 
+     memset(l, 0, sizeof(*l));
++    l->cold = s->a32.cold;
+     QSIMPLEQ_INSERT_TAIL(&s->ldst_labels, l, next);
+ 
+     return l;
+@@ -2286,6 +2288,7 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
+     case INDEX_op_add_cvm_i32:
+     case INDEX_op_sub_cvm_i32:
+     case INDEX_op_bitm_i32:
++    case INDEX_op_late_cc_i32:
+         return TCG_TARGET_HAS_flags_i32;
+     case INDEX_op_mulu2_i32:
+         return TCG_TARGET_HAS_mulu2_i32;
+@@ -2696,9 +2699,13 @@ static void tcg_reg_alloc_start(TCGContext *s)
+             g_assert_not_reached();
+         }
+         ts->val_type = val;
++        ts->cold = 0;
++        ts->late = 0;
++        ts->reg_next = NULL;
+     }
+ 
+     memset(s->reg_to_temp, 0, sizeof(s->reg_to_temp));
++    memset(&s->a32.late_cc, 0, sizeof(s->a32.late_cc));
+ }
+ 
+ static char *tcg_get_arg_str_ptr(TCGContext *s, char *buf, int buf_size,
+@@ -3716,9 +3723,60 @@ reachable_code_pass(TCGContext *s)
+ 
+ #define TS_DEAD  1
+ #define TS_MEM   2
++/* A global that only slow paths and side exits need before it changes. */
++#define TS_COLD  4
+ 
+ #define IS_DEAD_ARG(n)   (arg_life & (DEAD_ARG << (n)))
+ #define NEED_SYNC_ARG(n) (arg_life & (SYNC_ARG << (n)))
++#define IS_COLD_ARG(n)   (arg_life & (COLD_ARG << (n)))
++
++#ifndef TCG_LATE_ACCESS_CLOBBER
++# define TCG_LATE_ACCESS_CLOBBER  tcg_target_call_clobber_regs
++#endif
++
++/*
++ * True if the slow path of this access puts the globals into env itself and
++ * keeps what is in registers. The forms for a block of registers do not.
++ */
++static bool late_access(const TCGContext *s, const TCGOp *op)
++{
++#ifdef TCG_A32_LATE_IO
++    switch (op->opc) {
++    case INDEX_op_qemu_ld_i32:
++    case INDEX_op_qemu_st_i32:
++    case INDEX_op_qemu_ld_i64:
++    case INDEX_op_qemu_st_i64:
++        return s->a32.late_store && !(get_memop(op->args[2]) & MO_A32_BLOCK);
++    default:
++        break;
++    }
++#endif
++    return false;
++}
++
++/* True if the code that this branch leads to puts the globals into env. */
++static bool late_branch(const TCGOp *op)
++{
++    return op->opc == INDEX_op_brcond_i32 && arg_label(op->args[3])->side_exit;
++}
++
++/* True if execution does not go on behind this op. */
++static bool op_ends_flow(const TCGOp *op)
++{
++    switch (op->opc) {
++    case INDEX_op_goto_tb:
++        /* A plain goto_tb falls through while it is unlinked. */
++        return op->args[0] > TB_EXIT_IDXMAX;
++    case INDEX_op_br:
++    case INDEX_op_exit_tb:
++    case INDEX_op_goto_ptr:
++        return true;
++    case INDEX_op_call:
++        return tcg_call_flags((TCGOp *)op) & TCG_CALL_NO_RETURN;
++    default:
++        return false;
++    }
++}
+ 
+ /* For liveness_pass_1, the register preferences for a given temp.  */
+ static inline TCGRegSet *la_temp_pref(TCGTemp *ts)
+@@ -3786,6 +3844,11 @@ static void la_global_sync(TCGContext *s, int ng)
+ 
+     for (i = 0; i < ng; ++i) {
+         int state = s->temps[i].state;
++
++        if (state & TS_COLD) {
++            /* It will be in memory for the slow paths, too. */
++            state = TS_DEAD;
++        }
+         s->temps[i].state = state | TS_MEM;
+         if (state == TS_DEAD) {
+             /* If the global was previously dead, reset prefs.  */
+@@ -3795,14 +3858,28 @@ static void la_global_sync(TCGContext *s, int ng)
+ }
+ 
+ /*
+- * liveness analysis: conditional branch: all temps are dead unless
+- * explicitly live-across-conditional-branch, globals and local temps
+- * should be synced.
++ * liveness analysis: a slow path or a side exit that stores the globals:
++ * those that were dead are needed up to here. Return their indexes.
+  */
+-static void la_bb_sync(TCGContext *s, int ng, int nt)
++static TCGRegSet la_global_cold(TCGContext *s, int ng)
+ {
+-    la_global_sync(s, ng);
++    TCGRegSet last = 0;
++
++    for (int i = 0; i < ng; ++i) {
++        TCGTemp *ts = &s->temps[i];
++
++        if (ts->state == TS_DEAD && ts->kind == TEMP_GLOBAL) {
++            ts->state = TS_COLD;
++            la_reset_pref(ts);
++            tcg_regset_set_reg(last, i);
++        }
++    }
++    return last;
++}
+ 
++/* liveness analysis: conditional branch: local temps should be synced. */
++static void la_temp_sync(TCGContext *s, int ng, int nt)
++{
+     for (int i = ng; i < nt; ++i) {
+         TCGTemp *ts = &s->temps[i];
+         int state;
+@@ -3825,6 +3902,17 @@ static void la_bb_sync(TCGContext *s, int ng, int nt)
+     }
+ }
+ 
++/*
++ * liveness analysis: conditional branch: all temps are dead unless
++ * explicitly live-across-conditional-branch, globals and local temps
++ * should be synced.
++ */
++static void la_bb_sync(TCGContext *s, int ng, int nt)
++{
++    la_global_sync(s, ng);
++    la_temp_sync(s, ng, nt);
++}
++
+ /* liveness analysis: sync globals back to memory and kill.  */
+ static void la_global_kill(TCGContext *s, int ng)
+ {
+@@ -3837,9 +3925,9 @@ static void la_global_kill(TCGContext *s, int ng)
+ }
+ 
+ /* liveness analysis: note live globals crossing calls.  */
+-static void la_cross_call(TCGContext *s, int nt)
++static void la_cross_call(TCGContext *s, int nt, TCGRegSet clobber)
+ {
+-    TCGRegSet mask = ~tcg_target_call_clobber_regs;
++    TCGRegSet mask = ~clobber;
+     int i;
+ 
+     for (i = 0; i < nt; i++) {
+@@ -3940,6 +4028,7 @@ static bool la_flag_only_in_env(const TCGOp *op, const TCGTemp *ts,
+         }
+     }
+     return ts->state == TS_DEAD
++           || ts->state == TS_COLD
+            || (ts->state == (TS_DEAD | TS_MEM)
+                && ts->kind == TEMP_GLOBAL && !ts->indirect_reg);
+ }
+@@ -3950,7 +4039,7 @@ static bool la_flag_only_in_env(const TCGOp *op, const TCGTemp *ts,
+  */
+ static TCGArg la_flag_to_env(TCGContext *s, TCGOp *op, TCGTemp *ts)
+ {
+-    TCGArg ofs = ts->state & TS_MEM ? ts->mem_offset : 0;
++    TCGArg ofs = ts->state & (TS_MEM | TS_COLD) ? ts->mem_offset : 0;
+     TCGOp *discard = tcg_op_insert_before(s, op, INDEX_op_discard, 1);
+ 
+     discard->args[0] = temp_arg(ts);
+@@ -3959,6 +4048,44 @@ static TCGArg la_flag_to_env(TCGContext *s, TCGOp *op, TCGTemp *ts)
+     return ofs;
+ }
+ 
++/*
++ * An op computes these flags (N, Z, C and V, NULL if it does not) from X and
++ * B. If only slow paths and side exits need them, they can do that, too: the
++ * older values end here, and the result tells late_cc which flags are needed.
++ * Otherwise return 0.
++ */
++static TCGArg la_flags_late(TCGContext *s, TCGTemp **flag,
++                            const TCGTemp *x, const TCGTemp *b)
++{
++    TCGArg ret = 0;
++
++    if (!s->a32.late_store || x == b || x->kind == TEMP_CONST) {
++        return 0;
++    }
++    for (int i = 0; i < 4; i++) {
++        TCGTemp *ts = flag[i];
++
++        if (!ts) {
++            continue;
++        }
++        if (ts == x || ts == b
++            || (ts->state != TS_DEAD && ts->state != TS_COLD)) {
++            return 0;
++        }
++        if (ts->state == TS_COLD) {
++            tcg_debug_assert(ts->mem_offset == (uint16_t)ts->mem_offset);
++            ret |= (TCGArg)temp_idx(ts) << (i * 8);
++        }
++    }
++    for (int i = 0; ret && i < 4; i++) {
++        if (flag[i]) {
++            flag[i]->state = TS_DEAD;
++            la_reset_pref(flag[i]);
++        }
++    }
++    return ret;
++}
++
+ /* Liveness analysis : update the opc_arg_life array to tell if a
+    given input arguments is dead. Instructions updating dead
+    temporaries are removed. */
+@@ -3984,6 +4111,7 @@ liveness_pass_1(TCGContext *s)
+         TCGOpcode opc_new, opc_new2;
+         bool have_opc_new2;
+         TCGLifeData arg_life = 0;
++        TCGArg late_flags;
+         TCGTemp *ts;
+         TCGOpcode opc = op->opc;
+         const TCGOpDef *def = &tcg_op_defs[opc];
+@@ -4013,10 +4141,10 @@ liveness_pass_1(TCGContext *s)
+                 /* Output args are dead.  */
+                 for (i = 0; i < nb_oargs; i++) {
+                     ts = arg_temp(op->args[i]);
+-                    if (ts->state & TS_DEAD) {
++                    if (ts->state & (TS_DEAD | TS_COLD)) {
+                         arg_life |= DEAD_ARG << i;
+                     }
+-                    if (ts->state & TS_MEM) {
++                    if (ts->state & (TS_MEM | TS_COLD)) {
+                         arg_life |= SYNC_ARG << i;
+                     }
+                     ts->state = TS_DEAD;
+@@ -4042,7 +4170,7 @@ liveness_pass_1(TCGContext *s)
+                 }
+ 
+                 /* For all live registers, remove call-clobbered prefs.  */
+-                la_cross_call(s, nb_temps);
++                la_cross_call(s, nb_temps, tcg_target_call_clobber_regs);
+ 
+                 /*
+                  * Input arguments are live for preceding opcodes.
+@@ -4058,7 +4186,7 @@ liveness_pass_1(TCGContext *s)
+                     const TCGCallArgumentLoc *loc = &info->in[i];
+                     ts = arg_temp(op->args[nb_oargs + i]);
+ 
+-                    if (ts->state & TS_DEAD) {
++                    if (ts->state & (TS_DEAD | TS_COLD)) {
+                         switch (loc->kind) {
+                         case TCG_CALL_ARG_NORMAL:
+                         case TCG_CALL_ARG_EXTEND_U:
+@@ -4073,7 +4201,7 @@ liveness_pass_1(TCGContext *s)
+                                 tcg_target_available_regs[ts->type];
+                             break;
+                         }
+-                        ts->state &= ~TS_DEAD;
++                        ts->state &= ~(TS_DEAD | TS_COLD);
+                     }
+                 }
+ 
+@@ -4103,6 +4231,18 @@ liveness_pass_1(TCGContext *s)
+             break;
+         case INDEX_op_insn_start:
+             break;
++        case INDEX_op_set_label:
++            {
++                TCGLabel *l = arg_label(op->args[0]);
++                TCGLabelUse *use = QSIMPLEQ_FIRST(&l->branches);
++
++                l->side_exit = l->side_exit && s->a32.late_store
++                               && use && !QSIMPLEQ_NEXT(use, next)
++                               && op_ends_flow(op_prev);
++            }
++            nb_iargs = 0;
++            nb_oargs = 0;
++            goto do_not_remove;
+         case INDEX_op_discard:
+             /* mark the temporary as dead */
+             ts = arg_temp(op->args[0]);
+@@ -4201,6 +4341,37 @@ liveness_pass_1(TCGContext *s)
+             {
+                 TCGTemp *cts = arg_temp(op->args[1]);
+                 TCGTemp *vts = arg_temp(op->args[2]);
++                TCGTemp *flag[4] = { arg_temp(op->args[0]), NULL, cts, vts };
++
++                late_flags = la_flags_late(s, flag, arg_temp(op->args[3]),
++                                           arg_temp(op->args[4]));
++                if (late_flags) {
++                    goto do_late_cc;
++                }
++                flag[0] = NULL;
++                late_flags = la_flags_late(s, flag, arg_temp(op->args[0]),
++                                           arg_temp(op->args[4]));
++                if (late_flags) {
++                    /* Something needs the result, but nothing C or V. */
++                    TCGOp *cc = tcg_op_insert_after(s, op,
++                                                    INDEX_op_late_cc_i32, 4);
++
++                    cc->args[0] = op->args[0];
++                    cc->args[1] = op->args[4];
++                    cc->args[2] = TCG_CC_RESULT
++                                  | (opc == INDEX_op_sub_cv_i32 ? TCG_CC_SUB
++                                                                : 0);
++                    cc->args[3] = late_flags;
++                    op->opc = opc_new;
++                    op->args[1] = op->args[3];
++                    op->args[2] = op->args[4];
++                    op_prev = op;
++                    op = cc;
++                    opc = INDEX_op_late_cc_i32;
++                    def = &tcg_op_defs[opc];
++                    nb_oargs = 0;
++                    goto do_not_remove;
++                }
+ 
+                 if (cts->state == TS_DEAD && vts->state == TS_DEAD) {
+                     if (arg_temp(op->args[0])->state == TS_DEAD) {
+@@ -4244,6 +4415,39 @@ liveness_pass_1(TCGContext *s)
+             }
+             goto do_not_remove;
+ 
++        do_late_cc:
++            op->args[0] = op->args[3];
++            op->args[1] = op->args[4];
++            op->args[2] = op->opc == INDEX_op_sub_cv_i32 ? TCG_CC_SUB : 0;
++            op->args[3] = late_flags;
++            op->opc = opc = INDEX_op_late_cc_i32;
++            def = &tcg_op_defs[opc];
++            nb_iargs = 2;
++            nb_oargs = 0;
++            goto do_not_remove;
++
++        case INDEX_op_mov_i32:
++            /* This may be the copy of N for Z after add_cv or sub_cv. */
++            if (op_prev
++                && (op_prev->opc == INDEX_op_add_cv_i32
++                    || op_prev->opc == INDEX_op_sub_cv_i32)
++                && op->args[1] == op_prev->args[0]) {
++                TCGTemp *flag[4] = {
++                    arg_temp(op_prev->args[0]), arg_temp(op->args[0]),
++                    arg_temp(op_prev->args[1]), arg_temp(op_prev->args[2]),
++                };
++
++                late_flags = la_flags_late(s, flag, arg_temp(op_prev->args[3]),
++                                           arg_temp(op_prev->args[4]));
++                if (late_flags) {
++                    tcg_op_remove(s, op);
++                    op = op_prev;
++                    op_prev = QTAILQ_PREV(op, link);
++                    goto do_late_cc;
++                }
++            }
++            /* fall through */
++
+         default:
+             /* XXX: optimize by hardcoding common cases (e.g. triadic ops) */
+             nb_iargs = def->nb_iargs;
+@@ -4282,6 +4486,9 @@ liveness_pass_1(TCGContext *s)
+                 if (ts->state & TS_MEM) {
+                     arg_life |= SYNC_ARG << i;
+                 }
++                if (ts->state & TS_COLD) {
++                    arg_life |= COLD_ARG << i;
++                }
+                 ts->state = TS_DEAD;
+                 la_reset_pref(ts);
+             }
+@@ -4289,14 +4496,18 @@ liveness_pass_1(TCGContext *s)
+             /* If end of basic block, update.  */
+             if (def->flags & TCG_OPF_BB_EXIT) {
+                 la_func_end(s, nb_globals, nb_temps);
++            } else if (late_branch(op)) {
++                la_temp_sync(s, nb_globals, nb_temps);
+             } else if (def->flags & TCG_OPF_COND_BRANCH) {
+                 la_bb_sync(s, nb_globals, nb_temps);
+             } else if (def->flags & TCG_OPF_BB_END) {
+                 la_bb_end(s, nb_globals, nb_temps);
++            } else if (late_access(s, op)) {
++                la_cross_call(s, nb_temps, TCG_LATE_ACCESS_CLOBBER);
+             } else if (def->flags & TCG_OPF_SIDE_EFFECTS) {
+                 la_global_sync(s, nb_globals);
+                 if (def->flags & TCG_OPF_CALL_CLOBBER) {
+-                    la_cross_call(s, nb_temps);
++                    la_cross_call(s, nb_temps, tcg_target_call_clobber_regs);
+                 }
+             }
+ 
+@@ -4306,16 +4517,24 @@ liveness_pass_1(TCGContext *s)
+                 if (ts->state & TS_DEAD) {
+                     arg_life |= DEAD_ARG << i;
+                 }
++                if (ts->state & TS_COLD) {
++                    arg_life |= COLD_ARG << i;
++                }
++            }
++
++            /* The same for the globals that this op only stores. */
++            if (late_access(s, op) || late_branch(op)) {
++                op->output_pref[1] = la_global_cold(s, nb_globals);
+             }
+ 
+             /* Input arguments are live for preceding opcodes.  */
+             for (i = nb_oargs; i < nb_oargs + nb_iargs; i++) {
+                 ts = arg_temp(op->args[i]);
+-                if (ts->state & TS_DEAD) {
++                if (ts->state & (TS_DEAD | TS_COLD)) {
+                     /* For operands that were dead, initially allow
+                        all regs for the type.  */
+                     *la_temp_pref(ts) = tcg_target_available_regs[ts->type];
+-                    ts->state &= ~TS_DEAD;
++                    ts->state &= ~(TS_DEAD | TS_COLD);
+                 }
+             }
+ 
+@@ -4618,16 +4837,114 @@ static void temp_allocate_frame(TCGContext *s, TCGTemp *ts)
+     }
+ }
+ 
++/* @ts leaves its register, which other temps may still need. */
++static void reg_unlink(TCGContext *s, TCGTemp *ts)
++{
++    TCGTemp **p = &s->reg_to_temp[ts->reg];
++
++    while (*p != ts) {
++        p = &(*p)->reg_next;
++    }
++    *p = ts->reg_next;
++    ts->reg_next = NULL;
++    ts->cold = 0;
++}
++
++/* Does the register of @ts have the value of other temps, too? */
++static bool reg_is_shared(const TCGContext *s, const TCGTemp *ts)
++{
++    return s->reg_to_temp[ts->reg] != ts || ts->reg_next;
++}
++
++/*
++ * @flag gets another value, or nothing needs it any more. The operands are
++ * needed as long as one of the flags is.
++ */
++static void late_cc_drop(TCGContext *s, TCGTemp *flag)
++{
++    TCGLateCC *l = &s->a32.late_cc;
++
++    for (int i = 0; i < ARRAY_SIZE(l->flag); i++) {
++        if (l->flag[i] == flag) {
++            l->flag[i] = NULL;
++            l->nb_flags--;
++        }
++    }
++    flag->late = 0;
++    if (l->nb_flags) {
++        return;
++    }
++    for (int i = 0; i < ARRAY_SIZE(l->operand); i++) {
++        TCGTemp *ts = &l->operand[i];
++
++        if (ts->val_type == TEMP_VAL_REG) {
++            reg_unlink(s, ts);
++        }
++        ts->val_type = TEMP_VAL_DEAD;
++    }
++}
++
++/* Does a condition flag that nobody has computed yet need this register? */
++static bool late_cc_needs(const TCGContext *s, TCGReg reg)
++{
++    const TCGTemp *ts = s->a32.late_cc.operand;
++
++    return (ts[0].val_type == TEMP_VAL_REG && ts[0].reg == reg)
++           || (ts[1].val_type == TEMP_VAL_REG && ts[1].reg == reg);
++}
++
++static TCGColdVal late_cc_val(const TCGContext *s)
++{
++    const TCGLateCC *l = &s->a32.late_cc;
++    TCGColdVal v = {
++        .kind = TCG_COLD_CC,
++        .type = l->type,
++        .reg = l->operand[0].reg,
++    };
++
++    if (l->operand[1].val_type == TEMP_VAL_CONST) {
++        v.type |= TCG_CC_CONST;
++        v.val = l->operand[1].val;
++    } else {
++        v.base = l->operand[1].reg;
++    }
++    for (int i = 0; i < ARRAY_SIZE(l->flag); i++) {
++        v.cc_offset[i] = l->flag[i] ? l->flag[i]->mem_offset : 0;
++    }
++    return v;
++}
++
++/* Compute the flags now and put them into env. */
++static void late_cc_sync(TCGContext *s)
++{
++#ifdef TCG_A32_LATE_IO
++    TCGLateCC *l = &s->a32.late_cc;
++    TCGColdVal v = late_cc_val(s);
++
++    tcg_out_late_cc(s, &v);
++    for (int i = 0; i < ARRAY_SIZE(l->flag); i++) {
++        if (l->flag[i]) {
++            late_cc_drop(s, l->flag[i]);
++        }
++    }
++#else
++    g_assert_not_reached();
++#endif
++}
++
+ /* Assign @reg to @ts, and update reg_to_temp[]. */
+ static void set_temp_val_reg(TCGContext *s, TCGTemp *ts, TCGReg reg)
+ {
++    if (ts->late) {
++        late_cc_drop(s, ts);
++    }
+     if (ts->val_type == TEMP_VAL_REG) {
+-        TCGReg old = ts->reg;
+-        tcg_debug_assert(s->reg_to_temp[old] == ts);
+-        if (old == reg) {
++        if (ts->reg == reg) {
++            tcg_debug_assert(!reg_is_shared(s, ts));
++            ts->cold = 0;
+             return;
+         }
+-        s->reg_to_temp[old] = NULL;
++        reg_unlink(s, ts);
+     }
+     tcg_debug_assert(s->reg_to_temp[reg] == NULL);
+     s->reg_to_temp[reg] = ts;
+@@ -4635,14 +4952,45 @@ static void set_temp_val_reg(TCGContext *s, TCGTemp *ts, TCGReg reg)
+     ts->reg = reg;
+ }
+ 
++/*
++ * The new value of @ts is in @reg already. If @cold, only slow paths need
++ * it, and it joins the temp that has @reg. Otherwise @ts gets @reg, and
++ * only globals that are cold may still be there.
++ */
++static void set_temp_val_shared(TCGContext *s, TCGTemp *ts, TCGReg reg,
++                                bool cold)
++{
++    TCGTemp **p = &s->reg_to_temp[reg];
++
++    if (ts->late) {
++        late_cc_drop(s, ts);
++    }
++    if (ts->val_type == TEMP_VAL_REG) {
++        reg_unlink(s, ts);
++    }
++    if (*p) {
++        if (cold) {
++            p = &(*p)->reg_next;
++        } else {
++            tcg_debug_assert((*p)->cold);
++        }
++    }
++    ts->reg_next = *p;
++    *p = ts;
++    ts->val_type = TEMP_VAL_REG;
++    ts->reg = reg;
++    ts->cold = cold;
++}
++
+ /* Assign a non-register value type to @ts, and update reg_to_temp[]. */
+ static void set_temp_val_nonreg(TCGContext *s, TCGTemp *ts, TCGTempVal type)
+ {
+     tcg_debug_assert(type != TEMP_VAL_REG);
++    if (ts->late) {
++        late_cc_drop(s, ts);
++    }
+     if (ts->val_type == TEMP_VAL_REG) {
+-        TCGReg reg = ts->reg;
+-        tcg_debug_assert(s->reg_to_temp[reg] == ts);
+-        s->reg_to_temp[reg] = NULL;
++        reg_unlink(s, ts);
+     }
+     ts->val_type = type;
+ }
+@@ -4680,6 +5028,18 @@ static inline void temp_dead(TCGContext *s, TCGTemp *ts)
+     temp_free_or_dead(s, ts, 1);
+ }
+ 
++/* From now on, only slow paths and side exits need this global. */
++static void temp_cold(TCGContext *s, TCGTemp *ts)
++{
++    if (ts->val_type == TEMP_VAL_REG) {
++        if (ts->mem_coherent) {
++            temp_dead(s, ts);
++        } else {
++            ts->cold = 1;
++        }
++    }
++}
++
+ /* Sync a temporary to memory. 'allocated_regs' is used in case a temporary
+    registers needs to be allocated to store a constant.  If 'free_or_dead'
+    is non-zero, subsequently release the temporary; if it is positive, the
+@@ -4727,8 +5087,12 @@ static void temp_sync(TCGContext *s, TCGTemp *ts, TCGRegSet allocated_regs,
+ /* free register 'reg' by spilling the corresponding temporary if necessary */
+ static void tcg_reg_free(TCGContext *s, TCGReg reg, TCGRegSet allocated_regs)
+ {
+-    TCGTemp *ts = s->reg_to_temp[reg];
+-    if (ts != NULL) {
++    TCGTemp *ts;
++
++    if (late_cc_needs(s, reg)) {
++        late_cc_sync(s);
++    }
++    while ((ts = s->reg_to_temp[reg]) != NULL) {
+         temp_sync(s, ts, allocated_regs, 0, -1);
+     }
+ }
+@@ -4748,6 +5112,7 @@ static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
+                             TCGRegSet preferred_regs, bool rev)
+ {
+     int i, j, f, n = ARRAY_SIZE(tcg_target_reg_alloc_order);
++    int last = -1;
+     TCGRegSet reg_ct[2];
+     const int *order;
+ 
+@@ -4782,7 +5147,23 @@ static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
+         }
+     }
+ 
+-    /* We must spill something.  */
++    /* We must spill something, best what only slow paths need. */
++    for (i = 0; i < n; i++) {
++        TCGReg reg = order[i];
++
++        if (tcg_regset_test_reg(reg_ct[1], reg) && s->reg_to_temp[reg]->cold) {
++            if (late_cc_needs(s, reg)) {
++                last = reg;
++                continue;
++            }
++            tcg_reg_free(s, reg, allocated_regs);
++            return reg;
++        }
++    }
++    if (last >= 0) {
++        tcg_reg_free(s, last, allocated_regs);
++        return last;
++    }
+     for (j = f; j < 2; j++) {
+         TCGRegSet set = reg_ct[j];
+ 
+@@ -4888,6 +5269,7 @@ static void temp_load(TCGContext *s, TCGTemp *ts, TCGRegSet desired_regs,
+         ts->mem_coherent = 0;
+         break;
+     case TEMP_VAL_MEM:
++        tcg_debug_assert(!ts->late);
+         if (!ts->mem_allocated) {
+             temp_allocate_frame(s, ts);
+         }
+@@ -4910,6 +5292,7 @@ static void temp_save(TCGContext *s, TCGTemp *ts, TCGRegSet allocated_regs)
+     /* The liveness analysis already ensures that globals are back
+        in memory. Keep an tcg_debug_assert for safety. */
+     tcg_debug_assert(ts->val_type == TEMP_VAL_MEM || temp_readonly(ts));
++    tcg_debug_assert(!ts->late);
+ }
+ 
+ /* save globals to their canonical location and assume they can be
+@@ -4936,6 +5319,7 @@ static void sync_globals(TCGContext *s, TCGRegSet allocated_regs)
+         tcg_debug_assert(ts->val_type != TEMP_VAL_REG
+                          || ts->kind == TEMP_FIXED
+                          || ts->mem_coherent);
++        tcg_debug_assert(!ts->late);
+     }
+ }
+ 
+@@ -4972,11 +5356,14 @@ static void tcg_reg_alloc_bb_end(TCGContext *s, TCGRegSet allocated_regs)
+ /*
+  * At a conditional branch, we assume all temporaries are dead unless
+  * explicitly live-across-conditional-branch; all globals and local
+- * temps are synced to their location.
++ * temps are synced to their location.  A side exit stores the globals.
+  */
+-static void tcg_reg_alloc_cbranch(TCGContext *s, TCGRegSet allocated_regs)
++static void tcg_reg_alloc_cbranch(TCGContext *s, const TCGOp *op,
++                                  TCGRegSet allocated_regs)
+ {
+-    sync_globals(s, allocated_regs);
++    if (!late_branch(op)) {
++        sync_globals(s, allocated_regs);
++    }
+ 
+     for (int i = s->nb_globals; i < s->nb_temps; i++) {
+         TCGTemp *ts = &s->temps[i];
+@@ -5072,20 +5459,35 @@ static void tcg_reg_alloc_mov(TCGContext *s, const TCGOp *op)
+         tcg_out_st(s, otype, ireg, ots->mem_base->reg, ots->mem_offset);
+         if (IS_DEAD_ARG(1)) {
+             temp_dead(s, ts);
++        } else if (IS_COLD_ARG(1)) {
++            temp_cold(s, ts);
+         }
+         temp_dead(s, ots);
+         return;
+     }
+ 
+-    if (IS_DEAD_ARG(1) && ts->kind != TEMP_FIXED) {
++    if (IS_COLD_ARG(1) || (IS_DEAD_ARG(1) && ts->kind != TEMP_FIXED)) {
+         /*
+          * The mov can be suppressed.  Kill input first, so that it
+          * is unlinked from reg_to_temp, then set the output to the
+          * reg that we saved from the input.
+          */
+-        temp_dead(s, ts);
++        if (IS_COLD_ARG(1)) {
++            temp_cold(s, ts);
++        } else {
++            temp_dead(s, ts);
++        }
++        set_temp_val_shared(s, ots, ireg, IS_COLD_ARG(0));
++        oreg = ireg;
++    } else if (IS_COLD_ARG(0) && ts->kind != TEMP_FIXED) {
++        /* Slow paths and side exits find the value with the input. */
++        set_temp_val_shared(s, ots, ireg, true);
+         oreg = ireg;
+     } else {
++        if (ots->val_type == TEMP_VAL_REG && reg_is_shared(s, ots)) {
++            /* Slow paths need the register for another global. */
++            temp_dead(s, ots);
++        }
+         if (ots->val_type == TEMP_VAL_REG) {
+             oreg = ots->reg;
+         } else {
+@@ -5109,8 +5511,9 @@ static void tcg_reg_alloc_mov(TCGContext *s, const TCGOp *op)
+             ots->mem_coherent = 1;
+             return;
+         }
++        set_temp_val_reg(s, ots, oreg);
++        ots->cold = !!IS_COLD_ARG(0);
+     }
+-    set_temp_val_reg(s, ots, oreg);
+     ots->mem_coherent = 0;
+ 
+     if (NEED_SYNC_ARG(0)) {
+@@ -5255,6 +5658,193 @@ static bool tcg_reg_alloc_addi_mem(TCGContext *s, const TCGOp *op)
+ }
+ #endif
+ 
++/* May the op overwrite the register of this input? */
++static bool input_reg_ends(TCGContext *s, const TCGOp *op, int i)
++{
++    const TCGLifeData arg_life = op->life;
++    const TCGTemp *ts = arg_temp(op->args[i]);
++
++    if (IS_COLD_ARG(i)) {
++        /* Slow paths need the value, so it must be in env. */
++        if (ts->val_type == TEMP_VAL_CONST ||
++            (ts->val_type == TEMP_VAL_REG && !ts->mem_coherent)) {
++            return false;
++        }
++    } else if (!IS_DEAD_ARG(i)) {
++        return false;
++    }
++    return ts->val_type != TEMP_VAL_REG || !reg_is_shared(s, ts);
++}
++
++/*
++ * Note the globals that are not in env, for a slow path or a side exit.
++ * Constants come last, because storing them may change a register.
++ */
++static unsigned cold_stores(TCGContext *s, TCGColdVal *val)
++{
++    unsigned n = 0;
++
++    for (int i = 0; i < s->nb_globals; i++) {
++        const TCGTemp *ts = &s->temps[i];
++
++        if (ts->kind == TEMP_GLOBAL && !ts->mem_coherent
++            && ts->val_type == TEMP_VAL_REG) {
++            val[n++] = (TCGColdVal) {
++                .kind = TCG_COLD_ENV,
++                .offset = ts->mem_offset,
++                .reg = ts->reg,
++                .base = ts->mem_base->reg,
++                .type = ts->type,
++            };
++        }
++    }
++    if (s->a32.late_cc.nb_flags) {
++        val[n++] = late_cc_val(s);
++    }
++    for (int i = 0; i < s->nb_globals; i++) {
++        const TCGTemp *ts = &s->temps[i];
++
++        if (ts->kind == TEMP_GLOBAL && !ts->mem_coherent
++            && ts->val_type == TEMP_VAL_CONST) {
++            val[n++] = (TCGColdVal) {
++                .kind = TCG_COLD_CONST,
++                .val = ts->val,
++                .offset = ts->mem_offset,
++                .base = ts->mem_base->reg,
++                .type = ts->type,
++            };
++        }
++    }
++    return n;
++}
++
++/* After a call, where is the value of this register? The more the better. */
++static int cold_source(const TCGTemp *ts)
++{
++    if (ts->kind == TEMP_CONST) {
++        return 2;
++    }
++    return ts->kind == TEMP_GLOBAL || ts->mem_coherent;
++}
++
++/*
++ * Note the registers that the call in a slow path changes although the code
++ * after it needs them. All globals are in env then.
++ */
++static unsigned cold_restores(TCGContext *s, TCGRegSet outputs,
++                              TCGColdVal *val)
++{
++    TCGRegSet set = tcg_target_call_clobber_regs
++                    & tcg_target_available_regs[TCG_TYPE_I64] & ~outputs;
++    intptr_t slot = TCG_TARGET_CALL_STACK_OFFSET;
++    unsigned n = 0;
++
++    for (; set; set &= set - 1) {
++        TCGReg reg = tcg_regset_first(set);
++        const TCGTemp *ts = s->reg_to_temp[reg];
++        TCGColdVal *v = &val[n];
++
++        if (!ts) {
++            continue;
++        }
++        for (const TCGTemp *ts2 = ts->reg_next; ts2; ts2 = ts2->reg_next) {
++            /* All of them have this value. */
++            if (ts2->type > ts->type
++                || (ts2->type == ts->type
++                    && cold_source(ts2) > cold_source(ts))) {
++                ts = ts2;
++            }
++        }
++        *v = (TCGColdVal) { .reg = reg, .type = ts->type };
++        if (ts->kind == TEMP_CONST) {
++            v->kind = TCG_COLD_CONST;
++            v->val = ts->val;
++        } else if (cold_source(ts)) {
++            v->kind = TCG_COLD_ENV;
++            v->base = ts->mem_base->reg;
++            v->offset = ts->mem_offset;
++        } else {
++            v->kind = TCG_COLD_STACK;
++            v->base = TCG_REG_CALL_STACK;
++            v->offset = slot;
++            slot += sizeof(uint64_t);
++        }
++        n++;
++    }
++    return n;
++}
++
++static TCGCold *cold_new(const TCGColdVal *val, unsigned nb_store,
++                         unsigned nb_live)
++{
++    size_t size = (nb_store + nb_live) * sizeof(*val);
++    TCGCold *cold;
++
++    if (size == 0) {
++        return NULL;
++    }
++    cold = tcg_malloc(sizeof(*cold) + size);
++    cold->nb_store = nb_store;
++    cold->nb_live = nb_live;
++    memcpy(cold->val, val, size);
++    return cold;
++}
++
++/*
++ * Condition flags that only slow paths and side exits need: do not compute
++ * them, but see to it that the operands stay where they are.
++ */
++static void tcg_reg_alloc_late_cc(TCGContext *s, const TCGOp *op)
++{
++    const TCGLifeData arg_life = op->life;
++    TCGLateCC *l = &s->a32.late_cc;
++    TCGRegSet used = s->reserved_regs;
++
++    /* The older flags end here, if they have not yet. */
++    for (int i = 0; i < ARRAY_SIZE(l->flag); i++) {
++        unsigned idx = extract64(op->args[3], i * 8, 8);
++
++        if (idx) {
++            temp_dead(s, &s->temps[idx]);
++        }
++    }
++    if (l->nb_flags) {
++        late_cc_sync(s);
++    }
++
++    for (int i = 0; i < ARRAY_SIZE(l->operand); i++) {
++        TCGTemp *ts = arg_temp(op->args[i]);
++        TCGTemp *o = &l->operand[i];
++
++        if (i && (ts->kind == TEMP_CONST || ts->val_type == TEMP_VAL_CONST)) {
++            o->val_type = TEMP_VAL_CONST;
++            o->val = ts->val;
++        } else {
++            temp_load(s, ts, tcg_target_available_regs[TCG_TYPE_I32], used, 0);
++            tcg_regset_set_reg(used, ts->reg);
++            set_temp_val_shared(s, o, ts->reg, true);
++        }
++    }
++    for (int i = 0; i < ARRAY_SIZE(l->operand); i++) {
++        if (IS_DEAD_ARG(i)) {
++            temp_dead(s, arg_temp(op->args[i]));
++        } else if (IS_COLD_ARG(i)) {
++            temp_cold(s, arg_temp(op->args[i]));
++        }
++    }
++
++    l->type = op->args[2];
++    for (int i = 0; i < ARRAY_SIZE(l->flag); i++) {
++        unsigned idx = extract64(op->args[3], i * 8, 8);
++
++        if (idx) {
++            l->flag[i] = &s->temps[idx];
++            l->flag[i]->late = 1;
++            l->nb_flags++;
++        }
++    }
++}
++
+ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+ {
+     const TCGLifeData arg_life = op->life;
+@@ -5270,6 +5860,12 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+     TCGArg new_args[TCG_MAX_OP_ARGS];
+     int const_args[TCG_MAX_OP_ARGS];
+     TCGCond op_cond;
++    TCGColdVal cold[32 + TCG_TARGET_NB_REGS];
++    unsigned nb_store = 0;
++    const bool late_op = late_access(s, op);
++#ifdef TCG_A32_LATE_IO
++    bool addr_dead = false;
++#endif
+ 
+     nb_oargs = def->nb_oargs;
+     nb_iargs = def->nb_iargs;
+@@ -5359,7 +5955,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+                  * dead after the instruction, we must allocate a new
+                  * register and move it.
+                  */
+-                if (temp_readonly(ts) || !IS_DEAD_ARG(i)
++                if (temp_readonly(ts) || !input_reg_ends(s, op, i)
+                     || args_ct[arg_ct->alias_index].newreg) {
+                     allocate_new_reg = true;
+                 } else if (ts->val_type == TEMP_VAL_REG) {
+@@ -5518,19 +6114,57 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+         tcg_regset_set_reg(i_allocated_regs, reg);
+     }
+ 
++    if (late_op) {
++        /* The access itself needs a few registers. */
++        for (i = nb_oargs; i < nb_oargs + nb_iargs; i++) {
++            if (IS_DEAD_ARG(i) && arg_temp(op->args[i])->kind == TEMP_EBB) {
++                temp_dead(s, arg_temp(op->args[i]));
++            }
++        }
++        for (i = 0; i < TCG_TARGET_NB_REGS; i++) {
++            if (tcg_regset_test_reg(TCG_LATE_ACCESS_CLOBBER, i)) {
++                tcg_reg_free(s, i, i_allocated_regs);
++            }
++        }
++    }
++    if (late_op || late_branch(op)) {
++        nb_store = cold_stores(s, cold);
++        for (TCGRegSet last = op->output_pref[1]; last; last &= last - 1) {
++            temp_dead(s, &s->temps[tcg_regset_first(last)]);
++        }
++    }
++
+     /* mark dead temporaries and free the associated registers */
+     for (i = nb_oargs; i < nb_oargs + nb_iargs; i++) {
+         if (IS_DEAD_ARG(i)) {
+             temp_dead(s, arg_temp(op->args[i]));
++        } else if (IS_COLD_ARG(i)) {
++            temp_cold(s, arg_temp(op->args[i]));
+         }
+     }
+ 
++#ifdef TCG_A32_LATE_IO
++    if (def->flags & TCG_OPF_CALL_CLOBBER) {
++        /* May the emitter change the register that has the address? */
++        i = nb_oargs + nb_iargs - 1;
++        addr_dead = (IS_DEAD_ARG(i) || IS_COLD_ARG(i)) &&
++                    !temp_readonly(arg_temp(op->args[i])) &&
++                    !s->reg_to_temp[new_args[i]] &&
++                    (nb_iargs == 1 || new_args[i] != new_args[i - 1]);
++    }
++#endif
++
+     if (def->flags & TCG_OPF_COND_BRANCH) {
+-        tcg_reg_alloc_cbranch(s, i_allocated_regs);
++        tcg_reg_alloc_cbranch(s, op, i_allocated_regs);
++        if (late_branch(op)) {
++            arg_label(op->args[3])->cold = cold_new(cold, nb_store, 0);
++        }
+     } else if (def->flags & TCG_OPF_BB_END) {
+         tcg_reg_alloc_bb_end(s, i_allocated_regs);
+     } else {
+-        if (def->flags & TCG_OPF_CALL_CLOBBER) {
++        if (late_op) {
++            /* Its slow path takes care of everything else. */
++        } else if (def->flags & TCG_OPF_CALL_CLOBBER) {
+             /* XXX: permit generic clobber register list ? */
+             for (i = 0; i < TCG_TARGET_NB_REGS; i++) {
+                 if (tcg_regset_test_reg(tcg_target_call_clobber_regs, i)) {
+@@ -5538,7 +6172,7 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+                 }
+             }
+         }
+-        if (def->flags & TCG_OPF_SIDE_EFFECTS) {
++        if ((def->flags & TCG_OPF_SIDE_EFFECTS) && !late_op) {
+             /* sync globals if the op has side effects and might trigger
+                an exception. */
+             sync_globals(s, i_allocated_regs);
+@@ -5602,8 +6236,16 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+             tcg_regset_set_reg(o_allocated_regs, reg);
+             set_temp_val_reg(s, ts, reg);
+             ts->mem_coherent = 0;
++            ts->cold = !!IS_COLD_ARG(i);
+             new_args[i] = reg;
+         }
++
++        if (late_op) {
++            unsigned nb_live = cold_restores(s, o_allocated_regs,
++                                             cold + nb_store);
++
++            s->a32.cold = cold_new(cold, nb_store, nb_live);
++        }
+     }
+ 
+     /* emit instruction */
+@@ -5648,12 +6290,9 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+     case INDEX_op_qemu_ld_i64:
+     case INDEX_op_qemu_st_i32:
+     case INDEX_op_qemu_st_i64:
+-        /* May the emitter change the register that has the address? */
+-        i = nb_oargs + nb_iargs - 1;
+-        s->a32.addr_dead = IS_DEAD_ARG(i) &&
+-                           !temp_readonly(arg_temp(op->args[i])) &&
+-                           (nb_iargs == 1 || new_args[i] != new_args[i - 1]);
++        s->a32.addr_dead = addr_dead;
+         tcg_out_op(s, op->opc, TCGOP_TYPE(op), new_args, const_args);
++        s->a32.cold = NULL;
+         break;
+ #endif
+     default:
+@@ -6652,6 +7291,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     TCGOp *op;
+ #ifdef TCG_A32_LATE_IO
+     TCGOp *io_end = NULL;
++
++    s->a32.late_store = s->a32.helper && tcg_use_softmmu
++                        && s->addr_type == TCG_TYPE_I32
++                        && s->nb_globals <= 32 && !s->nb_indirects;
++    s->a32.cold = NULL;
+ #endif
+ 
+     if (unlikely(qemu_loglevel_mask(CPU_LOG_TB_OP)
+@@ -6816,9 +7460,15 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+         case INDEX_op_discard:
+             temp_dead(s, arg_temp(op->args[0]));
+             break;
++        case INDEX_op_late_cc_i32:
++            tcg_reg_alloc_late_cc(s, op);
++            break;
+         case INDEX_op_set_label:
+             tcg_reg_alloc_bb_end(s, s->reserved_regs);
+             tcg_out_label(s, arg_label(op->args[0]));
++#ifdef TCG_A32_LATE_IO
++            tcg_out_cold_store(s, arg_label(op->args[0])->cold);
++#endif
+             break;
+         case INDEX_op_call:
+             tcg_reg_alloc_call(s, op);

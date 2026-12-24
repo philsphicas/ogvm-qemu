@@ -1,0 +1,286 @@
+tcg/i386: let some AArch32 registers stay in host registers
+
+Prepare for registers of the guest that stay in host registers as long
+as translated code runs, so that blocks need not load and store them.
+The prologue loads them, and the epilogue saves them. Shared code also
+saves them before it calls a C function that may need them: for slow
+accesses, and for branches whose target is not known. LDM, STM and jumps
+to other pages use these host registers directly.
+
+There are no such registers yet, so the generated code stays the same.
+---
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -425,6 +425,9 @@ static inline TCGRegSet output_pref(const TCGOp *op, unsigned i)
+  */
+ #define TCG_SIDE_JUMPS     4
+ 
++/* How many AArch32 registers can stay in host registers: see a32_homes[]. */
++#define A32_HOMES          4
++
+ struct TCGContext {
+     uint8_t *pool_cur, *pool_end;
+     TCGPool *pool_first, *pool_current, *pool_first_large;
+@@ -454,6 +457,13 @@ struct TCGContext {
+         int pc;
+         /* Nothing needs the address of this access after it. */
+         bool addr_dead;
++        /*
++         * How many AArch32 registers have a home register: A32_HOMES or 0. Set
++         * before the prologue is generated, because that loads them.
++         */
++        uint8_t n_homes;
++        /* These save the home registers and go on to the helper. */
++        const void *ldst_entry[2][4];
+         /* Slow paths and side exits store guest registers themselves. */
+         bool late_store;
+         /* What the slow path of the next access stores and restores. */
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -2065,6 +2065,46 @@ static void tcg_out_branch(TCGContext *s, int call, const tcg_insn_unit *dest)
+ }
+ 
+ #ifdef TCG_A32_EDGE
++/*
++ * Home registers: as long as translated code runs, these AArch32 registers stay
++ * in host registers of their own. See tcg_a32_set_homes(). A C function leaves
++ * all of these host registers alone, but it only finds the values in env.
++ *
++ * These are the registers that programs use most, and the PC. EBX is for the
++ * most frequent one because it needs no REX prefix.
++ */
++static const struct {
++    uint8_t guest, host;
++} a32_homes[A32_HOMES] = {
++    { 3, TCG_REG_EBX }, { 0, TCG_REG_R14 }, { 2, TCG_REG_R15 },
++    { 15, TCG_REG_R13 },
++};
++
++/* The home register of guest register @guest, or 0. */
++static TCGReg a32_home(TCGContext *s, int guest)
++{
++    for (int i = 0; i < s->a32.n_homes; i++) {
++        if (a32_homes[i].guest == guest) {
++            return a32_homes[i].host;
++        }
++    }
++    return 0;
++}
++
++/* Bring env up to date if @save, or else the home registers. */
++static void tcg_out_a32_homes(TCGContext *s, bool save)
++{
++    for (int i = 0; i < s->a32.n_homes; i++) {
++        const int ofs = s->a32.pc - (15 - a32_homes[i].guest) * 4;
++
++        if (save) {
++            tcg_out_st(s, TCG_TYPE_I32, a32_homes[i].host, TCG_AREG0, ofs);
++        } else {
++            tcg_out_ld(s, TCG_TYPE_I32, a32_homes[i].host, TCG_AREG0, ofs);
++        }
++    }
++}
++
+ const void *tcg_a32_no_jump;
+ 
+ /* From neg.fetch_page, which points to the records behind the recent jumps. */
+@@ -2427,12 +2467,44 @@ static void tcg_out_qemu_ldst_words(TCGContext *s, const TCGLabelQemuLdst *l)
+     tcg_patch8(fail, s->code_ptr - fail - 1);
+ }
+ 
++/* Call the helper for a slow access, with env up to date. */
++static void tcg_out_ldst_call(TCGContext *s, const TCGLabelQemuLdst *l)
++{
++    const MemOp size = get_memop(l->oi) & MO_SIZE;
++    const void *dest = l->is_ld ? qemu_ld_helpers[size]
++                                : qemu_st_helpers[size];
++
++#ifdef TCG_A32_EDGE
++    if (s->a32.n_homes) {
++        if (size < MO_128) {
++            dest = s->a32.ldst_entry[!l->is_ld][size];
++        } else {
++            tcg_out_a32_homes(s, true);
++        }
++    }
++#endif
++    tcg_out_branch(s, 1, dest);
++#ifdef TCG_A32_EDGE
++    if (s->a32.n_homes && l->is_ld && size == MO_32 &&
++        (get_memop(l->oi) & MO_A32_BLOCK)) {
++        /* The helper has put the values into env. */
++        for (int r = 0; r < 15; r++) {
++            const TCGReg home = a32_home(s, r);
++
++            if (home && (a32_block_list(l->oi) & (1 << r))) {
++                tcg_out_ld(s, TCG_TYPE_I32, home, TCG_AREG0,
++                           s->a32.pc - (15 - r) * 4);
++            }
++        }
++    }
++#endif
++}
++
+ /*
+  * Generate code for the slow path for a load at the end of block
+  */
+ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+ {
+-    MemOp opc = get_memop(l->oi);
+     tcg_insn_unit **label_ptr = &l->label_ptr[0];
+ 
+     /* resolve label address */
+@@ -2448,7 +2520,7 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+     tcg_out_cold_save(s, l->cold);
+     tcg_out_a32_can_do_io(s, l, false);
+     tcg_out_ld_helper_args(s, l, &ldst_helper_param);
+-    tcg_out_branch(s, 1, qemu_ld_helpers[opc & MO_SIZE]);
++    tcg_out_ldst_call(s, l);
+     tcg_out_ld_helper_ret(s, l, false, &ldst_helper_param);
+     tcg_out_cold_restore(s, l->cold);
+     tcg_out_a32_can_do_io(s, l, true);
+@@ -2462,7 +2534,6 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+  */
+ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+ {
+-    MemOp opc = get_memop(l->oi);
+     tcg_insn_unit **label_ptr = &l->label_ptr[0];
+ 
+     /* resolve label address */
+@@ -2478,7 +2549,7 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+     tcg_out_cold_save(s, l->cold);
+     tcg_out_a32_can_do_io(s, l, false);
+     tcg_out_st_helper_args(s, l, &ldst_helper_param);
+-    tcg_out_branch(s, 1, qemu_st_helpers[opc & MO_SIZE]);
++    tcg_out_ldst_call(s, l);
+     tcg_out_cold_restore(s, l->cold);
+     tcg_out_a32_can_do_io(s, l, true);
+ 
+@@ -2919,15 +2990,19 @@ static void tcg_out_a32_block(TCGContext *s, bool is_ld, TCGReg pc,
+     }
+     for (int ofs = 0; list; ofs += 4, list &= list - 1) {
+         int r = ctz32(list);
++        const TCGReg home = a32_home(s, r);
++        const TCGReg data = home ? home : TCG_REG_L1;
+ 
+         if (!is_ld) {
+-            tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_L1, TCG_AREG0, regs + r * 4);
+-            tcg_out_modrm_offset(s, OPC_MOVL_EvGv + h.seg, TCG_REG_L1,
+-                                 base, ofs);
++            if (!home) {
++                tcg_out_ld(s, TCG_TYPE_I32, data, TCG_AREG0, regs + r * 4);
++            }
++            tcg_out_modrm_offset(s, OPC_MOVL_EvGv + h.seg, data, base, ofs);
+         } else if (r != 15) {
+-            tcg_out_modrm_offset(s, OPC_MOVL_GvEv + h.seg, TCG_REG_L1,
+-                                 base, ofs);
+-            tcg_out_st(s, TCG_TYPE_I32, TCG_REG_L1, TCG_AREG0, regs + r * 4);
++            tcg_out_modrm_offset(s, OPC_MOVL_GvEv + h.seg, data, base, ofs);
++            if (!home) {
++                tcg_out_st(s, TCG_TYPE_I32, data, TCG_AREG0, regs + r * 4);
++            }
+         } else {
+             tcg_out_modrm_offset(s, OPC_MOVL_GvEv + h.seg, pc,
+                                  base, ofs);
+@@ -3127,7 +3202,12 @@ static void tcg_out_goto_page(TCGContext *s, int which, int level)
+     if (gap) {
+         tcg_out_nopn(s, gap);
+     }
+-    tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_EAX, TCG_AREG0, s->a32.pc);
++    if (a32_home(s, 15)) {
++        /* With its REX prefix, as long as the load: the key is aligned. */
++        tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_EAX, a32_home(s, 15));
++    } else {
++        tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_EAX, TCG_AREG0, s->a32.pc);
++    }
+     tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_EDX, TCG_REG_EAX);
+     tcg_out_shifti(s, SHIFT_SHR, TCG_REG_EDX, 12);
+     tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_ECX, TCG_AREG0, map);
+@@ -5031,6 +5111,7 @@ static void tcg_out_a32_probe(TCGContext *s)
+      * No literal pool or relocation allocation in the initial context:
+      * tcg_register_thread copies its pool pointers to every vCPU.
+      */
++    tcg_out_a32_homes(s, true);
+     tcg_out_movi(s, TCG_TYPE_PTR, t, (uintptr_t)s->a32.helper);
+     tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, t);
+     s->a32.entry = tcg_splitwx_to_rx(s->code_ptr);
+@@ -5101,6 +5182,7 @@ static void tcg_out_a32_probe(TCGContext *s)
+ static void tcg_out_a32_link(TCGContext *s)
+ {
+     s->a32.link_entry = tcg_splitwx_to_rx(s->code_ptr);
++    tcg_out_a32_homes(s, true);
+     tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_RSI, TCG_REG_ESP, 0);
+     tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_RDI, TCG_AREG0);
+     tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R8, (uintptr_t)s->a32.link);
+@@ -5113,6 +5195,7 @@ static void tcg_out_a32_link(TCGContext *s)
+ static void tcg_out_a32_no_jump(TCGContext *s)
+ {
+     tcg_a32_no_jump = tcg_splitwx_to_rx(s->code_ptr);
++    tcg_out_a32_homes(s, true);
+     tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_EDI, TCG_AREG0);
+     tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R8, (uintptr_t)s->a32.no_jump);
+     tcg_out_modrm(s, OPC_GRP5, EXT5_CALLN_Ev, TCG_REG_R8);
+@@ -5146,6 +5229,7 @@ static void tcg_out_a32_jump_miss(TCGContext *s)
+ 
+     /* Labels in the prologue can only be used after their definition. */
+     tcg_out_label(s, &slow);
++    tcg_out_a32_homes(s, true);
+     tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_EDI, TCG_AREG0);
+     tgen_arithr(s, ARITH_ADD, key, key);
+     tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R8, (uintptr_t)s->a32.jump_slow);
+@@ -5233,6 +5317,25 @@ static void tcg_out_a32_jump_miss(TCGContext *s)
+     g_assert(!s->pool_first && !s->pool_first_large);
+ }
+ #undef CPU_OFS
++
++/*
++ * Entries of the helpers for slow accesses, which can raise an exception: save
++ * the home registers first. Here, it does not add to the code of the blocks.
++ */
++static void tcg_out_a32_ldst_entries(TCGContext *s)
++{
++    for (int st = 0; st < 2; st++) {
++        for (int size = 0; size < MO_128; size++) {
++            const void *helper = st ? qemu_st_helpers[size]
++                                    : qemu_ld_helpers[size];
++
++            s->a32.ldst_entry[st][size] = tcg_splitwx_to_rx(s->code_ptr);
++            tcg_out_a32_homes(s, true);
++            tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R11, (uintptr_t)helper);
++            tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, TCG_REG_R11);
++        }
++    }
++}
+ #endif
+ 
+ /* Generate global QEMU prologue and epilogue code */
+@@ -5277,6 +5380,9 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+                              + stack_addend);
+     } else {
+         tcg_out_mov(s, TCG_TYPE_PTR, TCG_AREG0, tcg_target_call_iarg_regs[0]);
++#ifdef TCG_A32_EDGE
++        tcg_out_a32_homes(s, false);
++#endif
+         tcg_out_addi(s, TCG_REG_ESP, -stack_addend);
+         /* jmp *tb.  */
+         tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, tcg_target_call_iarg_regs[1]);
+@@ -5292,6 +5398,9 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+     /* TB epilogue */
+     tb_ret_addr = tcg_splitwx_to_rx(s->code_ptr);
+ 
++#ifdef TCG_A32_EDGE
++    tcg_out_a32_homes(s, true);
++#endif
+     tcg_out_addi(s, TCG_REG_CALL_STACK, stack_addend);
+ 
+     if (have_avx2) {
+@@ -5307,6 +5416,9 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+         tcg_out_a32_link(s);
+         tcg_out_a32_no_jump(s);
+         tcg_out_a32_jump_miss(s);
++        if (s->a32.n_homes) {
++            tcg_out_a32_ldst_entries(s);
++        }
+     }
+ #endif
+ }
