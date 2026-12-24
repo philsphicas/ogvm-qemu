@@ -943,6 +943,24 @@ _start:
     .endr
     bne     fail
 
+    @ Compute with copies of r3 and r2 that nothing needs after that. QEMU
+    @ may have a copy in the same register of the host as the original,
+    @ which must not change with it.
+    mov     r2, #6
+    mov     r3, #7
+    isb
+    mov     r1, r3
+    and     r4, r1, #1
+    mov     r1, r2
+    eor     r5, r1, #5
+    mov     r1, #0
+    isb
+    cmp     r3, #7
+    cmpeq   r2, #6
+    cmpeq   r4, #1
+    cmpeq   r5, #3
+    bne     fail
+
     @ Run 2,048 random programs of 24 instructions, taken from kinds. They
     @ fault, at the latest behind the last one. Each instruction has a NOP
     @ behind it. Then the program runs again with an ISB there instead, so
@@ -957,7 +975,7 @@ _start:
     isb
     ldr     r8, =PAGE_END-256
     mov     r0, #0
-    str     r0, [r8, #572]           @ the hash of all programs
+    str     r0, [r8, #576]           @ the hash of all programs
     ldr     lr, =0x2545f491          @ the random number
     mov     sp, #2*2048              @ the runs that are left
 1:  ldr     r5, =PAGE_END-512
@@ -1025,24 +1043,24 @@ _start:
 program_done:
     ldr     r3, =0x01000193
     mov     r1, #0
-    mov     r4, #564
+    mov     r4, #568
 2:  ldr     r2, [r8, r4]
     mla     r1, r1, r3, r2
     subs    r4, r4, #4
     bpl     2b
     tst     sp, #1
-    streq   r1, [r8, #568]
+    streq   r1, [r8, #572]
     beq     2f
-    ldr     r0, [r8, #568]
+    ldr     r0, [r8, #572]
     cmp     r0, r1
     bne     fail
-    ldr     r2, [r8, #572]
+    ldr     r2, [r8, #576]
     mla     r2, r2, r3, r1
-    str     r2, [r8, #572]
+    str     r2, [r8, #576]
 2:  subs    sp, sp, #1
     bne     1b
-    ldr     r0, [r8, #572]
-    ldr     r1, =0xffc23972
+    ldr     r0, [r8, #576]
+    ldr     r1, =0xed7b0c32
     cmp     r0, r1
     bne     fail
     ldr     r0, =vectors
@@ -1863,9 +1881,9 @@ program_end:
     stm     sp, {r0-r7, r12}
     mrs     r0, spsr
     mrc     p15, 0, r1, c6, c0, 0    @ DFAR
-    mov     r2, lr
-    add     r3, sp, #36
-    stm     r3, {r0-r2}
+    mrc     p15, 0, r2, c5, c0, 0    @ DFSR
+    add     r4, sp, #36
+    stm     r4, {r0-r2, lr}
     ldr     lr, =program_done
     movs    pc, lr
     .ltorg
