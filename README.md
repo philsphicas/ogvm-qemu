@@ -296,6 +296,7 @@ packages:
   loads and stores, remapped data and code, self-modifying code, and a
   last stage with several special cases. The first stage fills the PL0 log
   and checks a split load during eviction and a split store after remapping.
+  A load and a store also wrap around from the last address to 0.
   The remap stage covers 4 KiB aliases and executable 1 MiB sections
   on both CPUs, including invalidation two pages away from cached code
   and an intervening eviction of another section. It also remaps the
@@ -315,9 +316,16 @@ packages:
   changed, another one leads to a page that is remapped, and a fault follows a
   branch that is not taken. Neon code multiplies and interleaves, and it moves
   several registers at once, also across two pages and up to a page that is
-  not mapped. A fourth run, with `virtualization=on`, starts in Hyp mode and
-  has a single stage. It checks that overwritten code is noticed there,
-  although the same address leads to another page in supervisor mode.
+  not mapped. A page is mapped with every combination of its access
+  permissions, and with other attributes, and each time read, written and
+  executed from both privilege levels. The guest also accesses the registers
+  of user mode from FIQ and supervisor mode, makes a system call in an IT
+  block, and moves pairs of words that are not at a multiple of 8. A load
+  faults far into a long block. A fourth
+  run, with `virtualization=on`, starts in Hyp mode and has a single stage. It
+  checks that overwritten code is noticed there, although the same address
+  leads to another page in supervisor mode, and that the write of an MMU
+  register traps to Hyp mode if it should.
 
 The archive ships what ogvm runs:
 
