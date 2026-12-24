@@ -1,0 +1,85 @@
+target/arm: look up the next block after an exception return
+
+An exception return can unmask interrupts. The block that contains it
+therefore always ended in the main loop, which looked for interrupts and
+then for the next block. Most of the time, no interrupt is pending.
+
+Test interrupt_request in generated code, and only return to the main
+loop if it is not zero. Otherwise look up the next block and jump to it.
+The check at the start of each block is not enough here. If a request
+came while the interrupt was masked, the main loop has seen it already
+and has reset icount_decr. A request that comes after the new test sets
+icount_decr again, which stops the next block.
+
+The old code stays under the same conditions as for SVC in the previous
+patch, except for those of its helper.
+---
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -2972,6 +2972,22 @@ static void gen_brcond_request(TCGLabel *label)
+     tcg_gen_brcondi_i32(TCG_COND_NE, request, 0, label);
+ }
+ 
++/* The end of a TB with an exception return */
++static void gen_eret_exit(DisasContext *s)
++{
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    if (use_a32_exits(s)) {
++        TCGLabel *out = gen_new_label();
++
++        gen_brcond_request(out);
++        tcg_gen_lookup_and_goto_ptr();
++        gen_set_label(out);
++    }
++#endif
++    /* Must exit loop to check un-masked IRQs */
++    tcg_gen_exit_tb(NULL, 0);
++}
++
+ /* CPSID i and CPSIE i */
+ static void gen_cps_i(DisasContext *s, bool disable)
+ {
+@@ -3279,8 +3295,7 @@ static void gen_rfe(DisasContext *s, TCGv_i32 pc, TCGv_i32 cpsr)
+      */
+     translator_io_start(&s->base);
+     gen_helper_cpsr_write_eret(tcg_env, cpsr);
+-    /* Must exit loop to check un-masked IRQs */
+-    s->base.is_jmp = DISAS_EXIT;
++    s->base.is_jmp = DISAS_ERET;
+ }
+ 
+ /* Generate an old-style exception return. Marks pc as dead. */
+@@ -7061,8 +7076,7 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
+         tmp = load_cpu_field(spsr);
+         translator_io_start(&s->base);
+         gen_helper_cpsr_write_eret(tcg_env, tmp);
+-        /* Must exit loop to check un-masked IRQs */
+-        s->base.is_jmp = DISAS_EXIT;
++        s->base.is_jmp = DISAS_ERET;
+     }
+     clear_eci_state(s);
+     return true;
+@@ -8722,6 +8736,9 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+         case DISAS_SWI:
+             gen_svc_exit(dc);
+             break;
++        case DISAS_ERET:
++            gen_eret_exit(dc);
++            break;
+         case DISAS_HVC:
+             gen_exception_el(EXCP_HVC, syn_aa32_hvc(dc->svc_imm), 2);
+             break;
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -343,6 +343,11 @@ static inline int curr_insn_len(DisasContext *s)
+ #define DISAS_EXIT      DISAS_TARGET_9
+ /* CPU state was modified dynamically; no need to exit, but do not chain. */
+ #define DISAS_UPDATE_NOCHAIN  DISAS_TARGET_10
++/*
++ * A32/T32 exception return, which has written the PC and the CPSR. Exit to the
++ * main loop only if it may have unmasked an interrupt that is pending.
++ */
++#define DISAS_ERET      DISAS_TARGET_11
+ 
+ #ifdef TARGET_AARCH64
+ void a64_translate_init(void);

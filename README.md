@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus forty-four patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus fifty-four patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the build it
 pins, checks it against a SHA256 pinned in ogvm and
 installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
@@ -71,6 +71,16 @@ name. Keep the previous build for instances that require that board.
 | 0064 | Check the TLB once when `VLD1`, `VST1`, `VLDM`, `VSTM`, `VPUSH` or `VPOP` transfers several D registers. |
 | 0065 | Interleave the 16-bit elements of two D registers (`VZIP.16`) without calling a helper. |
 | 0066 | Leave the HT bit out of the processor ID in the SMBIOS tables of x86 machines, as QEMU 9.2 did by default. Firmware that measures these tables into a TPM then gets the same processor ID as before. |
+| 0067 | Fix an upstream bug: if a page fault interrupted an ARM `LDM` that loads the registers of user mode, and its own base register with them, the instruction could start again with a wrong address. |
+| 0068 | Go on in the translated block after a write of an ARM thread pointer. Since version 5.16, Linux can keep its current task in one, and then writes it each time it enters the kernel from user mode and each time it returns. |
+| 0069 | Access the ARM registers for the MMU without a check for traps to EL2 if the CPU has no EL2. |
+| 0070 | Take the exception of an ARM system call (`SVC`) without returning to the main loop. |
+| 0071 | Go straight on to the next block after an ARM exception return if nothing is pending. |
+| 0072 | Access the registers of user mode in an ARM `LDM` or `STM` without calling a helper for each of them. |
+| 0073 | Transfer the words of an `LDRD` or `STRD` one by one in translated code if they are not at a multiple of 8. |
+| 0074 | Fix an upstream bug: when a guest instruction had to run alone, another thread could free the memory map that the vCPU was using. |
+| 0075 | Walk the page tables of an ARMv7 CPU without EL2 and EL3 directly for small pages and sections. QEMU's original walker does the rest and reports all faults. |
+| 0076 | Find the block that some translated code belongs to through an array, instead of a tree. |
 
 ### ARM translation tradeoffs
 
@@ -176,10 +186,18 @@ name. Keep the previous build for instances that require that board.
   exceptions and their returns with a GICv3 or while a PMU counter can count.
   With 0044, a guest that changes only its interrupt mask, with `CPS` or with
   `MSR CPSR_c` from a register, can stay in translated code if nothing is
-  pending. This is not used with instruction counting, single stepping or
-  `one-insn-per-tb`, nor in a page with a breakpoint. 0047 and 0048 are in
-  code that `qemu-system-x86_64` shares, so it uses them too, but only under
-  TCG.
+  pending. With 0071, the same holds for an exception return, and with 0070
+  for a system call whose exception does not need the BQL. None of this is
+  used with instruction counting, single stepping or `one-insn-per-tb`, nor in
+  a page with a breakpoint. 0047 and 0048 are in code that
+  `qemu-system-x86_64` shares, so it uses them too, but only under TCG.
+- **Page table walks.** With 0075, a TLB miss on an ARMv7 CPU without EL2 and
+  EL3 first tries a short way through the guest's page tables. It covers small
+  pages and sections with short descriptors in RAM, if they allow the access.
+  Everything else goes to QEMU's original walker, which also describes all
+  faults. The shortcut repeats upstream's rules for this case, so compare it
+  with `get_phys_addr_v6()` in `target/arm/ptw.c` when changing the QEMU
+  version.
 - **Code buffer.** 0054 maps a second area for the parts of blocks that
   seldom run. It is as large as the buffer for translated code, rounded up to
   chunks of 4 MiB. The host has to provide memory only for chunks that have
@@ -205,18 +223,18 @@ name. Keep the previous build for instances that require that board.
 - **Code shared with x86.** `qemu-system-x86_64` also shares parts of 0049
   (the count of used TLB entries), 0051 (the flush for a watchpoint) and
   0052 (the order of the TLB descriptors, and additions to a value in the
-  CPU state). It uses them only under TCG.
-- **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037
-  and 0038 fix, and the fixes are compiled only into `qemu-system-arm`.
-  `qemu-system-x86_64` still has those that 0031, 0037 and 0038 fix, but
-  only under TCG, not under KVM. As in upstream QEMU, a write to code can
+  CPU state), and all of 0074 and 0076. It uses them only under TCG.
+- **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037,
+  0038, 0067 and 0074 fix. The fixes in 0031, 0037 and 0038 are compiled only
+  into `qemu-system-arm`. `qemu-system-x86_64` still has these three faults,
+  but only under TCG, not under KVM. As in upstream QEMU, a write to code can
   still be missed if another vCPU translates the same code at that moment;
   0038 describes both cases.
 
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-ac8d5b2ddad0`. The archive's full SHA256 is in
+`10.0.16-c8ce4f96a1c2`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -278,6 +296,7 @@ packages:
   loads and stores, remapped data and code, self-modifying code, and a
   last stage with several special cases. The first stage fills the PL0 log
   and checks a split load during eviction and a split store after remapping.
+  A load and a store also wrap around from the last address to 0.
   The remap stage covers 4 KiB aliases and executable 1 MiB sections
   on both CPUs, including invalidation two pages away from cached code
   and an intervening eviction of another section. It also remaps the
@@ -297,9 +316,16 @@ packages:
   changed, another one leads to a page that is remapped, and a fault follows a
   branch that is not taken. Neon code multiplies and interleaves, and it moves
   several registers at once, also across two pages and up to a page that is
-  not mapped. A fourth run, with `virtualization=on`, starts in Hyp mode and
-  has a single stage. It checks that overwritten code is noticed there,
-  although the same address leads to another page in supervisor mode.
+  not mapped. A page is mapped with every combination of its access
+  permissions, and with other attributes, and each time read, written and
+  executed from both privilege levels. The guest also accesses the registers
+  of user mode from FIQ and supervisor mode, makes a system call in an IT
+  block, and moves pairs of words that are not at a multiple of 8. A load
+  faults far into a long block. A fourth
+  run, with `virtualization=on`, starts in Hyp mode and has a single stage. It
+  checks that overwritten code is noticed there, although the same address
+  leads to another page in supervisor mode, and that the write of an MMU
+  register traps to Hyp mode if it should.
 
 The archive ships what ogvm runs:
 

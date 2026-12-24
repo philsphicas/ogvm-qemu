@@ -13,6 +13,7 @@
     .equ EXEC_A,   0x42100000
     .equ EXEC_B,   0x42200000
     .equ BOUNDARY, 0x43000000
+    .equ WALKED,   0x42f13000        @ the page that all of walks lead to
     @ ARMv7 short descriptors: shareable normal memory, RW at both PLs.
     .equ SECTION,  0x11c0e
     .equ SMALL,    0x47e
@@ -189,6 +190,66 @@
     bne     fail
     .endm
 
+    @ Shift r7 to the left, and set its lowest bit if \insn faults.
+    .macro faults insn:vararg
+    mov     r0, #0
+    adr     r9, 1f
+    \insn
+1:  cmp     r0, #1
+    adc     r7, r7, r7
+    .endm
+
+    @ Compare the eight words at r1 with those at r0.
+    .macro same_eight
+    mov     r5, #28
+1:  ldr     r2, [r0, r5]
+    ldr     r3, [r1, r5]
+    cmp     r2, r3
+    bne     fail
+    subs    r5, r5, #4
+    bpl     1b
+    .endm
+
+    @ Set the registers of User mode in System mode, which shares them, and
+    @ store them in \mode with STM. Then load others with LDM.
+    .macro user_registers mode
+    ldr     r0, =numbers
+    ldr     r1, =frame
+    msr     cpsr_c, #0xdf            @ System mode
+    ldm     r0, {r7-r12}
+    ldr     sp, [r0, #24]
+    ldr     lr, [r0, #28]
+    msr     cpsr_c, #\mode
+    stm     r1, {r7-r14}^
+    same_eight
+    add     r0, r0, #4
+    ldm     r0, {r7-r14}^
+    msr     cpsr_c, #0xdf
+    stm     r1, {r7-r12}
+    str     sp, [r1, #24]
+    str     lr, [r1, #28]
+    same_eight
+    .endm
+
+    @ Store two words so that three calls of pair move them to the last word
+    @ of the page before BOUNDARY and the first word of the one behind it.
+    .macro place_pair first, second
+    ldr     r5, =BOUNDARY-28
+    mov     r0, #\first
+    mov     r1, #\second
+    stm     r5, {r0, r1}
+    .endm
+
+    @ Check that they are there.
+    .macro pair_moved first, second
+    ldr     r0, =0x42f00000          @ the page now mapped at BOUNDARY
+    ldr     r0, [r0]
+    ldr     r1, [r5]
+    cmp     r0, #\second
+    cmpeq   r1, #\first
+    bne     fail
+    .endm
+
     @ Check that \routine lets a pending interrupt in at once.
     .macro unmasks routine
     ldr     r9, =\routine
@@ -290,6 +351,41 @@ _start:
     cmpeq   r2, #3
     cmpeq   r3, #4
     bne     fail
+
+    @ An access to the last address goes on at VA 0. Arm leaves this open,
+    @ but QEMU does it that way. The second half has to follow the mapping
+    @ of VA 0, also after that has changed.
+    ldr     r0, =l1+0x3ffc           @ for VA 0xfff00000
+    ldr     r1, =alias_pt+1
+    str     r1, [r0]
+    ldr     r0, =alias_pt+0x3fc      @ for VA 0xfffff000
+    ldr     r1, =0x42eff000+SMALL
+    str     r1, [r0]
+    dsb     ishst
+    isb
+    mvn     r6, #1                   @ 0xfffffffe
+    mov     r0, #0x55
+    strh    r0, [r6]
+    ldr     r0, [r6]
+    ldr     r1, =0x00010055          @ page_a begins with 1
+    cmp     r0, r1
+    bne     fail
+    remap   low_pt, r4, page_b+SMALL, c7
+    ldr     r0, [r6]
+    ldr     r1, =0x00020055          @ page_b begins with 2
+    cmp     r0, r1
+    bne     fail
+    ldr     r0, =0x00440033
+    str     r0, [r6]
+    ldr     r2, =page_b
+    ldrh    r1, [r6]
+    ldrh    r3, [r2]
+    cmp     r1, #0x33
+    cmpeq   r3, #0x44
+    bne     fail
+    mov     r0, #2
+    str     r0, [r2]
+    remap   low_pt, r4, page_a+SMALL, c7
     mov     r0, #'P'
     str     r0, [r11]
 
@@ -494,6 +590,18 @@ _start:
     user_page 1
     asid    0
 
+    @ LDRD and STRD only need the alignment of a word. Move a pair of words
+    @ that is not at a multiple of 8, in Supervisor mode and in User mode.
+    place_pair 5, 6
+    bl      pair
+    bl      pair
+    bl      pair
+    pair_moved 5, 6
+    place_pair 7, 8
+    ldr     r7, =pair
+    user_page 1
+    pair_moved 7, 8
+
     @ A block transfer that faults halfway reports the word that faulted,
     @ and leaves the base as it was. VA 0x3000 is not mapped. The page
     @ before it is, and is in the TLB after the first load.
@@ -505,6 +613,35 @@ _start:
     b       fail
 1:  cmp     r0, #0x3000
     cmpeq   r6, r7
+    bne     fail
+
+    @ The same for LDM with the registers of User mode, the first of which
+    @ is its base. It has to be able to start again.
+    add     r6, r6, #4
+    mov     r7, r6
+    adr     r9, 1f
+    ldm     r7, {r7, r8}^
+    b       fail
+1:  cmp     r0, #0x3000
+    cmpeq   r6, r7
+    bne     fail
+
+    @ LDRD loads neither word if the second one faults, which is how QEMU
+    @ does it, or if they are not even aligned to a word.
+    mov     r2, #5
+    mov     r3, #6
+    adr     r9, 1f
+    ldrd    r2, r3, [r6]
+    b       fail
+1:  cmp     r0, #0x3000
+    bne     fail
+    sub     r6, r6, #6
+    adr     r9, 1f
+    ldrd    r2, r3, [r6]
+    b       fail
+1:  cmp     r0, r6
+    cmpeq   r2, #5
+    cmpeq   r3, #6
     bne     fail
 
     @ A fault behind an untaken branch reports its own address. VA 0x4000
@@ -519,6 +656,88 @@ _start:
     add     r2, r2, #8               @ LR of the abort
     cmp     r12, r2
     cmpeq   r0, #0x4000
+    bne     fail
+
+    @ The same far into a long block, which is run without a fault first.
+    ldr     r2, =frame
+    bl      long_block
+    mov     r2, #0x4000
+    adr     r9, 1f
+    bl      long_block
+    b       fail
+1:  ldr     r2, =long_load+8
+    cmp     r12, r2
+    cmpeq   r0, #0x4000
+    bne     fail
+
+    @ Map one page in all the ways that are listed at walks, the last few of
+    @ them with other settings: with SCTLR.AFE, and with TTBR1 for the upper
+    @ half of the addresses.
+    ldr     r6, =WALKED
+    ldr     r0, =0xe3a02000          @ mov r2, #0
+    ldr     r1, =0xe12fff1e          @ bx lr
+    ldr     r2, =0xef000000          @ svc #0
+    stmib   r6, {r0-r2}
+    mov     r0, #0xd                 @ domain 0 client, 1 manager, 2 no access
+    mcr     p15, 0, r0, c3, c0, 0    @ DACR
+    isb
+    ldr     r5, =walks
+    ldr     r8, =walks_afe
+    bl      walk
+    mrc     p15, 0, r0, c1, c0, 0    @ SCTLR
+    orr     r0, r0, #1 << 29         @ AFE
+    mcr     p15, 0, r0, c1, c0, 0
+    isb
+    ldr     r8, =walks_ttbr1
+    bl      walk
+    mrc     p15, 0, r0, c1, c0, 0
+    bic     r0, r0, #1 << 29
+    mcr     p15, 0, r0, c1, c0, 0
+    ldr     r0, =upper_l1
+    mcr     p15, 0, r0, c2, c0, 1    @ TTBR1
+    mov     r0, #1
+    mcr     p15, 0, r0, c2, c0, 2    @ TTBCR
+    isb
+    ldr     r8, =walks_end
+    bl      walk
+    mov     r0, #0
+    mcr     p15, 0, r0, c2, c0, 2
+    isb
+    b       1f
+    .ltorg
+1:
+
+    @ FIQ mode has its own r8 to r14, and Supervisor mode its own r13 and
+    @ r14. STM and LDM with ^ use those of User mode instead.
+    msr     cpsr_c, #0xd1            @ FIQ mode
+    .irp    reg, r8, r9, r10, r11, r12, sp, lr
+    mov     \reg, #0
+    .endr
+    user_registers 0xd1
+    msr     cpsr_c, #0xd1
+    .irp    reg, r8, r9, r10, r11, r12, sp, lr
+    cmp     \reg, #0
+    bne     fail
+    .endr
+    user_registers 0xd3
+    msr     cpsr_c, #0xd3            @ Supervisor mode
+    ldr     r10, =phase
+    mov     r11, #UART
+
+    @ An SVC in an IT block is run only if r0 is 0. The handler then finds
+    @ the state of the next instruction in SPSR, and returns to it.
+    ldr     r2, =it_svc
+    mov     r0, #0
+    blx     r2
+    bic     r0, r0, #0x1c0           @ A, I and F
+    ldr     r3, =0x64001433          @ Z and C, IT = 0x16, Thumb, mode 0x13
+    cmp     r0, r3
+    cmpeq   r1, #2
+    bne     fail
+    mov     r0, #1
+    blx     r2
+    cmp     r0, #1
+    cmpeq   r1, #5
     bne     fail
 
     @ Combine the flags of comparisons, additions and subtractions, and the
@@ -602,8 +821,25 @@ _start:
     subs    r0, r0, #1
     bne     1b
 
+    @ The same in Thumb state, with CBZ, CBNZ and a B with a condition. Each
+    @ is taken for one of the four values of r0 and not for others.
+    ldr     r8, =side_thumb
+    mov     r6, #3
+2:  mov     r7, #0
+    mov     r0, #0
+1:  blx     r8
+    add     r7, r1, r7, lsl #8
+    add     r0, r0, #1
+    cmp     r0, #4
+    bne     1b
+    ldr     r1, =0x70436107
+    cmp     r7, r1
+    bne     fail
+    subs    r6, r6, #1
+    bne     2b
+
     @ Let a pending interrupt in: SGI 0, which this CPU sends to itself,
-    @ in three ways, and then that of the UART, which is number 33. Until
+    @ in four ways, and then that of the UART, which is number 33. Until
     @ then, the GIC has found no shared interrupt pending.
     ldr     r7, =GIC
     mov     r0, #1
@@ -624,6 +860,7 @@ _start:
     unmasks with_cps
     unmasks with_msr
     unmasks with_return
+    unmasks with_ldm
     add     r5, r11, #0x38           @ UARTIMSC
     mov     r8, #0x20                @ TXIM
     unmasks with_cps
@@ -711,6 +948,36 @@ _start:
     add     r0, r0, #1
     cmp     r0, #9
     bne     1b
+
+    @ The forms that change their base register, by the size in both
+    @ directions and by a register. The numbers are there twice, up to r6.
+    sub     r8, r6, #64
+    vldmia  r8!, {d28-d31}
+    vst1.64 {d28-d31}, [r6]!
+    ldr     r0, =BOUNDARY-32
+    cmp     r6, r0
+    bne     fail
+    vldmdb  r6!, {d24-d27}
+    holds   d24, 2, 1
+    holds   d25, 4, 3
+    holds   d26, 6, 5
+    holds   d27, 8, 7
+    mov     r0, #40
+    vld1.64 {d18-d19}, [r8], r0
+    holds   d18, 2, 1
+    holds   d19, 4, 3
+    vstmdb  r8!, {d26-d27}
+    ldr     r0, =BOUNDARY-64
+    cmp     r6, r0
+    ldr     r0, =BOUNDARY-72
+    cmpeq   r8, r0
+    bne     fail
+    ldm     r8, {r0-r3}
+    cmp     r0, #5
+    cmpeq   r1, #6
+    cmpeq   r2, #7
+    cmpeq   r3, #8
+    bne     fail
 
     @ The same with two pages that are not next to each other in memory.
     @ Only the first address has to be aligned. The code after the load must
@@ -808,6 +1075,7 @@ enable_mmu:
     bx      lr
 
 fail:
+    mov     r11, #UART
     mov     r0, #'!'
 finish:
     str     r0, [r11]
@@ -835,6 +1103,9 @@ hyp:
     str     r1, [r6, #4]
     str     r1, [r7, #4]
     returns 1
+    mrc     p15, 4, r0, c1, c1, 0
+    orr     r0, r0, #1 << 26         @ HCR.TVM
+    mcr     p15, 4, r0, c1, c1, 0
     adr     r0, 1f
     msr     elr_hyp, r0
     mov     r0, #0xd3                @ supervisor mode, IRQ and FIQ masked
@@ -842,6 +1113,8 @@ hyp:
     eret
 1:  returns 2
     returns 3
+    mcr     p15, 0, r0, c6, c0, 0    @ DFAR, which HCR.TVM traps
+    mov     r0, #0
     hvc     #0
 
     .balign 32
@@ -851,11 +1124,11 @@ hyp_vectors:
     b       hyp_off                  @ HVC from Hyp mode
     b       .
     b       .
-    b       hyp_call                 @ HVC from supervisor mode
+    b       hyp_call                 @ HVC or trap from supervisor mode
     b       .
     b       .
 hyp_call:
-    cmp     r0, #3                   @ the last call above came back
+    cmp     r0, #3                   @ the last call above and the trap
     bne     hyp_off
     returns 4
     ldr     r1, =0x53534150          @ PASS
@@ -927,6 +1200,170 @@ user:
     svc     #0
     .ltorg
 
+    @ Load from VA 0 many times, and then from r2.
+    .balign 1024
+long_block:
+    .rept   128
+    ldr     r1, [r4]
+    .endr
+long_load:
+    ldr     r0, [r2]
+    bx      lr
+
+    @ Move the two words at r5 to r5 + 8, and add 8 to r5.
+pair:
+    ldrd    r0, r1, [r5], #8
+    strd    r0, r1, [r5]
+    bx      lr
+
+    @ Go through the entries of walks from r5 to r8. Each has a descriptor,
+    @ the place for it, an address that then leads to WALKED, and what the
+    @ accesses there have to result in: a read and a write at PL1, the same
+    @ at PL0, and running code at PL1 and at PL0. For each of them, a bit is
+    @ set if it faults. Above these six bits, there are three bytes: what is
+    @ in memory at the end, and what the reads at PL0 and at PL1 return, or
+    @ 0 if they fault. It is 0x5a at first. PL1 writes 0x5b and PL0 0x5c.
+walk:
+    mov     r10, lr
+2:  ldm     r5!, {r1-r2, r6}
+    ldr     r3, =WALKED
+    mov     r0, #0x5a
+    str     r0, [r3]
+    mov     r0, #0
+    str     r0, [r2]
+    dsb     ishst
+    mcr     p15, 0, r6, c8, c7, 1    @ TLBIMVA
+    dsb     ish
+    isb
+    str     r1, [r2]
+    dsb     ishst
+    isb
+    mov     r1, #0
+    mov     r7, #0
+    faults  ldr r1, [r6]
+    mov     r3, #0x5b
+    faults  str r3, [r6]
+    mov     r3, #0
+    faults  ldrt r3, [r6], #0
+    add     r1, r3, r1, lsl #8
+    mov     r3, #0x5c
+    faults  strt r3, [r6], #0
+    ldr     r2, =WALKED
+    ldr     r3, [r2]
+    add     r3, r3, r1, lsl #8
+    add     r2, r6, #4
+    adr     r9, 1f
+    blx     r2                       @ sets r2 to 0, if it is run
+1:  cmp     r2, #1
+    adc     r7, r7, r7
+    mov     r0, #0xd0                @ User mode, IRQ and FIQ masked
+    msr     spsr_cxsf, r0
+    add     lr, r6, #12
+    adr     r9, 1f
+    movs    pc, lr
+1:  mov     r1, r0                   @ IFAR after a fault, still in User mode
+    adr     r9, 1f
+    svc     #0
+1:  add     r2, r6, #12
+    cmp     r1, r2
+    mov     r7, r7, lsl #1
+    orreq   r7, r7, #1
+    orr     r7, r7, r3, lsl #8
+    ldr     r0, [r5], #4
+    cmp     r7, r0
+    bne     fail
+    cmp     r5, r8
+    bne     2b
+    mov     lr, r10
+    ldr     r10, =phase
+    bx      lr
+    .ltorg
+
+    @ The entries for walk. AP is the field AP[2:0] of the descriptor. The
+    @ value 4 is reserved, and QEMU gives no access then.
+    .macro result bits
+    .set    pl1, 0x5a
+    .set    pl0, 0x5b
+    .set    last, 0x5c
+    .if \bits & 0b010000
+    .set    pl0, 0x5a
+    .endif
+    .if \bits & 0b000100
+    .set    last, pl0
+    .endif
+    .if \bits & 0b001000
+    .set    pl0, 0
+    .endif
+    .if \bits & 0b100000
+    .set    pl1, 0
+    .endif
+    .word   pl1<<24|pl0<<16|last<<8|\bits
+    .endm
+    .macro small ap, bits, more=0
+    .word   WALKED+0x44e+((\ap&3)<<4)+((\ap&4)<<7)+\more, low_pt+5*4, 0x5000
+    result  \bits
+    .endm
+    .macro section ap, bits, more=0
+    .word   0x42f1100e+((\ap&3)<<10)+((\ap&4)<<13)+\more
+    .word   l1+0x200*4, 0x20013000
+    result  \bits
+    .endm
+walks:
+    small   0, 0b111111
+    small   1, 0b001101
+    small   2, 0b000100
+    small   3, 0b000000
+    small   4, 0b111111
+    small   5, 0b011101
+    small   6, 0b010100
+    small   7, 0b010100
+    section 0, 0b111111
+    section 1, 0b001101
+    section 2, 0b000100
+    section 3, 0b000000
+    section 4, 0b111111
+    section 5, 0b011101
+    section 6, 0b010100
+    section 7, 0b010100
+    section 3, 0b000011, 1<<4        @ XN
+    section 3, 0b000010, 1           @ PXN
+    section 0, 0b000000, 1<<5        @ domain 1
+    section 3, 0b111111, 2<<5        @ domain 2
+    small   3, 0b000011, 1           @ XN
+    small   3, 0b000000
+    @ Small pages have PXN and the domain in the first-level descriptor.
+    .word   low_pt+1+(1<<2), l1, 0x5000
+    result  0b000010
+    .word   low_pt+1+(2<<5), l1, 0x5000
+    result  0b111111
+    small   0, 0b111111
+    .word   low_pt+1+(1<<5), l1, 0x5000
+    result  0b000000
+    .word   low_pt+1, l1, 0x5000
+    result  0b111111
+    @ A large page and a supersection. QEMU reads only one of the 16 entries
+    @ that they need.
+    .word   0x42f1143d, low_pt+0x53*4, 0x53000
+    result  0b000000
+    .word   0x42051c0e, l1+0x2f*4, 0x2f13000
+    result  0b000000
+walks_afe:
+    small   2, 0b111111              @ the access flag is clear
+    small   3, 0b000000
+    section 6, 0b111111
+walks_ttbr1:
+    @ The first entry is for the same address as the second one, but in the
+    @ table of TTBR0, where it must not be used.
+    .word   0x42e11c0e, l1+0xa00*4, 0x5000
+    result  0b000000
+    .word   0x42f11c0e, upper_l1+0xa00*4, 0xa0013000
+    result  0b000000
+    small   3, 0b000000
+walks_end:
+
+numbers:
+    .word   1, 2, 3, 4, 5, 6, 7, 8, 9
+
 literal:
     ldr     r0, 1f
     bx      lr
@@ -981,6 +1418,16 @@ with_return:
     movs    pc, lr
 1:  mov     r3, #1
     bx      r0
+with_ldm:
+    mov     r0, lr
+    adr     lr, 1f
+    ldr     sp, =frame
+    str     lr, [sp]
+    msr     spsr_cxsf, r1
+    ldm     sp, {pc}^
+1:  mov     r3, #1
+    bx      r0
+    .ltorg
 
     @ Loop until the handler changes r6. Only ask for the interrupt, by
     @ storing r0 as the phase, when the jumps of the loop have been linked.
@@ -1061,6 +1508,38 @@ thumb_fn:
     movne   r1, #4
     bx      lr
 
+    @ Return 0x70, 0x43, 0x61 or 7 in r1 for r0 = 0 to 3.
+    .thumb_func
+side_thumb:
+    movs    r1, #0
+    cbz     r0, 1f
+    adds    r1, r1, #1
+    cmp     r0, #2
+    beq     2f
+    adds    r1, r1, #2
+    subs    r2, r0, #3
+    cbnz    r2, 3f
+    adds    r1, r1, #4
+    bx      lr
+1:  adds    r1, r1, #16
+2:  adds    r1, r1, #32
+3:  adds    r1, r1, #64
+    bx      lr
+
+    @ If r0 is 0, make a system call. Return 2 in r1 after that, or else 5.
+    @ Both would be 7 if the state of the IT block were lost.
+    .thumb_func
+it_svc:
+    mov     r3, lr                   @ SVC changes it
+    movs    r1, #0
+    cmp     r0, #0
+    itete   eq
+    svceq   #0
+    addne   r1, r1, #1
+    addeq   r1, r1, #2
+    addne   r1, r1, #4
+    bx      r3
+
     @ The access has a check that may raise an exception. After it, movs
     @ has to set NE, which it would not do in an IT block, and the code
     @ that the branch leads to must not depend on EQ.
@@ -1094,7 +1573,9 @@ it_write:
     .bss
     .balign 16384
 l1:       .space 16384
+upper_l1: .space 16384
 low_pt:   .space 1024
 alias_pt: .space 1024
 phase:    .space 4
 scratch:  .space 4
+frame:    .space 32

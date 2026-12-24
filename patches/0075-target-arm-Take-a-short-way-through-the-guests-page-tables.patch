@@ -1,0 +1,304 @@
+target/arm: take a short way through the guest's page tables
+
+When the TLB has no entry for an address, QEMU walks the guest's page
+tables. Its walker handles every variant of the architecture, such as
+two stages of translation, security states and long descriptors. It also
+looks up the address of each descriptor in a TLB of its own.
+
+A CPU without EL2 and EL3 that uses short descriptors in RAM needs two
+loads and a few tests for the same result. Try this first, for small
+pages and sections. All other cases go to the existing walker as before:
+large pages and supersections, big-endian tables, SCTLR.AFE, WXN and
+UWXN, tables that are not in RAM, and every fault. The short way changes
+nothing in these cases, so only the existing walker describes faults.
+
+The system registers are read again for each walk. Only the place of the
+guest's RAM in QEMU's memory is remembered, for as long as the memory
+map stays the same. This would not be enough with an IOMMU between the
+CPU and its RAM, but no machine with such a CPU has one.
+
+The short way is for ARMv7-A CPUs and, like 0049, needs ARM_TCG_PL0_TLB.
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -706,6 +706,9 @@ void cpu_exec_step_atomic(CPUState *cpu)
+          * now: a grace period must not depend on when the other vCPUs stop.
+          */
+         rcu_read_lock();
++#ifdef ARM_TCG_PL0_TLB
++        arm_forget_walk_ram(cpu);
++#endif
+         g_assert(cpu == current_cpu);
+         g_assert(!cpu->running);
+         cpu->running = true;
+@@ -1546,6 +1549,9 @@ int cpu_exec(CPUState *cpu)
+     }
+ 
+     RCU_READ_LOCK_GUARD();
++#ifdef ARM_TCG_PL0_TLB
++    arm_forget_walk_ram(cpu);
++#endif
+     cpu_exec_enter(cpu);
+ 
+     /*
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1050,6 +1050,42 @@ void arm_tlb_drop_asid(CPUState *cpu)
+     fetch_map_flush(cpu, 1 << 0);
+ }
+ 
++/* Find the RAM at @addr for arm_short_walk(). Called from an RCU section. */
++bool arm_find_walk_ram(CPUState *cpu, hwaddr addr)
++{
++    ARMWalkRAM *ram = &env_archcpu(cpu_env(cpu))->walk_ram;
++    /* Read this first: if the map changes now, the next walk comes here. */
++    const FlatView *view = address_space_to_flatview(cpu->as);
++    MemTxAttrs attrs = { .space = ARMSS_NonSecure };
++    hwaddr xlat, ofs, len = TARGET_PAGE_SIZE;
++    MemoryRegionSection *section;
++    int prot = PAGE_READ;
++
++    assert_cpu_is_self(cpu);
++    section = address_space_translate_for_iotlb(cpu,
++                  cpu_asidx_from_attrs(cpu, attrs), addr & TARGET_PAGE_MASK,
++                  &xlat, &len, attrs, &prot);
++    ofs = (addr & TARGET_PAGE_MASK) - section->offset_within_address_space;
++    /* An IOMMU leads to a section of another address space. */
++    if (!memory_region_is_ram(section->mr) || !(prot & PAGE_READ) ||
++        ofs >= int128_get64(section->size) ||
++        xlat != ofs + section->offset_within_region) {
++        return false;
++    }
++    ram->view = view;
++    ram->base = section->offset_within_address_space;
++    ram->size = int128_get64(section->size);
++    ram->host = memory_region_get_ram_ptr(section->mr) +
++                section->offset_within_region;
++    return true;
++}
++
++/* Call this right after rcu_read_lock(), before anything can miss the TLB. */
++void arm_forget_walk_ram(CPUState *cpu)
++{
++    env_archcpu(cpu_env(cpu))->walk_ram.view = NULL;
++}
++
+ /* PL1 has just fetched from the page of @pc. Is that mapped for one ASID? */
+ bool arm_tlb_pl1_per_asid(CPUState *cpu, vaddr pc)
+ {
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -899,8 +899,24 @@ typedef struct ARMPL1ASIDPages {
+     uint32_t page[ARM_PL1_ASID_PAGES];
+ } ARMPL1ASIDPages;
+ 
++/*
++ * The RAM where page table walks last found their tables: @size bytes from
++ * physical address @base, at @host, while the memory map is @view. A vCPU
++ * thread forgets it whenever it enters an RCU critical section to run or
++ * translate guest code. Until the end of that section, no other map can get
++ * the address of @view. Only the vCPU's own thread uses this.
++ */
++typedef struct ARMWalkRAM {
++    const FlatView *view;
++    hwaddr base;
++    hwaddr size;
++    char *host;
++} ARMWalkRAM;
++
+ void arm_tlb_drop_asid(CPUState *cpu);
+ bool arm_tlb_pl1_per_asid(CPUState *cpu, vaddr pc);
++bool arm_find_walk_ram(CPUState *cpu, hwaddr addr);
++void arm_forget_walk_ram(CPUState *cpu);
+ #endif
+ 
+ /**
+@@ -1190,6 +1206,7 @@ struct ArchCPU {
+ #ifdef ARM_TCG_PL0_TLB
+     ARMPL0TLB pl0_tlb;
+     ARMPL1ASIDPages pl1_asid_pages;
++    ARMWalkRAM walk_ram;
+ #endif
+ };
+ 
+--- a/target/arm/internals.h
++++ b/target/arm/internals.h
+@@ -1604,6 +1604,16 @@ bool get_phys_addr(CPUARMState *env, vaddr address,
+                    GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
+     __attribute__((nonnull));
+ 
++#ifdef ARM_TCG_PL0_TLB
++/*
++ * As get_phys_addr(), but only for the most common case. Return false if this
++ * is something else or would fault: then nothing has been changed.
++ */
++bool arm_short_walk(CPUARMState *env, uint32_t address,
++                    MMUAccessType access_type, ARMMMUIdx mmu_idx,
++                    CPUTLBEntryFull *full);
++#endif
++
+ /**
+  * get_phys_addr_with_space_nogpc: get the physical address for a virtual
+  *                                 address
+--- a/target/arm/ptw.c
++++ b/target/arm/ptw.c
+@@ -11,6 +11,7 @@
+ #include "qemu/range.h"
+ #include "qemu/main-loop.h"
+ #include "exec/exec-all.h"
++#include "exec/memory.h"
+ #include "exec/page-protection.h"
+ #include "cpu.h"
+ #include "internals.h"
+@@ -3629,6 +3630,132 @@ bool get_phys_addr(CPUARMState *env, vaddr address,
+                              memop, result, fi);
+ }
+ 
++#ifdef ARM_TCG_PL0_TLB
++/* Read a descriptor. Return false if it is not in RAM. */
++static bool short_walk_ldl(ARMCPU *cpu, hwaddr addr, uint32_t *desc)
++{
++    const ARMWalkRAM *ram = &cpu->walk_ram;
++
++    if (unlikely(ram->view != address_space_to_flatview(CPU(cpu)->as) ||
++                 addr - ram->base >= ram->size) &&
++        !arm_find_walk_ram(CPU(cpu), addr)) {
++        return false;
++    }
++    *desc = le32_to_cpu(qatomic_read((uint32_t *)
++                                     (ram->host + (addr - ram->base))));
++    return true;
++}
++
++/*
++ * Most TLB fills walk short descriptors in RAM, on a CPU that has neither
++ * EL2 nor EL3, and find a small page or a section. This gives the same result
++ * as get_phys_addr_v6() with what comes before and after it, for those only.
++ *
++ * All registers are read anew, so changing them counts from the next walk on.
++ * Faults are left to the ordinary walk, which alone describes them.
++ */
++bool arm_short_walk(CPUARMState *env, uint32_t address,
++                    MMUAccessType access_type, ARMMMUIdx mmu_idx,
++                    CPUTLBEntryFull *full)
++{
++    /* What AP[2:0] allows at PL1 and at PL0, unless SCTLR.AFE is set. */
++    static const uint8_t ap_prot[2][8] = {
++        { 0, PAGE_READ | PAGE_WRITE, PAGE_READ | PAGE_WRITE,
++          PAGE_READ | PAGE_WRITE, 0, PAGE_READ, PAGE_READ, PAGE_READ },
++        { 0, 0, PAGE_READ,
++          PAGE_READ | PAGE_WRITE, 0, 0, PAGE_READ, PAGE_READ },
++    };
++    const uint64_t v7 = 1ull << ARM_FEATURE_V7;
++    const uint64_t other = 1ull << ARM_FEATURE_V8 | 1ull << ARM_FEATURE_M |
++                           1ull << ARM_FEATURE_PMSA |
++                           1ull << ARM_FEATURE_EL2 | 1ull << ARM_FEATURE_EL3;
++    ARMCPU *cpu = env_archcpu(env);
++    uint32_t sctlr = env->cp15.sctlr_el[1];
++    uint32_t ttbcr = env->cp15.tcr_el[1];
++    unsigned n = ttbcr & TTBCR_N;
++    bool is_user = mmu_idx == ARMMMUIdx_E10_0;
++    uint32_t table, desc, ap, phys_addr;
++    unsigned domain_prot, prot, lg_page_size;
++    bool xn, pxn, per_asid;
++
++    if ((env->features & (v7 | other)) != v7 ||
++        (!is_user && mmu_idx != ARMMMUIdx_E10_1) ||
++        (sctlr & (SCTLR_M | SCTLR_EE | SCTLR_AFE | SCTLR_WXN | SCTLR_UWXN)) !=
++        SCTLR_M || (ttbcr & TTBCR_EAE)) {
++        return false;
++    }
++
++    if (address < 0x02000000) {
++        address += env->cp15.fcseidr_ns;
++    }
++    if (n && address >> (32 - n)) {
++        if (ttbcr & TTBCR_PD1) {
++            return false;
++        }
++        table = env->cp15.ttbr1_el[1] & 0xffffc000;
++    } else {
++        if (ttbcr & TTBCR_PD0) {
++            return false;
++        }
++        table = env->cp15.ttbr0_el[1] & ~(0x3fffu >> n);
++    }
++    table |= (address >> 18) & 0x3ffc;
++    if (!short_walk_ldl(cpu, table, &desc)) {
++        return false;
++    }
++    domain_prot = (env->cp15.dacr_ns >> (((desc >> 5) & 15) * 2)) & 3;
++    if (!(domain_prot & 1)) {
++        return false;
++    }
++
++    if ((desc & 3) == 1) {
++        pxn = (desc & (1 << 2)) && cpu_isar_feature(aa32_pxn, cpu);
++        table = (desc & 0xfffffc00) | ((address >> 10) & 0x3fc);
++        if (!short_walk_ldl(cpu, table, &desc) || !(desc & 2)) {
++            /* Not in RAM, a fault, or a large page. */
++            return false;
++        }
++        ap = ((desc >> 4) & 3) | ((desc >> 7) & 4);
++        xn = desc & 1;
++        per_asid = desc & (1 << 11);
++        lg_page_size = 12;
++    } else {
++        pxn = desc & 1;
++        if (!(desc & 2) || (desc & (1 << 18)) ||
++            (pxn && !cpu_isar_feature(aa32_pxn, cpu))) {
++            /* A fault or a supersection. */
++            return false;
++        }
++        ap = ((desc >> 10) & 3) | ((desc >> 13) & 4);
++        xn = desc & (1 << 4);
++        per_asid = desc & (1 << 17);
++        lg_page_size = 20;
++    }
++    phys_addr = deposit32(desc, 0, lg_page_size, address);
++
++    if (domain_prot == 3) {
++        prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
++    } else {
++        prot = ap_prot[is_user][ap];
++        if ((prot & PAGE_READ) && !xn && (is_user || !pxn)) {
++            prot |= PAGE_EXEC;
++        }
++    }
++    if (!(prot & (1 << access_type))) {
++        return false;
++    }
++
++    *full = (CPUTLBEntryFull) {
++        .phys_addr = phys_addr,
++        .attrs = { .space = ARMSS_NonSecure, .user = is_user },
++        .prot = prot,
++        .lg_page_size = lg_page_size,
++        .extra.arm.per_asid = per_asid,
++    };
++    return true;
++}
++#endif
++
+ hwaddr arm_cpu_get_phys_page_attrs_debug(CPUState *cs, vaddr addr,
+                                          MemTxAttrs *attrs)
+ {
+--- a/target/arm/tcg/tlb_helper.c
++++ b/target/arm/tcg/tlb_helper.c
+@@ -331,6 +331,16 @@ bool arm_cpu_tlb_fill_align(CPUState *cs, CPUTLBEntryFull *out, vaddr address,
+     GetPhysAddrResult res = {};
+     ARMMMUFaultInfo local_fi, *fi;
+ 
++#ifdef ARM_TCG_PL0_TLB
++    /* The checks for alignment are those below. */
++    if (!(address & ((1 << memop_alignment_bits(memop)) - 1)) &&
++        (access_type != MMU_INST_FETCH || cpu->env.thumb || !(address & 3)) &&
++        arm_short_walk(&cpu->env, address, access_type,
++                       core_to_arm_mmu_idx(&cpu->env, mmu_idx), out)) {
++        return true;
++    }
++#endif
++
+     /*
+      * Allow S1_ptw_translate to see any fault generated here.
+      * Since this may recurse, read and clear.

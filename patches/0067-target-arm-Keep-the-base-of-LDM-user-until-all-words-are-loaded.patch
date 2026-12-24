@@ -1,0 +1,41 @@
+target/arm: keep the base of LDM (user) until all words are loaded
+
+This is a bug in upstream QEMU 10.0.16. An LDM with ^ and without the PC
+loads the registers of user mode. If its base register was in the list,
+the base changed as soon as its new value had been read. When a later
+word was on a page that is not mapped, the instruction started again
+after the page fault, and then used the wrong address.
+
+Change the base after the last access, as all other forms of LDM do.
+---
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -7009,11 +7009,11 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
+ 
+         tmp = tcg_temp_new_i32();
+         gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
+-        if (user) {
+-            gen_helper_set_user_reg(tcg_env, tcg_constant_i32(i), tmp);
+-        } else if (i == a->rn) {
++        if (i == a->rn) {
+             loaded_var = tmp;
+             loaded_base = true;
++        } else if (user) {
++            gen_helper_set_user_reg(tcg_env, tcg_constant_i32(i), tmp);
+         } else if (i == 15 && exc_return) {
+             store_pc_exc_ret(s, tmp);
+         } else {
+@@ -7030,7 +7030,12 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
+ 
+     if (loaded_base) {
+         /* Note that we reject base == pc above.  */
+-        store_reg(s, a->rn, loaded_var);
++        if (user) {
++            gen_helper_set_user_reg(tcg_env, tcg_constant_i32(a->rn),
++                                    loaded_var);
++        } else {
++            store_reg(s, a->rn, loaded_var);
++        }
+     }
+ 
+     if (exc_return) {

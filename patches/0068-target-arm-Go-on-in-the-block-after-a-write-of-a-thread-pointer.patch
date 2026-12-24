@@ -1,0 +1,48 @@
+target/arm: go on in the block after a write of a thread pointer
+
+A write to a system register ends the block and returns to the main
+loop, which looks up the next one, because the register may decide how
+the next instruction is translated. TPIDRURW, TPIDRURO and TPIDRPRW only
+keep a value for the guest's software, and no TB flag depends on them.
+With CONFIG_CURRENT_POINTER_IN_TPIDRURO, which exists since version
+5.16, Linux keeps the pointer to its current task in TPIDRURO. It writes
+the register each time it enters the kernel from user mode, and again
+when it returns.
+
+Let the block go on after writes to these three registers.
+---
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -2233,8 +2233,13 @@ static const ARMCPRegInfo v6k_cp_reginfo[] = {
+       .access = PL0_RW,
+       .fgt = FGT_TPIDR_EL0,
+       .fieldoffset = offsetof(CPUARMState, cp15.tpidr_el[0]), .resetvalue = 0 },
++    /*
++     * The three AArch32 thread pointers don't end the TB: no TB flag depends
++     * on them, and Linux writes TPIDRURO on every entry from user mode and on
++     * every return to it.
++     */
+     { .name = "TPIDRURW", .cp = 15, .crn = 13, .crm = 0, .opc1 = 0, .opc2 = 2,
+-      .access = PL0_RW,
++      .access = PL0_RW, .type = ARM_CP_SUPPRESS_TB_END,
+       .fgt = FGT_TPIDR_EL0,
+       .bank_fieldoffsets = { offsetoflow32(CPUARMState, cp15.tpidrurw_s),
+                              offsetoflow32(CPUARMState, cp15.tpidrurw_ns) },
+@@ -2246,7 +2251,7 @@ static const ARMCPRegInfo v6k_cp_reginfo[] = {
+       .fieldoffset = offsetof(CPUARMState, cp15.tpidrro_el[0]),
+       .resetvalue = 0},
+     { .name = "TPIDRURO", .cp = 15, .crn = 13, .crm = 0, .opc1 = 0, .opc2 = 3,
+-      .access = PL0_R | PL1_W,
++      .access = PL0_R | PL1_W, .type = ARM_CP_SUPPRESS_TB_END,
+       .fgt = FGT_TPIDRRO_EL0,
+       .bank_fieldoffsets = { offsetoflow32(CPUARMState, cp15.tpidruro_s),
+                              offsetoflow32(CPUARMState, cp15.tpidruro_ns) },
+@@ -2257,7 +2262,7 @@ static const ARMCPRegInfo v6k_cp_reginfo[] = {
+       .fgt = FGT_TPIDR_EL1,
+       .fieldoffset = offsetof(CPUARMState, cp15.tpidr_el[1]), .resetvalue = 0 },
+     { .name = "TPIDRPRW", .opc1 = 0, .cp = 15, .crn = 13, .crm = 0, .opc2 = 4,
+-      .access = PL1_RW,
++      .access = PL1_RW, .type = ARM_CP_SUPPRESS_TB_END,
+       .bank_fieldoffsets = { offsetoflow32(CPUARMState, cp15.tpidrprw_s),
+                              offsetoflow32(CPUARMState, cp15.tpidrprw_ns) },
+       .resetvalue = 0 },

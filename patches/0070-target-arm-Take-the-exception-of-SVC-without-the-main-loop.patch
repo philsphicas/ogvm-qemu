@@ -1,0 +1,123 @@
+target/arm: take the exception of SVC without the main loop
+
+A block that ends with SVC raised the exception with siglongjmp(). The
+main loop then took it and looked up the first block of the handler.
+None of this is needed. At the end of a block, the whole state of the
+CPU is up to date, so there is nothing to restore.
+
+Take the exception in the helper, look up the handler's block and jump
+to it, as after a computed branch. No interrupt has to be taken before
+the handler starts, because the exception masks IRQs and leaves the mask
+of FIQs as it was. Any request that has not been noticed yet, such as an
+FIQ that is allowed, stops the next block at its start, as after every
+other jump.
+
+The helper raises the exception as before if
+arm_cpu_do_interrupt_unlocked() does not allow this. That is the case
+with EL2 or EL3, with hooks for a change of the exception level that
+have work to do, and while interrupts are logged. The old code also
+stays with icount, one-insn-per-tb, "log nochain", single-stepping or
+plugins, in a page with a breakpoint, with pages smaller than 4 KiB, and
+on XScale and M-profile CPUs.
+---
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -11036,7 +11036,8 @@ void arm_cpu_do_interrupt(CPUState *cs)
+ 
+     /*
+      * There is no need for CPU_INTERRUPT_EXITTB: both callers in cpu_exec
+-     * already make sure that no jump is linked across the exception.
++     * already make sure that no jump is linked across the exception, and
++     * helper_a32_svc() returns to a TB that leaves without a link.
+      */
+ }
+ #endif /* !CONFIG_USER_ONLY */
+--- a/target/arm/helper.h
++++ b/target/arm/helper.h
+@@ -101,6 +101,7 @@ DEF_HELPER_3(set_user_reg, void, env, i32, i32)
+ #if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
+ DEF_HELPER_FLAGS_3(lookup_a32_edge, TCG_CALL_NO_WG_SE, cptr, env, i32, i32)
+ DEF_HELPER_FLAGS_4(lookup_a32_jump, TCG_CALL_NO_WG_SE, cptr, env, i32, i32, ptr)
++DEF_HELPER_2(a32_svc, cptr, env, i32)
+ #endif
+ 
+ DEF_HELPER_FLAGS_1(rebuild_hflags_m32_newel, TCG_CALL_NO_RWG, void, env)
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -24,6 +24,7 @@
+ #include "cpu-features.h"
+ #include "exec/exec-all.h"
+ #include "exec/cpu_ldst.h"
++#include "accel/tcg/cpu-ops.h"
+ #include "system/cpu-timers.h"
+ #include "cpregs.h"
+ 
+@@ -526,6 +527,32 @@ void HELPER(exception_with_syndrome)(CPUARMState *env, uint32_t excp,
+     raise_exception(env, excp, syndrome, exception_target_el(env));
+ }
+ 
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++/*
++ * SVC as the last insn of a TB: take the exception here and return the code of
++ * its first TB. This does what cpu_handle_exception() does after a longjmp,
++ * except for replay, icount and GDB's single-step, for which no TB calls this.
++ * The exception masks interrupts, so there is none that had to wait for it.
++ * All new requests stop the next TB, as after every other jump between TBs.
++ */
++const void *HELPER(a32_svc)(CPUARMState *env, uint32_t syndrome)
++{
++    CPUState *cs = env_cpu(env);
++    const TCGCPUOps *tcg_ops = cs->cc->tcg_ops;
++    uint32_t target_el = exception_target_el(env);
++
++    cs->exception_index = EXCP_SWI;
++    env->exception.syndrome = syndrome;
++    env->exception.target_el = target_el;
++    if (!tcg_ops->do_interrupt_unlocked(cs)) {
++        raise_exception(env, EXCP_SWI, syndrome, target_el);
++    }
++    tcg_ops->do_interrupt(cs);
++    cs->exception_index = -1;
++    return helper_lookup_tb_ptr(env);
++}
++#endif
++
+ uint32_t HELPER(cpsr_read)(CPUARMState *env)
+ {
+     return cpsr_read(env) & ~CPSR_EXEC;
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -2716,6 +2716,24 @@ static void gen_branch_lookup(DisasContext *s)
+     tcg_gen_lookup_and_goto_ptr();
+ }
+ 
++/* The end of a TB with SVC. The PC and the IT state are those after it. */
++static void gen_svc_exit(DisasContext *s)
++{
++    uint32_t syndrome = syn_aa32_svc(s->svc_imm, s->thumb);
++
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    if (use_a32_exits(s)) {
++        TCGv_ptr next = tcg_temp_new_ptr();
++
++        plugin_gen_disable_mem_helpers();
++        gen_helper_a32_svc(next, tcg_env, tcg_constant_i32(syndrome));
++        tcg_gen_goto_ptr(next);
++        return;
++    }
++#endif
++    gen_exception(EXCP_SWI, syndrome);
++}
++
+ /*
+  * Within one aligned span, even a chain of 16-bit Thumb branches runs
+  * at most TCG_MAX_INSNS instructions between polls. Both the branch PC
+@@ -8702,7 +8720,7 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+             gen_helper_yield(tcg_env);
+             break;
+         case DISAS_SWI:
+-            gen_exception(EXCP_SWI, syn_aa32_svc(dc->svc_imm, dc->thumb));
++            gen_svc_exit(dc);
+             break;
+         case DISAS_HVC:
+             gen_exception_el(EXCP_HVC, syn_aa32_hvc(dc->svc_imm), 2);

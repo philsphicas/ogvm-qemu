@@ -1,0 +1,35 @@
+accel/tcg: hold the RCU lock in cpu_exec_step_atomic()
+
+This is a bug in upstream QEMU 10.0.16, for every guest architecture. If
+a guest instruction has to run alone, the vCPU thread executes it in
+cpu_exec_step_atomic(). When it misses the TLB there, QEMU looks up the
+memory map, as in cpu_exec(). This needs the RCU read lock. Without it,
+another thread can change the map and free the old one while the vCPU
+still uses it. cpu_exec() takes the lock, but this function never did.
+The bug was found by reading the code and has not been seen to do harm.
+
+Take the lock after start_exclusive(). Otherwise a grace period could
+not end before all other vCPUs have stopped.
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -701,6 +701,11 @@ void cpu_exec_step_atomic(CPUState *cpu)
+ 
+     if (sigsetjmp(cpu->jmp_env, 0) == 0) {
+         start_exclusive();
++        /*
++         * A TLB miss looks up the memory map, as in cpu_exec(). Take this only
++         * now: a grace period must not depend on when the other vCPUs stop.
++         */
++        rcu_read_lock();
+         g_assert(cpu == current_cpu);
+         g_assert(!cpu->running);
+         cpu->running = true;
+@@ -743,6 +748,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
+      */
+     g_assert(cpu_in_exclusive_context(cpu));
+     cpu->running = false;
++    rcu_read_unlock();
+     end_exclusive();
+ }
+ 
