@@ -366,11 +366,16 @@ packages:
   faults far into a long block. The guest also stores
   words at any address around the end of a page, writes to a page with code
   through three addresses, also with `STREX`, and lets the two CPUs wait for
-  an interrupt from each other 200 times. A fourth
+  an interrupt from each other 200 times. It runs 2,048 random programs, and
+  each of them again in such a way that no two of its instructions share a
+  block. Registers, flags, memory and the fault at the end have to be the
+  same. A fourth
   run, with `virtualization=on`, starts in Hyp mode and has a single stage. It
   checks that overwritten code is noticed there, although the same address
   leads to another page in supervisor mode, and that the write of an MMU
-  register traps to Hyp mode if it should.
+  register traps to Hyp mode if it should;
+- it boots a [Cortex-M3 guest](tests/arm-m.s) on `mps2-an385`. It traps
+  divisions by zero, and checks the registers that the exception saves.
 
 The archive ships what ogvm runs:
 
@@ -415,7 +420,7 @@ The archive is a function of the build id's inputs. These are fixed:
 
 Use Docker or Podman on x86_64 Linux. The portability check also needs
 Clang with the ARM target and LLD on the build host (`clang` and `lld`
-on Ubuntu). It assembles the test guest outside the archive; neither a
+on Ubuntu). It assembles the test guests outside the archive; neither a
 guest OS nor appliance firmware is needed.
 
 ```bash

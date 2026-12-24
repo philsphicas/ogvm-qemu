@@ -14,6 +14,7 @@
     .equ EXEC_B,   0x42200000
     .equ BOUNDARY, 0x43000000
     .equ WALKED,   0x42f13000        @ the page that all of walks lead to
+    .equ PAGE_END, 0x42401000        @ random programs: code below, data around it
     @ ARMv7 short descriptors: shareable normal memory, RW at both PLs.
     .equ SECTION,  0x11c0e
     .equ SMALL,    0x47e
@@ -277,6 +278,13 @@
     cmp     r0, r1
     bne     fail
     str     r0, [r7, #0x10]          @ GICC_EOIR
+    .endm
+
+    @ Make a random number of the last one.
+    .macro random reg
+    eor     \reg, \reg, \reg, lsl #13
+    eor     \reg, \reg, \reg, lsr #17
+    eor     \reg, \reg, \reg, lsl #5
     .endm
 
     @ Check that \routine lets a pending interrupt in at once.
@@ -779,6 +787,27 @@ _start:
     cmpeq   r0, #0x4000
     bne     fail
 
+    @ What has changed before a load that faults counts, although the code
+    @ after it replaces that again. r6 is a copy of the register that the
+    @ load would have replaced.
+    mov     r2, #0x4000
+    mov     r3, #3
+    mov     r7, #7
+    adr     r9, 1f
+    isb
+    add     r7, r7, #1
+    mov     r6, r3
+    ldr     r3, [r2]
+    mov     r7, #0
+    add     r0, r6, #1
+    mov     r6, #0
+    b       fail
+1:  cmp     r0, #0x4000
+    cmpeq   r3, #3
+    cmpeq   r6, #3
+    cmpeq   r7, #8
+    bne     fail
+
     @ Map one page in all the ways that are listed at walks, the last few of
     @ them with other settings: with SCTLR.AFE, and with TTBR1 for the upper
     @ half of the addresses.
@@ -913,9 +942,119 @@ _start:
     .set    n, n+1
     .endr
     bne     fail
+
+    @ Run 2,048 random programs of 24 instructions, taken from kinds. They
+    @ fault, at the latest behind the last one. Each instruction has a NOP
+    @ behind it. Then the program runs again with an ISB there instead, so
+    @ that no two of its instructions share a block. Registers, flags, memory
+    @ and the fault have to be the same both times. A hash of all of this
+    @ finds mistakes that both of them make. It assumes that CPSR.A is 0.
+    msr     cpsr_c, #0xd7            @ Abort mode
+    ldr     sp, =PAGE_END+264
+    msr     cpsr_c, #0xd3
+    ldr     r0, =program_vectors
+    mcr     p15, 0, r0, c12, c0, 0   @ VBAR
+    isb
+    ldr     r8, =PAGE_END-256
+    mov     r0, #0
+    str     r0, [r8, #572]           @ the hash of all programs
+    ldr     lr, =0x2545f491          @ the random number
+    mov     sp, #2*2048              @ the runs that are left
+1:  ldr     r5, =PAGE_END-512
+    tst     sp, #1
+    bne     3f
+    ldr     r6, =kinds
+    ldr     r7, =kinds_end
+    sub     r7, r7, r6
+    mov     r4, #24
+2:  random  lr
+    lsr     r0, lr, #16
+    mul     r0, r0, r7
+    lsr     r0, r0, #19
+    add     r0, r6, r0, lsl #3
+    ldm     r0, {r1, r2}
+    random  lr
+    and     r1, r1, lr
+    orr     r1, r1, r2
+    ldr     r2, =0xe320f000          @ nop
+    stm     r5!, {r1, r2}
+    subs    r4, r4, #1
+    bne     2b
+    ldr     r1, =0xe59a0000          @ ldr r0, [r10]
+    .rept   4
+    stm     r5!, {r1, r2}
+    .endr
+    b       4f
+3:  ldr     r2, =0xf57ff06f          @ isb
+    mov     r4, #28
+2:  str     r2, [r5, #4]
+    add     r5, r5, #8
+    subs    r4, r4, #1
+    bne     2b
+4:  ldr     r5, =PAGE_END-512
+    mov     r4, #14
+2:  mcr     p15, 0, r5, c7, c11, 1   @ DCCMVAU
+    add     r5, r5, #16
+    subs    r4, r4, #1
+    bne     2b
+    dsb     ish
+    mov     r0, #0
+    mcr     p15, 0, r0, c7, c5, 0    @ ICIALLU
+    dsb     ish
+    isb
+    mov     r12, lr
+    mov     r4, #520
+2:  random  r12
+    subs    r4, r4, #4
+    str     r12, [r8, r4]
+    bne     2b
+    .irp    reg, r0, r1, r2, r3, r4, r5, r6, r7
+    random  r12
+    and     \reg, r12, #31
+    random  r12
+    asr     \reg, r12, \reg          @ often close to 0
+    .endr
+    random  r12
+    and     r12, r12, #0xf0000000
+    msr     cpsr_f, r12
+    add     r9, r8, #252             @ PAGE_END-4
+    mov     r10, #0x4000             @ not mapped
+    ldr     r11, =UART+0xfe0         @ constant registers
+    add     r12, r8, #256
+    ldr     pc, =PAGE_END-512
+program_done:
+    ldr     r3, =0x01000193
+    mov     r1, #0
+    mov     r4, #564
+2:  ldr     r2, [r8, r4]
+    mla     r1, r1, r3, r2
+    subs    r4, r4, #4
+    bpl     2b
+    tst     sp, #1
+    streq   r1, [r8, #568]
+    beq     2f
+    ldr     r0, [r8, #568]
+    cmp     r0, r1
+    bne     fail
+    ldr     r2, [r8, #572]
+    mla     r2, r2, r3, r1
+    str     r2, [r8, #572]
+2:  subs    sp, sp, #1
+    bne     1b
+    ldr     r0, [r8, #572]
+    ldr     r1, =0xffc23972
+    cmp     r0, r1
+    bne     fail
+    ldr     r0, =vectors
+    mcr     p15, 0, r0, c12, c0, 0
+    isb
+    msr     cpsr_f, #0               @ Q may be set
     mov     r4, #0
     ldr     r10, =phase
     mov     r11, #UART
+    b       1f
+    .ltorg
+1:
 
     @ An SVC in an IT block is run only if r0 is 0. The handler then finds
     @ the state of the next instruction in SPSR, and returns to it.
@@ -1589,6 +1728,56 @@ literal:
 operands:
     .word   0, 1, 0x7fffffff, 0x80000000, 0x80000001, 0xffffffff
 
+    @ The instructions of the random programs: which bits are random, the
+    @ other bits, and how often to list them. They use r0 to r7 for data.
+    @ Stores below PAGE_END and accesses across it take QEMU's slow path,
+    @ because there is code on that page, and so do those to the UART.
+    .macro kind random, fixed, count=1
+    .rept   \count
+    .word   \random, \fixed
+    .endr
+    .endm
+kinds:
+    kind    0x00f77007, 0xe0000000, 5 @ AND to RSC
+    kind    0x00f77fe7, 0xe0000000, 2 @ the same with a shift
+    kind    0x00577fe7, 0xe1800000   @ ORR, BIC with a shift
+    kind    0x00107007, 0xe1a00000, 5 @ MOV
+    kind    0x00507fe7, 0xe1a00000, 2 @ MOV, MVN with a shift
+    kind    0x00670007, 0xe1100000, 2 @ TST, TEQ, CMP, CMN
+    kind    0x00670fe7, 0xe1100000   @ the same with a shift
+    kind    0x00f77fff, 0xe2000000, 4 @ AND to RSC with a constant
+    kind    0x00670fff, 0xe3100000, 2 @ TST, TEQ, CMP, CMN
+    kind    0x00507fff, 0xe3a00000, 2 @ MOV, MVN
+    kind    0x00f77767, 0xe0000010   @ AND to RSC, shifted by a register
+    kind    0x00177707, 0xe0200090   @ MLA
+    kind    0x00733707, 0xe0840090   @ UMULL, UMLAL, SMULL, SMLAL
+    kind    0x00407c07, 0xe7a70050   @ SBFX, UBFX
+    kind    0x00007407, 0xe7cf0010   @ BFI
+    kind    0x00007007, 0xe16f0f10   @ CLZ
+    kind    0x00007007, 0xe6ff0f30, 3 @ RBIT
+    kind    0x00070707, 0xe780f010, 3 @ USAD8
+    kind    0x00677007, 0xe1000050   @ QADD, QSUB, QDADD, QDSUB
+    kind    0x00270707, 0xe710f010   @ SDIV, UDIV
+    kind    0x00007000, 0xe10f0000   @ MRS from CPSR
+    kind    0x00000007, 0xe128f000   @ MSR to CPSR_f
+    kind    0xe0f77fe7, 0x00000000, 2 @ AND to RSC with a condition
+    kind    0x60f77fe7, 0x10000000
+    kind    0x20f77fe7, 0x90000000
+    kind    0xe0507fff, 0x03a00000   @ MOV, MVN with a condition
+    kind    0xe0000006, 0x0a000000, 2 @ B forwards with a condition
+    kind    0x60000006, 0x1a000000, 2
+    kind    0x20000006, 0x9a000000
+    kind    0x005071ff, 0xe5880000, 4 @ LDR, STR, LDRB, STRB in all of the data
+    kind    0x00507007, 0xe5890000, 3 @ the same around PAGE_END
+    kind    0x00d07004, 0xe52c0000, 2 @ the same through r12, and change it
+    kind    0x00d07004, 0xe40c0000, 2
+    kind    0x019000fb, 0xe80c0004, 2 @ LDM, STM
+    kind    0x00806024, 0xe14c00d0   @ LDRD, STRD
+    kind    0x0000701c, 0xe59b0000, 2 @ LDR from the UART
+    kind    0x00007000, 0xe50b0fc0   @ STR to UARTILPR, which nothing uses
+    kind    0x00107ffc, 0xe5aa0000, 5 @ LDR, STR that fault, and leave r10
+kinds_end:
+
     @ Call the routine at r9 five times to unmask IRQs. The first two times
     @ nothing is pending, so that its jumps get linked. Before the others,
     @ store r8 at r5 to raise an interrupt, and leave translated code with
@@ -1657,6 +1846,29 @@ wait_irq:
     cmp     r6, #0xff
     beq     wait_irq
     bx      lr
+
+    .balign 32
+program_vectors:
+    b       fail
+    b       fail
+    b       fail
+    b       fail
+    b       program_end
+    b       fail
+    b       fail
+    b       fail
+program_end:
+    cmp     r10, #0x4000             @ the base of the access that faults
+    bne     fail
+    stm     sp, {r0-r7, r12}
+    mrs     r0, spsr
+    mrc     p15, 0, r1, c6, c0, 0    @ DFAR
+    mov     r2, lr
+    add     r3, sp, #36
+    stm     r3, {r0-r2}
+    ldr     lr, =program_done
+    movs    pc, lr
+    .ltorg
 
     .balign 32
 vectors:
