@@ -1,0 +1,19 @@
+target/arm: do not leave translated code after a write to FPSCR
+
+A TB is also translated for the vector length and stride in FPSCR. So a
+write to FPSCR ends the TB, and it always returned to the main loop to
+find the next one. Where jumps between TBs are allowed, look for it from
+translated code, with the new values.
+---
+--- a/target/arm/tcg/translate-vfp.c
++++ b/target/arm/tcg/translate-vfp.c
+@@ -893,7 +893,8 @@ static bool trans_VMSR_VMRS(DisasContext *s, arg_VMSR_VMRS *a)
+         case ARM_VFP_FPSCR:
+             tmp = load_reg(s, a->rt);
+             gen_helper_vfp_set_fpscr(tcg_env, tmp);
+-            gen_lookup_tb(s);
++            /* LEN and STRIDE are in the TB flags. */
++            s->base.is_jmp = DISAS_UPDATE_NOCHAIN;
+             break;
+         case ARM_VFP_FPEXC:
+             /*

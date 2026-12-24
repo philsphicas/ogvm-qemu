@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus sixty-six patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus sixty-eight patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the builds it
 pins, checks them against the SHA256 sums pinned in ogvm and installs them
 at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
@@ -94,6 +94,8 @@ name. Keep the previous build for instances that require that board.
 | 0086 | Prepare the code generator for ARM registers that stay in registers of the host as long as translated code runs. |
 | 0087 | Prepare QEMU's register allocator for them. |
 | 0088 | Keep `r0`, `r2`, `r3` and the PC in registers of the host. |
+| 0089 | Let a block test whether VFP is switched on before it uses it, instead of translating code separately for both cases. |
+| 0090 | Avoid the return to the main loop after a write to the ARM FPSCR. |
 
 ### ARM translation tradeoffs
 
@@ -142,6 +144,12 @@ name. Keep the previous build for instances that require that board.
   it looks at registers in the CPU state, or can raise an exception, it must
   not have `TCG_CALL_NO_RWG`, and in the second case also not
   `TCG_CALL_NO_SIDE_EFFECTS`. 0085 corrects two that had the first of these.
+- **Floating-point unit.** Linux switches VFP off when it switches to another
+  thread, and on again when that thread first uses it. Upstream QEMU
+  translates a block separately for both states, whether it uses VFP or not.
+  With 0089, a block tests the bit in FPEXC when it gets to an instruction
+  that needs VFP, unless an earlier test in the block still holds. With
+  instruction counting, an instruction with such a test ends its block.
 - **Process switches.** With short descriptors, Linux changes the ASID when
   it switches to the address space of another process, and upstream QEMU
   then empties the whole TLB. On a CPU without EL2 and EL3, 0049 keeps the
@@ -275,7 +283,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-12d647579a23`. The archive's full SHA256 is in
+`10.0.16-d3b0580ac127`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -369,7 +377,8 @@ packages:
   an interrupt from each other 200 times. It runs 2,048 random programs, and
   each of them again in such a way that no two of its instructions share a
   block. Registers, flags, memory and the fault at the end have to be the
-  same. A fourth
+  same. Finally, it runs the same code with VFP switched on and off, in ARM and
+  Thumb state. A fourth
   run, with `virtualization=on`, starts in Hyp mode and has a single stage. It
   checks that overwritten code is noticed there, although the same address
   leads to another page in supervisor mode, and that the write of an MMU
