@@ -1,0 +1,26 @@
+target/arm: do not check accesses to MMU registers without EL2
+
+SCTLR, the registers for the translation tables, the fault registers and
+a few others have access_tvm_trvm() as their access function. Generated
+code therefore calls a helper before each access. The function only
+tests HCR_EL2.TVM and HCR_EL2.TRVM. A CPU without EL2 does not have this
+register, so nothing can trap. Linux reads SCTLR each time it enters the
+kernel from user mode, and the fault registers for each page fault.
+
+Leave the function out when the registers are defined, if the CPU has no
+EL2. A CPU with EL2 keeps the check.
+---
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -9225,6 +9225,11 @@ static void add_cpreg_to_hashtable(ARMCPU *cpu, const ARMCPRegInfo *r,
+     if (opaque) {
+         r2->opaque = opaque;
+     }
++    /* Only HCR_EL2 can trap here. Without EL2, spare each access the check. */
++    if (r2->accessfn == access_tvm_trvm &&
++        !arm_feature(env, ARM_FEATURE_EL2)) {
++        r2->accessfn = NULL;
++    }
+ 
+     if (make_const) {
+         /* This should not have been a very special register to begin. */

@@ -1,0 +1,186 @@
+target/arm: access the user registers of LDM and STM without a helper
+
+STM with ^ stores the registers of user mode, and LDM with ^ loads them
+if the PC is not in its list. Both called a helper for each of these
+registers. A Linux kernel in ARM state uses these forms to save and
+restore registers each time it is entered from user mode and returns.
+
+r0 to r7 are the same in all modes. r13 and r14 are always in the bank
+of user mode, because these instructions are not defined in user, system
+and Hyp mode. Only r8 to r12 depend on the current mode, and only on
+whether it is FIQ mode. Generate the code for this, and remove the
+helpers. A base register that is loaded still changes after the last
+access.
+---
+--- a/target/arm/helper.h
++++ b/target/arm/helper.h
+@@ -95,8 +95,6 @@ DEF_HELPER_3(set_r13_banked, void, env, i32, i32)
+ DEF_HELPER_3(mrs_banked, i32, env, i32, i32)
+ DEF_HELPER_4(msr_banked, void, env, i32, i32, i32)
+ 
+-DEF_HELPER_2(get_user_reg, i32, env, i32)
+-DEF_HELPER_3(set_user_reg, void, env, i32, i32)
+ 
+ #if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
+ DEF_HELPER_FLAGS_3(lookup_a32_edge, TCG_CALL_NO_WG_SE, cptr, env, i32, i32)
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -606,38 +606,6 @@ void HELPER(cpsr_write_eret)(CPUARMState *env, uint32_t val)
+     }
+ }
+ 
+-/* Access to user mode registers from privileged modes.  */
+-uint32_t HELPER(get_user_reg)(CPUARMState *env, uint32_t regno)
+-{
+-    uint32_t val;
+-
+-    if (regno == 13) {
+-        val = env->banked_r13[BANK_USRSYS];
+-    } else if (regno == 14) {
+-        val = env->banked_r14[BANK_USRSYS];
+-    } else if (regno >= 8
+-               && (env->uncached_cpsr & 0x1f) == ARM_CPU_MODE_FIQ) {
+-        val = env->usr_regs[regno - 8];
+-    } else {
+-        val = env->regs[regno];
+-    }
+-    return val;
+-}
+-
+-void HELPER(set_user_reg)(CPUARMState *env, uint32_t regno, uint32_t val)
+-{
+-    if (regno == 13) {
+-        env->banked_r13[BANK_USRSYS] = val;
+-    } else if (regno == 14) {
+-        env->banked_r14[BANK_USRSYS] = val;
+-    } else if (regno >= 8
+-               && (env->uncached_cpsr & 0x1f) == ARM_CPU_MODE_FIQ) {
+-        env->usr_regs[regno - 8] = val;
+-    } else {
+-        env->regs[regno] = val;
+-    }
+-}
+-
+ void HELPER(set_r13_banked)(CPUARMState *env, uint32_t mode, uint32_t val)
+ {
+     if ((env->uncached_cpsr & CPSR_M) == mode) {
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -6881,6 +6881,63 @@ static void op_addr_block_post(DisasContext *s, arg_ldst_block *a,
+     }
+ }
+ 
++static TCGv_i32 gen_cpu_mode(void)
++{
++    TCGv_i32 mode = load_cpu_field(uncached_cpsr);
++
++    tcg_gen_andi_i32(mode, mode, CPSR_M);
++    return mode;
++}
++
++/*
++ * The registers of user mode for LDM (user) and STM (user). r0 to r7 are the
++ * same in every mode, and r13 and r14 are in their bank in every mode for which
++ * these insns are defined. Only FIQ mode has its own r8 to r12.
++ */
++static TCGv_i32 load_user_reg(DisasContext *s, int reg)
++{
++    TCGv_i32 tmp;
++
++    switch (reg) {
++    case 0 ... 7:
++        return load_reg(s, reg);
++    case 13:
++        return load_cpu_field(banked_r13[BANK_USRSYS]);
++    case 14:
++        return load_cpu_field(banked_r14[BANK_USRSYS]);
++    default:
++        tmp = load_cpu_field(usr_regs[reg - 8]);
++        tcg_gen_movcond_i32(TCG_COND_EQ, tmp, gen_cpu_mode(),
++                            tcg_constant_i32(ARM_CPU_MODE_FIQ),
++                            tmp, cpu_R[reg]);
++        return tmp;
++    }
++}
++
++/* Store @val[8] to @val[12] for the bits in @list. */
++static void store_user_r8_r12(int list, TCGv_i32 *val)
++{
++    TCGLabel *fiq = gen_new_label();
++    TCGLabel *done = gen_new_label();
++    int i;
++
++    tcg_gen_brcondi_i32(TCG_COND_EQ, gen_cpu_mode(), ARM_CPU_MODE_FIQ, fiq);
++    for (i = 8; i < 13; i++) {
++        if (list & (1 << i)) {
++            tcg_gen_mov_i32(cpu_R[i], val[i]);
++        }
++    }
++    tcg_gen_br(done);
++
++    gen_set_label(fiq);
++    for (i = 8; i < 13; i++) {
++        if (list & (1 << i)) {
++            store_cpu_field(val[i], usr_regs[i - 8]);
++        }
++    }
++    gen_set_label(done);
++}
++
+ static bool op_stm(DisasContext *s, arg_ldst_block *a)
+ {
+     int i, j, n, list, mem_idx;
+@@ -6932,8 +6989,7 @@ static bool op_stm(DisasContext *s, arg_ldst_block *a)
+         }
+ 
+         if (user && i != 15) {
+-            tmp = tcg_temp_new_i32();
+-            gen_helper_get_user_reg(tmp, tcg_env, tcg_constant_i32(i));
++            tmp = load_user_reg(s, i);
+         } else {
+             tmp = load_reg(s, i);
+         }
+@@ -6972,6 +7028,7 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
+     bool user = a->u;
+     bool exc_return = false;
+     TCGv_i32 addr, tmp, loaded_var;
++    TCGv_i32 user_val[13] = { };
+ 
+     if (user) {
+         /* LDM (user), LDM (exception return) */
+@@ -7042,11 +7099,15 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
+ 
+         tmp = tcg_temp_new_i32();
+         gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
+-        if (i == a->rn) {
++        if (user && i == 13) {
++            store_cpu_field(tmp, banked_r13[BANK_USRSYS]);
++        } else if (user && i == 14) {
++            store_cpu_field(tmp, banked_r14[BANK_USRSYS]);
++        } else if (user && i >= 8) {
++            user_val[i] = tmp;
++        } else if (i == a->rn) {
+             loaded_var = tmp;
+             loaded_base = true;
+-        } else if (user) {
+-            gen_helper_set_user_reg(tcg_env, tcg_constant_i32(i), tmp);
+         } else if (i == 15 && exc_return) {
+             store_pc_exc_ret(s, tmp);
+         } else {
+@@ -7063,12 +7124,10 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
+ 
+     if (loaded_base) {
+         /* Note that we reject base == pc above.  */
+-        if (user) {
+-            gen_helper_set_user_reg(tcg_env, tcg_constant_i32(a->rn),
+-                                    loaded_var);
+-        } else {
+-            store_reg(s, a->rn, loaded_var);
+-        }
++        store_reg(s, a->rn, loaded_var);
++    }
++    if (user && (list & 0x1f00)) {
++        store_user_r8_r12(list, user_val);
+     }
+ 
+     if (exc_return) {

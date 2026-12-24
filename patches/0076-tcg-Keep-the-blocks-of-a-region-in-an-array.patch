@@ -1,0 +1,458 @@
+tcg: keep the blocks of a region in an array
+
+When a helper raises an exception for the guest, QEMU has to find the
+block that called it. It does so by going down a binary tree, whose
+nodes lie all over the memory. This is needed for every page fault, and
+also when a direct jump to another page is linked.
+
+A single thread fills a region with code, from its start to its end. So
+the newest block always comes last, and it is the only one that is ever
+taken back. An array holds the blocks in this order without any sorting.
+A second one, with an entry for every KiB of code, says where to look.
+
+This replaces the tree for all guests under TCG. The arrays need 12
+bytes for each block and 4 bytes for each KiB of the code buffer. In
+each region, they start with room for 1,024 blocks and double when they
+are full.
+---
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -31,9 +31,8 @@ typedef ram_addr_t tb_page_addr_t;
+ 
+ /*
+  * Translation Cache-related fields of a TB.
+- * This struct exists just for convenience; we keep track of TB's in a binary
+- * search tree, and the only fields needed to compare TB's in the tree are
+- * @ptr and @size.
++ * This struct exists just for convenience: these are the only fields needed
++ * to find the TB that some code belongs to, see tcg_tb_lookup().
+  * Note: the address of search data can be obtained by adding @size to @ptr,
+  * unless tcg_cold_in_use().
+  */
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -676,7 +676,8 @@ size_t tcg_code_capacity(void);
+  * tcg_tb_insert:
+  * @tb: translation block to insert
+  *
+- * Insert @tb into the region trees.
++ * Add @tb to the blocks of its region. Its code must come after that of all
++ * others there, which is so if it has just been generated.
+  */
+ void tcg_tb_insert(TranslationBlock *tb);
+ 
+@@ -684,7 +685,7 @@ void tcg_tb_insert(TranslationBlock *tb);
+  * tcg_tb_remove:
+  * @tb: translation block to remove
+  *
+- * Remove @tb from the region trees.
++ * Take back the last tcg_tb_insert() in the region of @tb.
+  */
+ void tcg_tb_remove(TranslationBlock *tb);
+ 
+@@ -692,12 +693,12 @@ void tcg_tb_remove(TranslationBlock *tb);
+  * tcg_tb_lookup:
+  * @tc_ptr: host PC to look up
+  *
+- * Look up a translation block inside the region trees by @tc_ptr. This is
++ * Look up a translation block in its region by @tc_ptr. This is
+  * useful for exception handling, but must not be used for the purposes of
+  * executing the returned translation block. See struct tb_tc for more
+  * information.
+  *
+- * Returns: a translation block previously inserted into the region trees,
++ * Returns: a translation block previously given to tcg_tb_insert(),
+  * such that @tc_ptr points anywhere inside the code generated for it, or
+  * NULL.
+  */
+@@ -708,14 +709,14 @@ TranslationBlock *tcg_tb_lookup(uintptr_t tc_ptr);
+  * @func: callback
+  * @user_data: opaque value to pass to @callback
+  *
+- * Call @func for each translation block inserted into the region trees.
++ * Call @func for each translation block given to tcg_tb_insert().
+  */
+ void tcg_tb_foreach(GTraverseFunc func, gpointer user_data);
+ 
+ /**
+  * tcg_nb_tbs:
+  *
+- * Returns: the number of translation blocks inserted into the region trees.
++ * Returns: the number of translation blocks given to tcg_tb_insert().
+  */
+ size_t tcg_nb_tbs(void);
+ 
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -28,7 +28,6 @@
+ #include "qemu/mprotect.h"
+ #include "qemu/memalign.h"
+ #include "qemu/cacheinfo.h"
+-#include "qemu/qtree.h"
+ #include "qemu/lockable.h"
+ #include "qemu/error-report.h"
+ #include "qapi/error.h"
+@@ -49,9 +48,25 @@
+ #define PROT_EXEC   4
+ #endif
+ 
+-struct tcg_region_tree {
++/*
++ * The blocks of one region. A single thread at a time fills a region, from
++ * its start to its end. So the code of each new block comes after that of all
++ * others, and appending to @tb keeps it in the order of the code.
++ *
++ * To find the block that some code belongs to, @first has for every
++ * REGION_STEP of the region the first block that begins there or later. It is
++ * only valid up to the step in which the last block begins. REGION_STEP and
++ * all offsets are in units of CODE_GEN_ALIGN bytes.
++ */
++#define REGION_STEP (1024 / CODE_GEN_ALIGN)
++
++struct tcg_region_tbs {
+     QemuMutex lock;
+-    QTree *tree;
++    TranslationBlock **tb;
++    uint32_t *start;        /* offset of the code of each block */
++    uint32_t *first;
++    size_t n;
++    size_t max;             /* room in @tb and @start */
+     /* padding to avoid false sharing is computed at run-time */
+ };
+ 
+@@ -105,12 +120,12 @@ static __thread struct {
+ #endif
+ 
+ /*
+- * This is an array of struct tcg_region_tree's, with padding.
+- * We use void * to simplify the computation of region_trees[i]; each
+- * struct is found every tree_size bytes.
++ * This is an array of struct tcg_region_tbs, with padding.
++ * We use void * to simplify the computation of region_tbs[i]; each
++ * struct is found every tbs_size bytes.
+  */
+-static void *region_trees;
+-static size_t tree_size;
++static void *region_tbs;
++static size_t tbs_size;
+ 
+ bool in_code_gen_buffer(const void *p)
+ {
+@@ -157,71 +172,27 @@ void *tcg_splitwx_to_rw(const void *rx)
+ }
+ #endif /* CONFIG_DEBUG_TCG */
+ 
+-/* compare a pointer @ptr and a tb_tc @s */
+-static int ptr_cmp_tb_tc(const void *ptr, const struct tb_tc *s)
++static void tcg_region_tbs_init(void)
+ {
+-    if (ptr >= s->ptr + s->size) {
+-        return 1;
+-    } else if (ptr < s->ptr) {
+-        return -1;
++    tbs_size = ROUND_UP(sizeof(struct tcg_region_tbs), qemu_dcache_linesize);
++    region_tbs = qemu_memalign(qemu_dcache_linesize, region.n * tbs_size);
++    memset(region_tbs, 0, region.n * tbs_size);
++    for (size_t i = 0; i < region.n; i++) {
++        struct tcg_region_tbs *r = region_tbs + i * tbs_size;
++        /* The last region may have some extra pages. */
++        size_t size = (i < region.n - 1 ? region.stride :
++                       region.total_size - i * region.stride) / CODE_GEN_ALIGN;
++
++        g_assert(size < UINT32_MAX);
++        qemu_mutex_init(&r->lock);
++        r->first = g_new(uint32_t, size / REGION_STEP + 1);
+     }
+-    return 0;
+ }
+ 
+-static gint tb_tc_cmp(gconstpointer ap, gconstpointer bp, gpointer userdata)
++/* Find the region of @p, and the offset there. Return NULL if there is none. */
++static struct tcg_region_tbs *tc_ptr_to_region(const void *p, uint32_t *offset)
+ {
+-    const struct tb_tc *a = ap;
+-    const struct tb_tc *b = bp;
+-
+-    /*
+-     * When both sizes are set, we know this isn't a lookup.
+-     * This is the most likely case: every TB must be inserted; lookups
+-     * are a lot less frequent.
+-     */
+-    if (likely(a->size && b->size)) {
+-        if (a->ptr > b->ptr) {
+-            return 1;
+-        } else if (a->ptr < b->ptr) {
+-            return -1;
+-        }
+-        /* a->ptr == b->ptr should happen only on deletions */
+-        g_assert(a->size == b->size);
+-        return 0;
+-    }
+-    /*
+-     * All lookups have either .size field set to 0.
+-     * From the glib sources we see that @ap is always the lookup key. However
+-     * the docs provide no guarantee, so we just mark this case as likely.
+-     */
+-    if (likely(a->size == 0)) {
+-        return ptr_cmp_tb_tc(a->ptr, b);
+-    }
+-    return ptr_cmp_tb_tc(b->ptr, a);
+-}
+-
+-static void tb_destroy(gpointer value)
+-{
+-    TranslationBlock *tb = value;
+-    qemu_spin_destroy(&tb->jmp_lock);
+-}
+-
+-static void tcg_region_trees_init(void)
+-{
+-    size_t i;
+-
+-    tree_size = ROUND_UP(sizeof(struct tcg_region_tree), qemu_dcache_linesize);
+-    region_trees = qemu_memalign(qemu_dcache_linesize, region.n * tree_size);
+-    for (i = 0; i < region.n; i++) {
+-        struct tcg_region_tree *rt = region_trees + i * tree_size;
+-
+-        qemu_mutex_init(&rt->lock);
+-        rt->tree = q_tree_new_full(tb_tc_cmp, NULL, NULL, tb_destroy);
+-    }
+-}
+-
+-static struct tcg_region_tree *tc_ptr_to_region_tree(const void *p)
+-{
+-    size_t region_idx;
++    size_t ofs, i;
+ 
+     /*
+      * Like tcg_splitwx_to_rw, with no assert.  The pc may come from
+@@ -234,38 +205,51 @@ static struct tcg_region_tree *tc_ptr_to_region_tree(const void *p)
+         }
+     }
+ 
+-    if (p < region.start_aligned) {
+-        region_idx = 0;
+-    } else {
+-        ptrdiff_t offset = p - region.start_aligned;
+-
+-        if (offset > region.stride * (region.n - 1)) {
+-            region_idx = region.n - 1;
+-        } else {
+-            region_idx = offset / region.stride;
+-        }
+-    }
+-    return region_trees + region_idx * tree_size;
++    ofs = p - region.start_aligned;
++    i = MIN(ofs / region.stride, region.n - 1);
++    *offset = (ofs - i * region.stride) / CODE_GEN_ALIGN;
++    return region_tbs + i * tbs_size;
+ }
+ 
+ void tcg_tb_insert(TranslationBlock *tb)
+ {
+-    struct tcg_region_tree *rt = tc_ptr_to_region_tree(tb->tc.ptr);
+-
+-    g_assert(rt != NULL);
+-    qemu_mutex_lock(&rt->lock);
+-    q_tree_insert(rt->tree, &tb->tc, tb);
+-    qemu_mutex_unlock(&rt->lock);
++    uint32_t start;
++    struct tcg_region_tbs *r = tc_ptr_to_region(tb->tc.ptr, &start);
++    size_t step = 0;
++
++    g_assert(r != NULL);
++    g_assert(QEMU_PTR_IS_ALIGNED(tb->tc.ptr, CODE_GEN_ALIGN));
++    qemu_mutex_lock(&r->lock);
++    if (r->n == r->max) {
++        r->max = MAX(r->max * 2, 1024);
++        r->tb = g_renew(TranslationBlock *, r->tb, r->max);
++        r->start = g_renew(uint32_t, r->start, r->max);
++    }
++    if (r->n) {
++        g_assert(start > r->start[r->n - 1]);
++        step = r->start[r->n - 1] / REGION_STEP + 1;
++    }
++    for (; step <= start / REGION_STEP; step++) {
++        r->first[step] = r->n;
++    }
++    r->tb[r->n] = tb;
++    r->start[r->n] = start;
++    r->n++;
++    qemu_mutex_unlock(&r->lock);
+ }
+ 
+ void tcg_tb_remove(TranslationBlock *tb)
+ {
+-    struct tcg_region_tree *rt = tc_ptr_to_region_tree(tb->tc.ptr);
+-
+-    g_assert(rt != NULL);
+-    qemu_mutex_lock(&rt->lock);
+-    q_tree_remove(rt->tree, &tb->tc);
+-    qemu_mutex_unlock(&rt->lock);
++    uint32_t start;
++    struct tcg_region_tbs *r = tc_ptr_to_region(tb->tc.ptr, &start);
++
++    g_assert(r != NULL);
++    qemu_mutex_lock(&r->lock);
++    /* Only the newest block is ever taken back. */
++    g_assert(r->n && r->tb[r->n - 1] == tb);
++    r->n--;
++    qemu_spin_destroy(&tb->jmp_lock);
++    qemu_mutex_unlock(&r->lock);
+ }
+ 
+ /*
+@@ -275,39 +259,57 @@ void tcg_tb_remove(TranslationBlock *tb)
+  */
+ TranslationBlock *tcg_tb_lookup(uintptr_t tc_ptr)
+ {
+-    struct tcg_region_tree *rt = tc_ptr_to_region_tree((void *)tc_ptr);
+-    TranslationBlock *tb;
+-    struct tb_tc s = { .ptr = (void *)tc_ptr };
++    uint32_t offset;
++    struct tcg_region_tbs *r = tc_ptr_to_region((void *)tc_ptr, &offset);
++    TranslationBlock *tb = NULL;
+ 
+-    if (rt == NULL) {
++    if (r == NULL) {
+         return NULL;
+     }
+ 
+-    qemu_mutex_lock(&rt->lock);
+-    tb = q_tree_lookup(rt->tree, &s);
+-    qemu_mutex_unlock(&rt->lock);
+-    return tb;
++    qemu_mutex_lock(&r->lock);
++    if (r->n) {
++        size_t step = offset / REGION_STEP;
++        size_t i = r->n;
++
++        /* Find the first block that begins after @tc_ptr. */
++        if (step <= r->start[r->n - 1] / REGION_STEP) {
++            i = r->first[step];
++            while (i < r->n && r->start[i] <= offset) {
++                i++;
++            }
++        }
++        if (i) {
++            tb = r->tb[i - 1];
++        }
++    }
++    qemu_mutex_unlock(&r->lock);
++
++    if (tb && (const void *)tc_ptr < tb->tc.ptr + tb->tc.size) {
++        return tb;
++    }
++    return NULL;
+ }
+ 
+-static void tcg_region_tree_lock_all(void)
++static void tcg_region_tbs_lock_all(void)
+ {
+     size_t i;
+ 
+     for (i = 0; i < region.n; i++) {
+-        struct tcg_region_tree *rt = region_trees + i * tree_size;
++        struct tcg_region_tbs *r = region_tbs + i * tbs_size;
+ 
+-        qemu_mutex_lock(&rt->lock);
++        qemu_mutex_lock(&r->lock);
+     }
+ }
+ 
+-static void tcg_region_tree_unlock_all(void)
++static void tcg_region_tbs_unlock_all(void)
+ {
+     size_t i;
+ 
+     for (i = 0; i < region.n; i++) {
+-        struct tcg_region_tree *rt = region_trees + i * tree_size;
++        struct tcg_region_tbs *r = region_tbs + i * tbs_size;
+ 
+-        qemu_mutex_unlock(&rt->lock);
++        qemu_mutex_unlock(&r->lock);
+     }
+ }
+ 
+@@ -315,13 +317,17 @@ void tcg_tb_foreach(GTraverseFunc func, gpointer user_data)
+ {
+     size_t i;
+ 
+-    tcg_region_tree_lock_all();
++    tcg_region_tbs_lock_all();
+     for (i = 0; i < region.n; i++) {
+-        struct tcg_region_tree *rt = region_trees + i * tree_size;
++        struct tcg_region_tbs *r = region_tbs + i * tbs_size;
+ 
+-        q_tree_foreach(rt->tree, func, user_data);
++        for (size_t j = 0; j < r->n; j++) {
++            if (func(&r->tb[j]->tc, r->tb[j], user_data)) {
++                break;
++            }
++        }
+     }
+-    tcg_region_tree_unlock_all();
++    tcg_region_tbs_unlock_all();
+ }
+ 
+ size_t tcg_nb_tbs(void)
+@@ -329,29 +335,30 @@ size_t tcg_nb_tbs(void)
+     size_t nb_tbs = 0;
+     size_t i;
+ 
+-    tcg_region_tree_lock_all();
++    tcg_region_tbs_lock_all();
+     for (i = 0; i < region.n; i++) {
+-        struct tcg_region_tree *rt = region_trees + i * tree_size;
++        struct tcg_region_tbs *r = region_tbs + i * tbs_size;
+ 
+-        nb_tbs += q_tree_nnodes(rt->tree);
++        nb_tbs += r->n;
+     }
+-    tcg_region_tree_unlock_all();
++    tcg_region_tbs_unlock_all();
+     return nb_tbs;
+ }
+ 
+-static void tcg_region_tree_reset_all(void)
++static void tcg_region_tbs_reset_all(void)
+ {
+     size_t i;
+ 
+-    tcg_region_tree_lock_all();
++    tcg_region_tbs_lock_all();
+     for (i = 0; i < region.n; i++) {
+-        struct tcg_region_tree *rt = region_trees + i * tree_size;
++        struct tcg_region_tbs *r = region_tbs + i * tbs_size;
+ 
+-        /* Increment the refcount first so that destroy acts as a reset */
+-        q_tree_ref(rt->tree);
+-        q_tree_destroy(rt->tree);
++        for (size_t j = 0; j < r->n; j++) {
++            qemu_spin_destroy(&r->tb[j]->jmp_lock);
++        }
++        r->n = 0;
+     }
+-    tcg_region_tree_unlock_all();
++    tcg_region_tbs_unlock_all();
+ }
+ 
+ static void tcg_region_bounds(size_t curr_region, void **pstart, void **pend)
+@@ -471,7 +478,7 @@ void tcg_region_reset_all(void)
+     }
+     qemu_mutex_unlock(&region.lock);
+ 
+-    tcg_region_tree_reset_all();
++    tcg_region_tbs_reset_all();
+ }
+ 
+ static size_t tcg_n_regions(size_t tb_size, unsigned max_cpus)
+@@ -991,7 +998,7 @@ void tcg_region_init(size_t tb_size, int splitwx, unsigned max_cpus)
+         }
+     }
+ 
+-    tcg_region_trees_init();
++    tcg_region_tbs_init();
+ 
+     /*
+      * Leave the initial context initialized to the first region.
