@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus thirty-nine patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus forty-three patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the build it
 pins, checks it against a SHA256 pinned in ogvm and
 installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
@@ -66,6 +66,10 @@ name. Keep the previous build for instances that require that board.
 | 0059 | Leave out the last store of this bookkeeping as well, also in blocks with a single instruction. |
 | 0060 | Let a translated block have up to six direct jumps instead of two. The next patch uses them. |
 | 0061 | Let ARM blocks continue past forward conditional branches, which are usually not taken. |
+| 0062 | Compute each product of a 32-bit `VMULL`, `VMLAL` or `VMLSL` with one 64-bit multiplication. |
+| 0063 | Compute two of these products at once on hosts with AVX. |
+| 0064 | Check the TLB once when `VLD1`, `VST1`, `VLDM`, `VSTM`, `VPUSH` or `VPOP` transfers several D registers. |
+| 0065 | Interleave the 16-bit elements of two D registers (`VZIP.16`) without calling a helper. |
 
 ### ARM translation tradeoffs
 
@@ -192,6 +196,11 @@ name. Keep the previous build for instances that require that board.
   guest overwrites code, QEMU has to discard and translate longer blocks.
   `info jit` still counts only the first two jumps of a block. 0060 also
   changes `qemu-system-x86_64`, whose blocks still have at most two.
+- **Neon.** 0062 to 0065 are for the code in which the OpenSSL of a CM8148
+  spends most of its time when it generates an RSA key. It does that three
+  times during the first setup. 0063 needs a host with AVX. Without it, the
+  code of 0062 is used. 0064 works under the same conditions as the block
+  transfers of 0051 and leaves lists of S registers as they were.
 - **Code shared with x86.** `qemu-system-x86_64` also shares parts of 0049
   (the count of used TLB entries), 0051 (the flush for a watchpoint) and
   0052 (the order of the TLB descriptors, and additions to a value in the
@@ -206,7 +215,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-7cd53d725da7`. The archive's full SHA256 is in
+`10.0.16-fb442ee65a40`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -285,9 +294,11 @@ packages:
   jump waits for an interrupt from the other CPU. Several conditional branches
   in a row are taken in turn, also after the code that they lead to has
   changed, another one leads to a page that is remapped, and a fault follows a
-  branch that is not taken. A fourth run, with `virtualization=on`, starts in
-  Hyp mode and has a single stage. It checks that overwritten code is noticed
-  there, although the same address leads to another page in supervisor mode.
+  branch that is not taken. Neon code multiplies and interleaves, and it moves
+  several registers at once, also across two pages and up to a page that is
+  not mapped. A fourth run, with `virtualization=on`, starts in Hyp mode and
+  has a single stage. It checks that overwritten code is noticed there,
+  although the same address leads to another page in supervisor mode.
 
 The archive ships what ogvm runs:
 

@@ -4,6 +4,7 @@
 @ With virtualization=on, only the stage at hyp runs and writes all four.
     .syntax unified
     .arm
+    .fpu    neon
     .global _start
 
     .equ GIC,      0x08000000
@@ -175,6 +176,16 @@
     isb
     blx     r6
     cmp     r0, #\value
+    bne     fail
+    .endm
+
+    @ Check that the D register \reg is \high:\low.
+    .macro holds reg, high, low
+    vmov    r2, r3, \reg
+    ldr     r0, =\low
+    ldr     r1, =\high
+    cmp     r2, r0
+    cmpeq   r3, r1
     bne     fail
     .endm
 
@@ -379,6 +390,9 @@ _start:
     call_from_page 1
     mov     r0, #'A'
     str     r0, [r11]
+    b       1f
+    .ltorg
+1:
 
     @ Change only the instruction that supplies the marker, through the
     @ identity mapping. A cached translation at VA 4 must not survive.
@@ -638,6 +652,110 @@ _start:
     svc     #0
     tst     r0, #0x80
     bne     fail
+
+    @ Turn Neon on. Multiply 32-bit elements, first with an operand in the
+    @ lower half of the result, and add to and subtract from the products.
+    mrc     p15, 0, r0, c1, c0, 2    @ CPACR
+    orr     r0, r0, #0xf00000
+    mcr     p15, 0, r0, c1, c0, 2
+    isb
+    mov     r0, #0x40000000
+    vmsr    fpexc, r0
+    ldr     r9, =fail                @ for an abort that is not expected
+    mvn     r0, #0
+    mov     r1, #3
+    vmov    d0, r0, r1
+    vmov    d1, r1, r1
+    vmov    d2, r1, r0
+    vmull.u32 q1, d0, d2
+    vmlal.s32 q1, d0, d0[0]
+    vmlsl.u32 q1, d0, d0[1]
+    holds   d2, 0, 1
+    holds   d3, 2, 0xfffffff1
+
+    @ Interleave 16-bit elements, first with zero.
+    ldr     r0, =0x22221111
+    ldr     r1, =0x44443333
+    vmov    d4, r0, r1
+    veor    d5, d5, d5
+    vzip.16 d4, d5
+    holds   d4, 0x2222, 0x1111
+    holds   d5, 0x4444, 0x3333
+    ldr     r0, =0x66665555
+    ldr     r1, =0x88887777
+    vmov    d5, r0, r1
+    vzip.16 d4, d5
+    holds   d4, 0x66660000, 0x55551111
+    holds   d5, 0x88880000, 0x77772222
+
+    @ Move four registers within one page, starting with an odd one. Integer
+    @ instructions store what the load reads, and load what the store has
+    @ written: the same wrong offset in both cannot go unnoticed.
+    ldr     r6, =BOUNDARY-128
+    mov     r0, #1
+1:  str     r0, [r6], #4
+    add     r0, r0, #1
+    cmp     r0, #9
+    bne     1b
+    sub     r1, r6, #32
+    vld1.64 {d17-d20}, [r1:128]
+    holds   d17, 2, 1
+    holds   d18, 4, 3
+    holds   d19, 6, 5
+    holds   d20, 8, 7
+    vstmia  r6, {d17-d20}
+    mov     r0, #1
+1:  ldr     r1, [r6], #4
+    cmp     r1, r0
+    bne     fail
+    add     r0, r0, #1
+    cmp     r0, #9
+    bne     1b
+
+    @ The same with two pages that are not next to each other in memory.
+    @ Only the first address has to be aligned. The code after the load must
+    @ not use the zeros that it replaces.
+    ldr     r6, =BOUNDARY-16
+    vst1.64 {d0-d3}, [r6:128]
+    veor    d16, d16, d16
+    veor    d17, d17, d17
+    veor    d18, d18, d18
+    veor    d19, d19, d19
+    vld1.64 {d16-d19}, [r6:128]
+    vadd.i64 d16, d16, d18
+    vadd.i64 d17, d17, d19
+    holds   d16, 4, 0
+    holds   d17, 5, 0xfffffff4
+    ldr     r0, =0x42f00000          @ the page now mapped at BOUNDARY
+    ldr     r0, [r0]
+    cmp     r0, #1
+    bne     fail
+
+    @ Nothing is mapped at r6 + 16. Arm asks for the right DFAR and for a
+    @ base register that stays as it is. That the first half is transferred
+    @ before the fault is how QEMU does it.
+    ldr     r1, =BOUNDARY-128
+    vld1.64 {d17-d20}, [r1:128]
+    ldr     r6, =BOUNDARY+0xffff0
+    adr     r9, 1f
+    vstmia  r6!, {d17-d20}
+    b       fail
+1:  add     r1, r6, #16
+    cmp     r0, r1                   @ DFAR
+    bne     fail
+    ldm     r6, {r0-r3}
+    cmp     r0, #1
+    cmpeq   r1, #2
+    cmpeq   r2, #3
+    cmpeq   r3, #4
+    bne     fail
+    adr     r9, 1f
+    vldmia  r6!, {d21-d24}
+    b       fail
+1:  add     r1, r6, #16
+    cmp     r0, r1
+    bne     fail
+    holds   d22, 4, 3
     mov     r0, #'S'
     b       finish
 
