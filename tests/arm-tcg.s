@@ -16,6 +16,7 @@
     .equ WALKED,   0x42f13000        @ the page that all of walks lead to
     .equ PAGE_END, 0x42401000        @ random programs: code below, data around it
     .equ ON,       0x40000000        @ FPEXC with VFP switched on
+    .equ COUNT,    20000             @ how often each CPU adds to counter
     @ ARMv7 short descriptors: shareable normal memory, RW at both PLs.
     .equ SECTION,  0x11c0e
     .equ SMALL,    0x47e
@@ -286,6 +287,30 @@
     eor     \reg, \reg, \reg, lsl #13
     eor     \reg, \reg, \reg, lsr #17
     eor     \reg, \reg, \reg, lsl #5
+    .endm
+
+    @ Check that the last abort came from \insn, and that it was a write. The
+    @ handler has left LR_abt in r12.
+    .macro write_aborted insn
+    adr     r0, \insn+8
+    mrc     p15, 0, r1, c5, c0, 0    @ DFSR
+    and     r1, r1, #0x800           @ WnR
+    cmp     r1, #0x800
+    cmpeq   r12, r0
+    bne     fail
+    .endm
+
+    @ Add 1 to counter, COUNT times. The other CPU does so at the same time.
+    .macro count
+    ldr     r2, =counter
+    ldr     r3, =COUNT
+1:  ldrex   r0, [r2]
+    add     r0, r0, #1
+    strex   r1, r0, [r2]
+    cmp     r1, #0
+    bne     1b
+    subs    r3, r3, #1
+    bne     1b
     .endm
 
     @ Check that \routine lets a pending interrupt in at once.
@@ -846,8 +871,9 @@ _start:
     .ltorg
 1:
 
-    @ Read a page and then try to write to it, at both privilege levels. The
-    @ page is read-only and has no code, so only its mapping prevents this.
+    @ Read a page and then try to write to it, at both privilege levels and
+    @ with STREX. The page is read-only and has no code, so only its mapping
+    @ prevents this.
     mov     r6, #0x5000
     remap   low_pt+5*4, r6, WALKED+0x2000+SMALL+0x200, c7
     ldr     r7, [r6]
@@ -866,6 +892,39 @@ _start:
     ldreq   r1, [r6]
     cmpeq   r1, r7
     bne     fail
+    mov     r2, #5
+    adr     r9, 1f
+    ldrex   r1, [r6]
+2:  strex   r2, r3, [r6]             @ has to leave r2 alone
+    b       fail
+1:  cmp     r0, r6
+    cmpeq   r2, #5
+    ldreq   r1, [r6]
+    cmpeq   r1, r7
+    bne     fail
+    write_aborted 2b
+
+    @ The same with STREX in User mode, on a page that PL1 can write to and
+    @ has just written to.
+    remap   low_pt+5*4, r6, WALKED+0x2000+SMALL-0x10, c7
+    str     r7, [r6]
+    mov     r0, #0xd0                @ User mode, IRQ and FIQ masked
+    msr     spsr_cxsf, r0
+    adr     lr, 3f
+    adr     r9, 1f
+    movs    pc, lr
+3:  ldrex   r1, [r6]
+2:  strex   r2, r3, [r6]
+    mov     r0, #0
+1:  mov     r1, r0                   @ DFAR, still in User mode
+    adr     r9, 1f
+    svc     #0
+1:  cmp     r1, r6
+    cmpeq   r2, #5
+    ldreq   r1, [r6]
+    cmpeq   r1, r7
+    bne     fail
+    write_aborted 2b
 
     @ Write to one page of RAM through three addresses and at both privilege
     @ levels, and only then run code there. Now QEMU has to notice every
@@ -928,9 +987,8 @@ _start:
     movw    \reg, #n*256+7
     .set    n, n+1
     .endr
-    b       1f                       @ the next block has to load them
-    nop
-1:  .irp    reg, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, lr
+    isb                              @ the next block has to load them
+    .irp    reg, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, lr
     add     \reg, \reg, #1
     .endr
     .irp    reg, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, lr
@@ -965,9 +1023,11 @@ _start:
     @ Run 2,048 random programs of 24 instructions, taken from kinds. They
     @ fault, at the latest behind the last one. Each instruction has a NOP
     @ behind it. Then the program runs again with an ISB there instead, so
-    @ that no two of its instructions share a block. Registers, flags, memory
-    @ and the fault have to be the same both times. A hash of all of this
-    @ finds mistakes that both of them make. It assumes that CPSR.A is 0.
+    @ that an instruction only shares a block with up to two branches before
+    @ it. Registers, flags, memory and the fault have to be the same both
+    @ times. A hash of all of this finds mistakes that both of them make. It
+    @ assumes that CPSR.A is 0, and that STREX works as in QEMU, where other
+    @ accesses do not matter unless they change the word or the address.
     msr     cpsr_c, #0xd7            @ Abort mode
     ldr     sp, =PAGE_END+264
     msr     cpsr_c, #0xd3
@@ -976,7 +1036,7 @@ _start:
     isb
     ldr     r8, =PAGE_END-256
     mov     r0, #0
-    str     r0, [r8, #576]           @ the hash of all programs
+    str     r0, [r8, #580]           @ the hash of all programs
     ldr     lr, =0x2545f491          @ the random number
     mov     sp, #2*2048              @ the runs that are left
 1:  ldr     r5, =PAGE_END-512
@@ -1034,40 +1094,46 @@ _start:
     asr     \reg, r12, \reg          @ often close to 0
     .endr
     random  r12
-    and     r12, r12, #0xf0000000
-    msr     cpsr_f, r12
+    and     r9, r12, #0xf0000000
+    and     r12, r12, #0xf0000
+    orr     r12, r12, r9
+    msr     cpsr_fs, r12             @ NZCV and GE
+    clrex
+    str     lr, [r8, #584]
     add     r9, r8, #252             @ PAGE_END-4
     mov     r10, #0x4000             @ not mapped
     ldr     r11, =UART+0xfe0         @ constant registers
     add     r12, r8, #256
     ldr     pc, =PAGE_END-512
 program_done:
+    str     lr, [r8, #572]
+    ldr     lr, [r8, #584]
     ldr     r3, =0x01000193
     mov     r1, #0
-    mov     r4, #568
+    mov     r4, #572
 2:  ldr     r2, [r8, r4]
     mla     r1, r1, r3, r2
     subs    r4, r4, #4
     bpl     2b
     tst     sp, #1
-    streq   r1, [r8, #572]
+    streq   r1, [r8, #576]
     beq     2f
-    ldr     r0, [r8, #572]
+    ldr     r0, [r8, #576]
     cmp     r0, r1
     bne     fail
-    ldr     r2, [r8, #576]
+    ldr     r2, [r8, #580]
     mla     r2, r2, r3, r1
-    str     r2, [r8, #576]
+    str     r2, [r8, #580]
 2:  subs    sp, sp, #1
     bne     1b
-    ldr     r0, [r8, #576]
-    ldr     r1, =0xed7b0c32
+    ldr     r0, [r8, #580]
+    ldr     r1, =0xeb6c2790
     cmp     r0, r1
     bne     fail
     ldr     r0, =vectors
     mcr     p15, 0, r0, c12, c0, 0
     isb
-    msr     cpsr_f, #0               @ Q may be set
+    msr     cpsr_fs, #0              @ Q and GE may be set
     mov     r4, #0
     ldr     r10, =phase
     mov     r11, #UART
@@ -1189,6 +1255,54 @@ program_done:
     subs    r6, r6, #1
     bne     2b
 
+    @ Follow branches ahead in Thumb state. The first one leaves its return
+    @ address in LR. Then change an instruction that is skipped, and after
+    @ that one behind the second branch.
+    ldr     r8, =ahead
+    ldr     r7, =ahead_link+1
+    blx     r8
+    cmp     r1, #15
+    cmpeq   r0, r7
+    bne     fail
+    ldr     r0, =0xbf003180          @ adds r1, r1, #128; nop
+    ldr     r1, =ahead_skipped
+    mov     r2, r0
+    mov     r3, r1
+    bl      patch
+    blx     r8
+    cmp     r1, #15
+    bne     fail
+    ldr     r0, =0xbf003105          @ adds r1, r1, #5; nop
+    ldr     r1, =ahead_target
+    mov     r2, r0
+    mov     r3, r1
+    bl      patch
+    blx     r8
+    cmp     r1, #16
+    cmpeq   r0, r7
+    bne     fail
+
+    @ Branch ahead at the end of a page, in ARM state. Nothing is mapped
+    @ behind it, so the instructions before that have to run first.
+    ldr     r6, =BOUNDARY+0xffff0
+    ldr     r0, =0xea000000          @ b to the third instruction
+    ldr     r2, =0xe2811040          @ add r1, r1, #64
+    mov     r1, r6
+    add     r3, r6, #4
+    bl      patch
+    ldr     r0, =0xe2811001          @ add r1, r1, #1
+    ldr     r2, =0xe2811002          @ add r1, r1, #2
+    add     r1, r6, #8
+    add     r3, r6, #12
+    bl      patch
+    mov     r1, #0
+    adr     r9, 1f
+    bx      r6
+1:  add     r2, r6, #16
+    cmp     r0, r2                   @ IFAR
+    cmpeq   r1, #3
+    bne     fail
+
     @ Let a pending interrupt in: SGI 0, which this CPU sends to itself,
     @ in four ways, and then that of the UART, which is number 33. Until
     @ then, the GIC has found no shared interrupt pending.
@@ -1236,6 +1350,23 @@ program_done:
     wait_for_sgi 0x401              @ from CPU 1
     subs    r6, r6, #1
     bne     2b
+
+    @ Let both CPUs add to the same number at the same time. CPU 1 finds
+    @ phase 5 when it gets the next SGI. They wait for each other then, so
+    @ that both begin together.
+    signal  5
+    dsb     ish
+    ldr     r0, =0x20001             @ SGI 1 to CPU 1
+    str     r0, [r5]
+    wait_for 6
+    signal  7
+    count
+    wait_for 8
+    ldr     r0, =counter
+    ldr     r0, [r0]
+    ldr     r1, =2*COUNT
+    cmp     r0, r1
+    bne     fail
 
     @ MSR CPSR_c also changes the mode, and SVC saves the mask.
     mov     lr, #1
@@ -1454,7 +1585,8 @@ secondary:
     ldr     r8, =GIC+0xf00           @ GICD_SGIR
     mov     r0, #0x10000             @ SGI 0 to CPU 0
     str     r0, [r8]
-    @ Answer each SGI 1 with another one.
+    @ Answer each SGI 1 with another one. CPU 0 sets phase 5 when it has the
+    @ last answer, so read the phase before answering.
     ldr     r7, =GIC
     mov     r0, #2
     str     r0, [r7, #0x100]         @ GICD_ISENABLER0
@@ -1464,8 +1596,17 @@ secondary:
     mov     r0, #1
     str     r0, [r7]                 @ GICC_CTLR
 2:  wait_for_sgi 1                   @ from CPU 0
+    dmb     sy
+    ldr     r0, [r10]
+    cmp     r0, #5
+    beq     3f
     ldr     r0, =0x10001             @ SGI 1 to CPU 0
     str     r0, [r8]
+    b       2b
+3:  signal  6
+    wait_for 7
+    count
+    signal  8
     b       2b
 
 enable_mmu:
@@ -1868,9 +2009,10 @@ kinds:
     kind    0x60f77fe7, 0x10000000
     kind    0x20f77fe7, 0x90000000
     kind    0xe0507fff, 0x03a00000   @ MOV, MVN with a condition
-    kind    0xe0000006, 0x0a000000, 2 @ B forwards with a condition
-    kind    0x60000006, 0x1a000000, 2
-    kind    0x20000006, 0x9a000000
+    kind    0xe1000006, 0x0a000000, 2 @ B, BL forwards with a condition
+    kind    0x61000006, 0x1a000000, 2
+    kind    0x21000006, 0x9a000000
+    kind    0x01000006, 0xea000000, 4 @ B, BL forwards
     kind    0x005071ff, 0xe5880000, 4 @ LDR, STR, LDRB, STRB in all of the data
     kind    0x00507007, 0xe5890000, 3 @ the same around PAGE_END
     kind    0x00d07004, 0xe52c0000, 2 @ the same through r12, and change it
@@ -1879,6 +2021,10 @@ kinds:
     kind    0x00806024, 0xe14c00d0   @ LDRD, STRD
     kind    0x0000701c, 0xe59b0000, 2 @ LDR from the UART
     kind    0x00007000, 0xe50b0fc0   @ STR to UARTILPR, which nothing uses
+    kind    0x00077007, 0xe6500f90, 2 @ UADD8
+    kind    0x00077007, 0xe6800fb0, 2 @ SEL
+    kind    0x00007000, 0xe19c0f9f, 3 @ LDREX through r12
+    kind    0x00003003, 0xe18c0f94, 3 @ STREX there
     kind    0x00107ffc, 0xe5aa0000, 5 @ LDR, STR that fault, and leave r10
 kinds_end:
 
@@ -1943,7 +2089,8 @@ with_ldm:
     @ storing r0 as the phase, when the jumps of the loop have been linked.
     .balign 64
 wait_irq:
-    b       1f
+    cmp     r11, #0                  @ it is not, so the block ends here
+    bne     1f
     b       fail
 1:  subs    r1, r1, #1
     streq   r0, [r10]
@@ -2092,6 +2239,34 @@ side_thumb:
 3:  adds    r1, r1, #64
     bx      lr
 
+    @ Three branches ahead. Return 15 in r1 and the LR of the first in r0.
+    .balign 4
+    .thumb_func
+ahead:
+    mov     r3, lr
+    movs    r1, #1
+    bl      1f
+ahead_link:
+    nop
+    .balign 4
+ahead_skipped:
+    adds    r1, r1, #64
+    nop
+1:  adds    r1, r1, #2
+    b       2f
+    adds    r1, r1, #64
+    nop
+    .balign 4
+2:
+ahead_target:
+    adds    r1, r1, #4
+    nop
+    b       3f
+    adds    r1, r1, #64
+3:  adds    r1, r1, #8
+    mov     r0, lr
+    bx      r3
+
     @ If r0 is 0, make a system call. Return 2 in r1 after that, or else 5.
     @ Both would be 7 if the state of the IT block were lost.
     .thumb_func
@@ -2155,4 +2330,5 @@ low_pt:   .space 1024
 alias_pt: .space 1024
 phase:    .space 4
 scratch:  .space 4
+counter:  .space 4
 frame:    .space 32

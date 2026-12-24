@@ -382,11 +382,13 @@ packages:
   faults far into a long block. The guest also stores
   words at any address around the end of a page, writes to a page with code
   through three addresses, also with `STREX`, and lets the two CPUs wait for
-  an interrupt from each other 200 times. It runs 2,048 random programs, and
-  each of them again in such a way that no two of its instructions share a
-  block. Registers, flags, memory and the fault at the end have to be the
-  same. Finally, it runs the same code with VFP switched on and off, in ARM and
-  Thumb state. A fourth
+  an interrupt from each other 200 times. After that, both add to the same
+  number at the same time. An instruction behind a branch ahead changes, and
+  another such branch is at the end of a page. The guest runs 2,048 random
+  programs, and each of them again in such a way that an instruction only
+  shares a block with up to two branches before it. Registers, flags, memory
+  and the fault at the end have to be the same. Finally, it runs the same
+  code with VFP switched on and off, in ARM and Thumb state. A fourth
   run, with `virtualization=on`, starts in Hyp mode and has a single stage. It
   checks that overwritten code is noticed there, although the same address
   leads to another page in supervisor mode, and that the write of an MMU
