@@ -1,0 +1,232 @@
+target/arm: test FPEXC.EN when a VFP insn runs
+
+Linux switches VFP off whenever it switches to another thread, and on
+again when that thread first uses VFP. This bit, FPEXC.EN, was one of
+the things that a TB was translated for. So much code was translated
+twice, no matter whether it used VFP. After a CM8148 had run many
+programs, that was more than a quarter of all TBs.
+
+Leave the bit out there. Instead, let a TB test it before an insn that
+needs VFP to be on, unless an earlier test in the TB still holds. After a
+write to FPEXC it does not, and neither does the test for an insn with a
+condition, which may have been skipped. The code that raises the
+exception is out of line, behind the code of all insns. Because the TB
+looks at the bit itself, a write to FPEXC need not end the TB any more.
+
+With icount, an insn with such a test ends its TB: the TB has counted all
+its insns at the start, and the exception does not correct that.
+---
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -3098,7 +3098,8 @@ FIELD(TBFLAG_A32, VECSTRIDE, 3, 2)     /* Not cached. */
+  * Not cached, because VECLEN+VECSTRIDE are not cached.
+  */
+ FIELD(TBFLAG_A32, XSCALE_CPAR, 5, 2)
+-FIELD(TBFLAG_A32, VFPEN, 7, 1)         /* Partially cached, minus FPEXC. */
++/* Set if FPEXC.EN has no effect. Otherwise the TB looks at it. */
++FIELD(TBFLAG_A32, VFPEN, 7, 1)
+ FIELD(TBFLAG_A32, SCTLR__B, 8, 1)      /* Cannot overlap with SCTLR_B */
+ FIELD(TBFLAG_A32, HSTR_ACTIVE, 9, 1)
+ /*
+@@ -3199,9 +3200,6 @@ static inline CPUARMTBFlags arm_a32_tb_flags(const CPUARMState *env)
+ 
+     DP_TBFLAG_A32(flags, VECLEN, env->vfp.vec_len);
+     DP_TBFLAG_A32(flags, VECSTRIDE, env->vfp.vec_stride);
+-    if (env->vfp.xregs[ARM_VFP_FPEXC] & (1 << 30)) {
+-        DP_TBFLAG_A32(flags, VFPEN, 1);
+-    }
+     DP_TBFLAG_AM32(flags, THUMB, env->thumb);
+     DP_TBFLAG_AM32(flags, CONDEXEC, env->condexec_bits);
+     return flags;
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -11604,9 +11604,6 @@ void cpu_get_tb_cpu_state(CPUARMState *env, vaddr *pc,
+              * Note that VECLEN+VECSTRIDE are RES0 for M-profile.
+              */
+             DP_TBFLAG_A32(flags, XSCALE_CPAR, env->cp15.c15_cpar);
+-            if (env->vfp.xregs[ARM_VFP_FPEXC] & (1 << 30)) {
+-                DP_TBFLAG_A32(flags, VFPEN, 1);
+-            }
+             DP_TBFLAG_AM32(flags, THUMB, env->thumb);
+             DP_TBFLAG_AM32(flags, CONDEXEC, env->condexec_bits);
+         } else {
+--- a/target/arm/tcg/translate-a32.h
++++ b/target/arm/tcg/translate-a32.h
+@@ -42,6 +42,7 @@ void gen_set_cpsr(TCGv_i32 var, uint32_t mask);
+ void gen_set_condexec(DisasContext *s);
+ void gen_update_pc(DisasContext *s, target_long diff);
+ void gen_lookup_tb(DisasContext *s);
++TCGLabel *new_undef_label(DisasContext *s);
+ long vfp_reg_offset(bool dp, unsigned reg);
+ long neon_full_reg_offset(unsigned reg);
+ long neon_element_offset(int reg, int element, MemOp memop);
+--- a/target/arm/tcg/translate-vfp.c
++++ b/target/arm/tcg/translate-vfp.c
+@@ -207,11 +207,42 @@ static void gen_update_fp_context(DisasContext *s)
+     }
+ }
+ 
++/*
++ * Emit code to raise an exception if FPEXC.EN is 0 when the insn runs.
++ *
++ * FPEXC.EN is not part of the TB flags. Linux clears it on every switch to
++ * another thread, and sets it when that thread first uses VFP. If it were a
++ * flag, much code would be translated twice, whether it uses VFP or not.
++ */
++static void gen_vfp_enabled_check(DisasContext *s)
++{
++    TCGv_i32 fpexc;
++
++    if (s->vfp_checked) {
++        return;
++    }
++    fpexc = load_cpu_field(vfp.xregs[ARM_VFP_FPEXC]);
++    tcg_gen_brcondi_i32(TCG_COND_TSTEQ, fpexc, 1 << 30, new_undef_label(s));
++
++    /* If its condition fails, the insn does not get to this check. */
++    s->vfp_checked = !s->condjmp;
++
++    /*
++     * On entry, the TB has counted all its insns, and the exception does not
++     * correct that. So this must be the last one.
++     */
++    if ((tb_cflags(s->base.tb) & CF_USE_ICOUNT) &&
++        s->base.is_jmp == DISAS_NEXT) {
++        s->base.is_jmp = DISAS_TOO_MANY;
++    }
++}
++
+ /*
+  * Check that VFP access is enabled, A-profile specific version.
+  *
+  * If VFP is enabled, return true. If not, emit code to generate an
+- * appropriate exception and return false.
++ * appropriate exception and return false. If that is only known when the
++ * insn runs, emit code for both, and return true.
+  * The ignore_vfp_enabled argument specifies that we should ignore
+  * whether VFP is enabled via FPEXC.EN: this should be true for FMXR/FMRX
+  * accesses to FPSID, FPEXC, MVFR0, MVFR1, MVFR2, and false for all other insns.
+@@ -248,8 +279,7 @@ static bool vfp_access_check_a(DisasContext *s, bool ignore_vfp_enabled)
+ 
+     if (!s->vfp_enabled && !ignore_vfp_enabled) {
+         assert(!arm_dc_feature(s, ARM_FEATURE_M));
+-        unallocated_encoding(s);
+-        return false;
++        gen_vfp_enabled_check(s);
+     }
+     return true;
+ }
+@@ -873,7 +903,7 @@ static bool trans_VMSR_VMRS(DisasContext *s, arg_VMSR_VMRS *a)
+             tmp = load_reg(s, a->rt);
+             tcg_gen_andi_i32(tmp, tmp, 1 << 30);
+             store_cpu_field(tmp, vfp.xregs[a->reg]);
+-            gen_lookup_tb(s);
++            s->vfp_checked = false;
+             break;
+         case ARM_VFP_FPINST:
+         case ARM_VFP_FPINST2:
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -2690,9 +2690,9 @@ static void gen_branch_lookup(DisasContext *s, TCGv_i32 to)
+     if (use_a32_exits(s)) {
+         /*
+          * Only an ordinary branch can use the source's FP and MMU
+-         * state. VMSR and PSR/control changes end the TB generically,
+-         * except for CPSR.I, which is not part of that state.
+-         * Thumb and IT state are live at the probe.
++         * state. Writes to FPSCR and PSR/control changes end the TB
++         * generically, except for CPSR.I. Neither that nor FPEXC.EN is
++         * part of that state. Thumb and IT state are live at the probe.
+          */
+         uint32_t stable = s->base.tb->cs_base &
+             ~(R_TBFLAG_AM32_THUMB_MASK | R_TBFLAG_AM32_CONDEXEC_MASK);
+@@ -2851,6 +2851,42 @@ static void gen_side_exits(DisasContext *s)
+     }
+ }
+ 
++/*
++ * Return a label to branch to if the current insn is undefined, which it must
++ * find out before it does anything else. There, everything that the exception
++ * depends on is put into env, so that an insn that is defined need not do so.
++ */
++TCGLabel *new_undef_label(DisasContext *s)
++{
++    /* This memory lasts until the next TB is translated. */
++    DisasUndef *u = tcg_malloc(sizeof(*u));
++
++    u->label = gen_disas_label(s);
++    u->label.label->side_exit = true;
++    u->pc_curr = s->pc_curr;
++    u->condexec_mask = s->condexec_mask;
++    u->condexec_cond = s->condexec_cond;
++    u->next = s->undefs;
++    s->undefs = u;
++    return u->label.label;
++}
++
++/* Generate the code for these labels, once all other code is there. */
++static void gen_undefs(DisasContext *s)
++{
++    bool condexec_stored = s->condexec_stored;
++
++    for (const DisasUndef *u = s->undefs; u; u = u->next) {
++        set_disas_label(s, u->label);
++        s->pc_curr = u->pc_curr;
++        s->condexec_mask = u->condexec_mask;
++        s->condexec_cond = u->condexec_cond;
++        unallocated_encoding(s);
++    }
++    /* The other ways out of the TB have not stored these IT bits. */
++    s->condexec_stored = condexec_stored;
++}
++
+ /* Jump, specifying which TB number to use if we gen_goto_tb() */
+ static void gen_jmp_tb(DisasContext *s, target_long diff, int tbno)
+ {
+@@ -8824,6 +8860,7 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+     }
+ 
+     gen_side_exits(dc);
++    gen_undefs(dc);
+ }
+ 
+ static const TranslatorOps arm_translator_ops = {
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -31,6 +31,17 @@ typedef struct DisasSideExit {
+     target_long diff;
+ } DisasSideExit;
+ 
++/* An insn that is undefined if the CPU is in some state when it runs. */
++typedef struct DisasUndef {
++    struct DisasUndef *next;
++    /* Where the code for the exception starts, after all other code. */
++    DisasLabel label;
++    /* The fields of DisasContext that the exception depends on. */
++    target_ulong pc_curr;
++    int condexec_mask;
++    int condexec_cond;
++} DisasUndef;
++
+ typedef struct DisasContext {
+     DisasContextBase base;
+     const ARMISARegisters *isar;
+@@ -68,6 +79,8 @@ typedef struct DisasContext {
+     /* The side exits so far, in the order of their branches. */
+     DisasSideExit side_exits[TCG_SIDE_JUMPS];
+     int nb_side_exits;
++    /* The insns so far that may turn out to be undefined, latest first. */
++    DisasUndef *undefs;
+     /* M-profile ECI/ICI exception-continuable instruction state */
+     int eci;
+     /*
+@@ -90,7 +103,8 @@ typedef struct DisasContext {
+     int sme_excp_el; /* SME exception EL or 0 if enabled */
+     int vl;          /* current vector length in bytes */
+     int svl;         /* current streaming vector length in bytes */
+-    bool vfp_enabled; /* FP enabled via FPSCR.EN */
++    bool vfp_enabled; /* FP enabled whatever FPEXC.EN is */
++    bool vfp_checked; /* FPEXC.EN is known to be set at this point */
+     int vec_len;
+     int vec_stride;
+     bool v7m_handler_mode;
