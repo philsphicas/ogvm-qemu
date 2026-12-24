@@ -1,11 +1,12 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus fifty-four patches, built reproducibly
-as a portable Linux x86_64 binary archive. ogvm downloads the build it
-pins, checks it against a SHA256 pinned in ogvm and
-installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
-and every disk image operation with it, so hosts need no QEMU packages and
-nobody has to build QEMU to use ogvm.
+ogvm's QEMU: upstream QEMU 10.0.16 plus sixty-one patches, built reproducibly
+as a portable Linux x86_64 binary archive. ogvm downloads the builds it
+pins, checks them against the SHA256 sums pinned in ogvm and installs them
+at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
+image operation with one of them, so hosts need no QEMU packages and nobody
+has to build QEMU to use ogvm. ogvm 0.3.0 uses this build for the CM8148,
+and still QEMU 9.2.4 for the OM22xx.
 
 ## Guest compatibility
 
@@ -81,6 +82,13 @@ name. Keep the previous build for instances that require that board.
 | 0074 | Fix an upstream bug: when a guest instruction had to run alone, another thread could free the memory map that the vCPU was using. |
 | 0075 | Walk the page tables of an ARMv7 CPU without EL2 and EL3 directly for small pages and sections. QEMU's original walker does the rest and reports all faults. |
 | 0076 | Find the block that some translated code belongs to through an array, instead of a tree. |
+| 0077 | Let the host register for the CPU state hold an address that is a few bytes off, so that the next patches can also use it to get the number of a page. |
+| 0078 | Give each vCPU of an ARM guest a TLB with an entry for every page of the 32-bit address space, for accesses to RAM. |
+| 0079 | Use it for the loads and stores in translated code. The check of an address then usually takes four or five host instructions instead of eight or nine. |
+| 0080 | Fill it straight from the guest's page tables in most of the cases of 0075, without an entry in the ordinary TLB. |
+| 0081 | Remove the user TLB of 0027 and 0050, which it replaces. |
+| 0082 | Look for the target of most computed branches in the translated block itself. Shared code is only needed if it is not found there. |
+| 0083 | Let the thread of a halted vCPU look for work for up to 200 microseconds before it sleeps. |
 
 ### ARM translation tradeoffs
 
@@ -100,17 +108,20 @@ name. Keep the previous build for instances that require that board.
   `one-insn-per-tb`. Instruction counting also excludes the specialized
   branch and I/O paths. Jumps between pages use QEMU's ordinary lookup in
   the same cases, also when such a setting changes while the VM runs.
-- **User accesses.** On the Cortex-A15, each vCPU trades host memory for
-  a fixed 65,536-slot TLB for PL0 (unprivileged) accesses, plus full
-  descriptors, a bitmap and a log of up to 8,192 touched slots. Pages
-  256 MiB apart collide but still need matching tags. Flushes can walk
-  the log instead of scanning the whole table. Log overflow evicts entries
-  without forgetting large mappings. If allocation or the huge-page advice
-  fails, QEMU warns and uses its dynamic TLB. On `virt-8.2` with exactly
-  two Cortex-A15 vCPUs and no room for more, 0050 allocates the table right
-  in front of the CPU state, so that translated code finds it without
-  loading its address. All vCPUs share the translated code, so this is used
-  for the whole machine or not at all.
+- **Guest memory.** On `virt-8.2` with up to eight Cortex-A15 vCPUs, no room
+  for more, and up to 2 GiB of RAM, 0078 gives each vCPU tables with an entry
+  for every 4 KiB page of the 32-bit address space: one for loads and one for
+  stores at each of the two privilege levels. An entry leads from the address
+  straight to the guest's RAM, so translated code has no tag to compare. This
+  replaces the user TLB of 0027 and 0050. The tables take 16 MiB of host
+  memory for each vCPU, all of it from the start, and the lists of used
+  entries up to 5 MiB more. While a vCPU runs, the GS base of its thread is
+  the address of the guest's RAM. Devices, stores to pages whose writes QEMU
+  has to notice, accesses that cross a page, instruction fetches, and loads
+  or stores on a page with a watchpoint for them still use the ordinary TLB.
+  All vCPUs share the translated code, so this is used for the whole machine
+  or not at all. If QEMU cannot allocate the tables or set the GS base when
+  it starts, it uses its dynamic TLB, as on every other machine.
 - **Process switches.** With short descriptors, Linux changes the ASID when
   it switches to the address space of another process, and upstream QEMU
   then empties the whole TLB. On a CPU without EL2 and EL3, 0049 keeps the
@@ -162,12 +173,13 @@ name. Keep the previous build for instances that require that board.
   of a computed branch by its virtual address, among up to 4,096 targets for
   each vCPU and privilege level. That needs neither the record of the page
   nor the table of 0035. An entry is removed when the guest invalidates the
-  page, and when QEMU discards the block. A new ASID clears all entries for
-  user mode.
+  page, and it no longer leads to a block that QEMU has discarded. A new ASID
+  clears all entries for user mode. Since 0082, blocks usually do this check
+  themselves, and call shared code only if they do not find the target.
 - **Cost of jumps between pages.** Each ARM vCPU needs about 260 KiB for the
-  table since 0055, 64 KiB for the recent targets and 32 KiB to list its
-  records. The records themselves need 8 MiB of address space. The host has
-  to provide memory only for the parts of the 8 MiB that have been written.
+  table since 0055, 144 KiB for the recent targets since 0082 and 32 KiB to
+  list its records. The records themselves need 8 MiB of address space, but
+  the host has to provide memory only for the parts that have been written.
   That depends on how widely the guest's code, and the pages that it flushes
   from the TLB one by one, are spread out. All vCPUs share one read-only
   mapping of about 4 MiB without records. A TLB flush also has to clear the
@@ -195,7 +207,8 @@ name. Keep the previous build for instances that require that board.
   EL3 first tries a short way through the guest's page tables. It covers small
   pages and sections with short descriptors in RAM, if they allow the access.
   Everything else goes to QEMU's original walker, which also describes all
-  faults. The shortcut repeats upstream's rules for this case, so compare it
+  faults. 0080 uses the same way to fill the tables of 0078. The shortcut
+  repeats upstream's rules for this case, so compare it
   with `get_phys_addr_v6()` in `target/arm/ptw.c` when changing the QEMU
   version.
 - **Code buffer.** 0054 maps a second area for the parts of blocks that
@@ -215,6 +228,13 @@ name. Keep the previous build for instances that require that board.
   guest overwrites code, QEMU has to discard and translate longer blocks.
   `info jit` still counts only the first two jumps of a block. 0060 also
   changes `qemu-system-x86_64`, whose blocks still have at most two.
+- **Halted vCPUs.** A vCPU often waits for just a few microseconds, for
+  example for another vCPU, but it takes the host about 100 to wake a thread.
+  With 0083, the thread of a halted vCPU looks for work for up to 200
+  microseconds before it sleeps. How long depends on how long the last waits
+  took, so an idle guest hardly needs any CPU time for it. This applies to
+  multi-threaded TCG, also in `qemu-system-x86_64`, but not to KVM. If the VM
+  has a CPU quota, it counts against that.
 - **Neon.** 0062 to 0065 are for the code in which the OpenSSL of a CM8148
   spends most of its time when it generates an RSA key. It does that three
   times during the first setup. 0063 needs a host with AVX. Without it, the
@@ -223,7 +243,8 @@ name. Keep the previous build for instances that require that board.
 - **Code shared with x86.** `qemu-system-x86_64` also shares parts of 0049
   (the count of used TLB entries), 0051 (the flush for a watchpoint) and
   0052 (the order of the TLB descriptors, and additions to a value in the
-  CPU state), and all of 0074 and 0076. It uses them only under TCG.
+  CPU state), and all of 0074, 0076, 0077 and 0083. It uses them only under
+  TCG.
 - **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037,
   0038, 0067 and 0074 fix. The fixes in 0031, 0037 and 0038 are compiled only
   into `qemu-system-arm`. `qemu-system-x86_64` still has these three faults,
@@ -234,7 +255,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-c8ce4f96a1c2`. The archive's full SHA256 is in
+`10.0.16-1b418f08f7b9`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -294,8 +315,9 @@ packages:
   with single-threaded `icount`. Each run must shut down within 20 seconds
   and write exactly `PASS` to the PL011 UART. The four bytes mark split
   loads and stores, remapped data and code, self-modifying code, and a
-  last stage with several special cases. The first stage fills the PL0 log
-  and checks a split load during eviction and a split store after remapping.
+  last stage with several special cases. The first stage uses 65,536 pages at
+  each privilege level, as many as QEMU notes, and checks a split load after
+  that and a split store after remapping.
   A load and a store also wrap around from the last address to 0.
   The remap stage covers 4 KiB aliases and executable 1 MiB sections
   on both CPUs, including invalidation two pages away from cached code
@@ -321,7 +343,10 @@ packages:
   executed from both privilege levels. The guest also accesses the registers
   of user mode from FIQ and supervisor mode, makes a system call in an IT
   block, and moves pairs of words that are not at a multiple of 8. A load
-  faults far into a long block. A fourth
+  faults far into a long block. The guest also stores
+  words at any address around the end of a page, writes to a page with code
+  through three addresses, also with `STREX`, and lets the two CPUs wait for
+  an interrupt from each other 200 times. A fourth
   run, with `virtualization=on`, starts in Hyp mode and has a single stage. It
   checks that overwritten code is noticed there, although the same address
   leads to another page in supervisor mode, and that the write of an MMU

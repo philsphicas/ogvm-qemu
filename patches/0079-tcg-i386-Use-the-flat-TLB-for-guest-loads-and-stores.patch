@@ -1,0 +1,324 @@
+tcg/i386: use the flat TLB for guest loads and stores
+
+Take the entry of the page, add the address, and test the sum. One test
+finds out whether the entry is valid and whether the address is aligned.
+This usually needs four or five instructions instead of eight or nine.
+If nothing needs the address after the access, its register can take the
+sum.
+
+An access may be allowed although its address is not aligned. That is
+rare, so it leaves the usual path and gets a second look: if it stays
+within the page, the sum is right. If LDRD or STRD is only aligned to a
+word, both words are accessed one by one, as before. LDM, STM and NEON
+often have such addresses, so they test for the end of the page in the
+usual path.
+
+Memory that the tables cannot hold, such as the RAM of a PCI device, now
+takes the slow path for every access.
+---
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -387,6 +387,8 @@ struct TCGContext {
+         /* Computed branches: C helper and native probe. */
+         const void *jump, *jump_entry;
+         int pc;
++        /* Nothing needs the address of this access after it. */
++        bool addr_dead;
+         /* As jmp_reset_offset[] and jmp_insn_offset[], for side jumps. */
+         uint16_t side_reset[TCG_SIDE_JUMPS], side_insn[TCG_SIDE_JUMPS];
+     } a32;
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -2107,6 +2107,128 @@ static void tcg_out_a32_can_do_io(TCGContext *s, const TCGLabelQemuLdst *l,
+ #ifdef TCG_A32_LATE_IO
+ /* Shared across already registered TCG contexts. Never changed once decided. */
+ bool a32_flat_active;
++
++/* test $imm, %r32 */
++static void tcg_out_testi_i32(TCGContext *s, TCGReg r, uint32_t imm)
++{
++    tcg_out_modrm(s, OPC_GRP3_Ev, EXT3_TESTi, r);
++    tcg_out32(s, imm);
++}
++
++/*
++ * Check an access with A32FlatLevel. Leave its offset in the guest's RAM in
++ * L0, or in the register of the address if nothing needs that any more. Then
++ * L0 has the number of the page, which is enough to restore it.
++ *
++ * One test finds that the entry is not valid, and that the address is not
++ * aligned. In that case tcg_out_a32_flat_cold() has another look. With @cross,
++ * only @a_mask counts, and a second test finds that the access leaves its page.
++ */
++static void tcg_out_a32_flat(TCGContext *s, TCGLabelQemuLdst *l,
++                             HostAddress *h, unsigned s_mask, unsigned a_mask,
++                             bool pair, bool cross)
++{
++    const int level = get_mmuidx(l->oi) == 0 ? 0 : 1;
++    const intptr_t table = level * sizeof(A32FlatLevel) +
++        (l->is_ld ? offsetof(A32FlatLevel, load)
++                  : offsetof(A32FlatLevel, store)) -
++        A32_FLAT_LEVELS * sizeof(A32FlatLevel) - 0x200000 - sizeof(CPUState);
++    const unsigned low = (cross ? 0 : s_mask) | a_mask;
++    const TCGReg addr = l->addr_reg;
++    const TCGReg sum = s->a32.addr_dead ? addr : TCG_REG_L0;
++
++    if (have_bmi2) {
++        /* The count is AREG0: see ENV_BIAS. */
++        tcg_out_vex_modrm(s, OPC_SHRX, TCG_REG_L0, TCG_AREG0, addr);
++    } else {
++        tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_L0, addr);
++        tcg_out_shifti(s, SHIFT_SHR, TCG_REG_L0, 12);
++    }
++    if (sum == addr) {
++        tcg_out_modrm_sib_offset(s, OPC_ADD_GvEv, sum, TCG_AREG0,
++                                 TCG_REG_L0, 2, table);
++    } else {
++        tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv, sum, TCG_AREG0,
++                                 TCG_REG_L0, 2, table);
++        tgen_arithr(s, ARITH_ADD, sum, addr);
++    }
++    if (low) {
++        tcg_out_testi_i32(s, sum, 0x80000000u | low);
++        tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
++    } else {
++        tcg_out_opc(s, OPC_JCC_long + JCC_JS, 0, 0, 0);
++    }
++    l->label_ptr[0] = s->code_ptr;
++    s->code_ptr += 4;
++    if (cross) {
++        tcg_out_modrm_offset(s, OPC_LEA, TCG_REG_L1, sum, s_mask);
++        tgen_arithr(s, ARITH_XOR, TCG_REG_L1, sum);
++        tcg_out_testi_i32(s, TCG_REG_L1, 0xfffff000u);
++        tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
++        l->label_ptr[1] = s->code_ptr;
++        s->code_ptr += 4;
++    }
++
++    l->flat = tcg_splitwx_to_rx(s->code_ptr);
++    l->flat_pair = pair;
++    l->flat_reach = cross ? 0 : pair ? 4 : s_mask;
++    l->flat_align = pair ? 3 : a_mask;
++    l->flat_sum = sum;
++    h->base = sum;
++    h->index = -1;
++    h->seg = P_GS;
++}
++
++/*
++ * The test in tcg_out_a32_flat() has failed. If only because of bits that
++ * this access allows, and it stays within its page, the offset is right.
++ * Otherwise make sure that the address is in its register again.
++ */
++static void tcg_out_a32_flat_cold(TCGContext *s, const TCGLabelQemuLdst *l)
++{
++    const TCGReg sum = l->flat_sum;
++    tcg_insn_unit *fail[2];
++
++    if (!l->flat) {
++        return;
++    }
++    if (l->flat_align < l->flat_reach) {
++        tcg_out_modrm_offset(s, OPC_LEA, TCG_REG_L1, sum, l->flat_reach);
++        tgen_arithr(s, ARITH_XOR, TCG_REG_L1, sum);
++        tcg_out_testi_i32(s, TCG_REG_L1, 0xfffff000u);
++        tcg_out8(s, OPC_JCC_short + JCC_JNE);
++        fail[0] = s->code_ptr++;
++        tcg_out_testi_i32(s, sum, 0x80000000u | l->flat_align);
++        tcg_out8(s, OPC_JCC_short + JCC_JNE);
++        fail[1] = s->code_ptr++;
++
++        if (!l->flat_pair) {
++            tcg_out_jmp(s, l->flat);
++        } else if (l->is_ld) {
++            tcg_out_modrm_offset(s, OPC_MOVL_GvEv + P_GS, TCG_REG_L1, sum, 0);
++            tcg_out_modrm_offset(s, OPC_MOVL_GvEv + P_GS, TCG_REG_L0, sum, 4);
++            tcg_out_shifti(s, SHIFT_SHL + P_REXW, TCG_REG_L0, 32);
++            tgen_arithr(s, ARITH_OR + P_REXW, TCG_REG_L0, TCG_REG_L1);
++            tcg_out_mov(s, TCG_TYPE_I64, l->datalo_reg, TCG_REG_L0);
++            tcg_out_jmp(s, l->raddr);
++        } else {
++            tcg_out_modrm_offset(s, OPC_MOVL_EvGv + P_GS, l->datalo_reg,
++                                 sum, 0);
++            tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_L1, l->datalo_reg);
++            tcg_out_shifti(s, SHIFT_SHR + P_REXW, TCG_REG_L1, 32);
++            tcg_out_modrm_offset(s, OPC_MOVL_EvGv + P_GS, TCG_REG_L1, sum, 4);
++            tcg_out_jmp(s, l->raddr);
++        }
++        tcg_patch8(fail[0], s->code_ptr - fail[0] - 1);
++        tcg_patch8(fail[1], s->code_ptr - fail[1] - 1);
++    }
++    if (sum == l->addr_reg) {
++        /* Entries do not change the offset in the page. */
++        tcg_out_shifti(s, SHIFT_SHL, TCG_REG_L0, 12);
++        tgen_arithi(s, ARITH_AND, sum, 0xfff, 0);
++        tgen_arithr(s, ARITH_OR, sum, TCG_REG_L0);
++    }
++}
+ #endif
+ 
+ /*
+@@ -2174,6 +2296,9 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+         tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
+     }
+ 
++#ifdef TCG_A32_LATE_IO
++    tcg_out_a32_flat_cold(s, l);
++#endif
+     tcg_out_qemu_ldst_words(s, l);
+     tcg_out_a32_can_do_io(s, l, false);
+     tcg_out_ld_helper_args(s, l, &ldst_helper_param);
+@@ -2199,6 +2324,9 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+         tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
+     }
+ 
++#ifdef TCG_A32_LATE_IO
++    tcg_out_a32_flat_cold(s, l);
++#endif
+     tcg_out_qemu_ldst_words(s, l);
+     tcg_out_a32_can_do_io(s, l, false);
+     tcg_out_st_helper_args(s, l, &ldst_helper_param);
+@@ -2317,6 +2445,23 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+             }
+         }
+ 
++#ifdef TCG_A32_LATE_IO
++        if (s->a32.helper && (mem_index == 0 || mem_index == 2) &&
++            s->page_bits == 12 && ttype == TCG_TYPE_I32 && s_bits <= MO_64 &&
++            qatomic_load_acquire(&a32_flat_active)) {
++            bool pair = s_bits == MO_64 && h->aa.align == MO_64 &&
++                        (opc & MO_ATOM_MASK) == MO_ATOM_SUBALIGN &&
++                        memop_alignment_bits(opc) <= MO_32 &&
++                        !(opc & MO_BSWAP);
++            /* NEON often reads 64 bits at any address. */
++            bool cross = opc & MO_A32_BLOCK ? s_mask > 3 :
++                         s_bits == MO_64 && a_mask < 3;
++
++            tcg_out_a32_flat(s, ldst, h, s_mask, a_mask, pair, cross);
++            return ldst;
++        }
++#endif
++
+         tcg_out_mov(s, tlbtype, TCG_REG_L0, addr);
+         tcg_out_shifti(s, SHIFT_SHR + tlbrexw, TCG_REG_L0,
+                        s->page_bits - CPU_TLB_ENTRY_BITS);
+@@ -2589,7 +2734,7 @@ static void tcg_out_a32_dregs(TCGContext *s, bool is_ld,
+     while (ofs < size) {
+         if (have_avx1 && size - ofs >= 16 && !((regs + ofs) & 8)) {
+             if (is_ld) {
+-                tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQU_VxWx,
++                tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQU_VxWx + h.seg,
+                                              TCG_TMP_VEC, 0,
+                                              h.base, h.index, 0, h.ofs + ofs);
+                 tcg_out_st(s, TCG_TYPE_V128, TCG_TMP_VEC, TCG_AREG0,
+@@ -2597,20 +2742,22 @@ static void tcg_out_a32_dregs(TCGContext *s, bool is_ld,
+             } else {
+                 tcg_out_ld(s, TCG_TYPE_V128, TCG_TMP_VEC, TCG_AREG0,
+                            regs + ofs);
+-                tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQU_WxVx,
++                tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQU_WxVx + h.seg,
+                                              TCG_TMP_VEC, 0,
+                                              h.base, h.index, 0, h.ofs + ofs);
+             }
+             ofs += 16;
+         } else {
+             if (is_ld) {
+-                tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv + P_REXW, TCG_REG_L1,
+-                                         h.base, h.index, 0, h.ofs + ofs);
++                tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv + P_REXW + h.seg,
++                                         TCG_REG_L1, h.base, h.index, 0,
++                                         h.ofs + ofs);
+                 tcg_out_st(s, TCG_TYPE_I64, TCG_REG_L1, TCG_AREG0, regs + ofs);
+             } else {
+                 tcg_out_ld(s, TCG_TYPE_I64, TCG_REG_L1, TCG_AREG0, regs + ofs);
+-                tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_REXW, TCG_REG_L1,
+-                                         h.base, h.index, 0, h.ofs + ofs);
++                tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_REXW + h.seg,
++                                         TCG_REG_L1, h.base, h.index, 0,
++                                         h.ofs + ofs);
+             }
+             ofs += 8;
+         }
+@@ -2618,33 +2765,41 @@ static void tcg_out_a32_dregs(TCGContext *s, bool is_ld,
+ }
+ 
+ /*
+- * Transfer a block of registers; see MO_A32_BLOCK. The addend is in L0, and
+- * L1 is free. Neither can be @h.base. R15 is loaded last, so @pc may be any.
++ * Transfer a block of registers; see MO_A32_BLOCK. L0 has the addend, unless
++ * @h has no index. L1 is free. R15 is loaded last, so @pc may be any.
+  */
+ static void tcg_out_a32_block(TCGContext *s, bool is_ld, TCGReg pc,
+                               HostAddress h, MemOpIdx oi)
+ {
+     const int regs = s->a32.pc - 15 * 4;
+     unsigned list = a32_block_list(oi);
++    TCGReg base = h.base;
+ 
+     if (is_a32_dregs(get_memop(oi))) {
+         tcg_out_a32_dregs(s, is_ld, h, oi);
+         return;
+     }
+ 
+-    tcg_debug_assert(tcg_use_softmmu && h.index == TCG_REG_L0);
+-    tgen_arithr(s, ARITH_ADD + P_REXW, TCG_REG_L0, h.base);
++    tcg_debug_assert(tcg_use_softmmu);
++    if (h.index >= 0) {
++        tcg_debug_assert(h.index == TCG_REG_L0);
++        tgen_arithr(s, ARITH_ADD + P_REXW, TCG_REG_L0, h.base);
++        base = TCG_REG_L0;
++    }
+     for (int ofs = 0; list; ofs += 4, list &= list - 1) {
+         int r = ctz32(list);
+ 
+         if (!is_ld) {
+             tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_L1, TCG_AREG0, regs + r * 4);
+-            tcg_out_st(s, TCG_TYPE_I32, TCG_REG_L1, TCG_REG_L0, ofs);
++            tcg_out_modrm_offset(s, OPC_MOVL_EvGv + h.seg, TCG_REG_L1,
++                                 base, ofs);
+         } else if (r != 15) {
+-            tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_L1, TCG_REG_L0, ofs);
++            tcg_out_modrm_offset(s, OPC_MOVL_GvEv + h.seg, TCG_REG_L1,
++                                 base, ofs);
+             tcg_out_st(s, TCG_TYPE_I32, TCG_REG_L1, TCG_AREG0, regs + r * 4);
+         } else {
+-            tcg_out_ld(s, TCG_TYPE_I32, pc, TCG_REG_L0, ofs);
++            tcg_out_modrm_offset(s, OPC_MOVL_GvEv + h.seg, pc,
++                                 base, ofs);
+         }
+     }
+ }
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -110,6 +110,11 @@ struct TCGLabelQemuLdst {
+     bool is_ld;             /* qemu_ld: true, qemu_st: false */
+ #ifdef TCG_A32_LATE_IO
+     bool no_io;             /* can_do_io must be false during the helper call */
++    bool flat_pair;         /* as word_pair, with the sum of A32FlatLevel */
++    uint8_t flat_reach;     /* the distance to the last byte */
++    uint8_t flat_align;     /* the address bits that must be 0 */
++    TCGReg flat_sum;        /* has the offset in RAM, may be @addr_reg */
++    const tcg_insn_unit *flat;  /* the access, if A32FlatLevel is checked */
+ #endif
+     bool word_pair;         /* try two aligned 32-bit accesses first */
+     MemOpIdx oi;
+@@ -5638,6 +5643,19 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+     case INDEX_op_extrl_i64_i32:
+         tcg_out_extrl_i64_i32(s, new_args[0], new_args[1]);
+         break;
++#ifdef TCG_A32_LATE_IO
++    case INDEX_op_qemu_ld_i32:
++    case INDEX_op_qemu_ld_i64:
++    case INDEX_op_qemu_st_i32:
++    case INDEX_op_qemu_st_i64:
++        /* May the emitter change the register that has the address? */
++        i = nb_oargs + nb_iargs - 1;
++        s->a32.addr_dead = IS_DEAD_ARG(i) &&
++                           !temp_readonly(arg_temp(op->args[i])) &&
++                           (nb_iargs == 1 || new_args[i] != new_args[i - 1]);
++        tcg_out_op(s, op->opc, TCGOP_TYPE(op), new_args, const_args);
++        break;
++#endif
+     default:
+         if (def->flags & TCG_OPF_VECTOR) {
+             tcg_out_vec_op(s, op->opc, TCGOP_TYPE(op) - TCG_TYPE_V64,

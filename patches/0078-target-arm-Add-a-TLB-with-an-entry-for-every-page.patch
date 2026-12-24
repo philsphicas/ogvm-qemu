@@ -1,0 +1,640 @@
+target/arm: add a TLB with an entry for every page
+
+To find an address in the TLB, translated code computes the place of its
+entry, compares the tag, and then loads the addend. A 32-bit guest has
+only about a million pages. With an entry for each of them there is no
+tag to compare.
+
+Give each vCPU two such tables for user mode and two for privileged
+mode, one of them for loads and one for stores. An entry is a 32-bit
+number. Its sum with the address is the offset in the guest's RAM, or it
+has the top bit set and the access has to take the slow path. This
+fills the tables from TLB entries that have no flags. Whatever flushes
+TLB entries flushes these as well. A list of the entries in use keeps
+that cheap. For dirty tracking, a second array leads from a page of RAM
+to the entry for stores to it. If there are several of them, it only
+says so, and the list has to be searched.
+
+This is only for virt-8.2 with up to 8 Cortex-A15 vCPUs, no room for
+more, and a single block of up to 2 GiB of RAM. The tables take 16 MiB
+for each vCPU, for now also in a VM with more RAM, which does not use
+them. They lie in front of the CPU object, where translated code can
+find them at a fixed distance from env. GS has the address of the RAM
+while a vCPU runs. If the host does not let QEMU set it when the machine
+is complete, the VM uses the TLB as before.
+
+Nothing reads the tables yet.
+---
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -47,7 +47,9 @@
+ #include "qemu/plugin-memory.h"
+ #endif
+ #include "tcg/tcg-ldst.h"
++#include "tcg/a32-flat.h"
+ #ifdef ARM_TCG_PL0_TLB
++#include <sys/syscall.h>
+ #include "qemu/bitops.h"
+ #include "qemu/madvise.h"
+ #include "qemu/memalign.h"
+@@ -291,13 +293,17 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+  * CPU is never realized, or is unrealized and realized again.
+  */
+ typedef struct ARMPL0Owner {
++    A32FlatLevel flat[A32_FLAT_LEVELS];
+     CPUTLBEntry table[1u << PL0_TLB_BITS];
+     ARMCPU cpu;
+     CPUTLBEntryFull full[1u << PL0_TLB_BITS];
+     uint32_t fill_log[PL0_LOG_SIZE];
+     unsigned long fill_map[BITS_TO_LONGS(1u << PL0_TLB_BITS)];
++    struct FlatLog *flat_log[A32_FLAT_LEVELS];
+ } ARMPL0Owner;
+ 
++static void flat_init(ARMPL0Owner *owner);
++
+ static void arm_pl0_owner_free(void *obj)
+ {
+     qemu_vfree(container_of((ARMCPU *)obj, ARMPL0Owner, cpu));
+@@ -310,14 +316,15 @@ Object *arm_tcg_new_virt_a15(void)
+     Object *obj;
+ 
+     QEMU_BUILD_BUG_ON(sizeof(ARMPL0TLB) != 24);
++    QEMU_BUILD_BUG_ON(sizeof_field(ARMPL0Owner, flat) != 16 * MiB);
+     QEMU_BUILD_BUG_ON(sizeof_field(ARMPL0Owner, table) != 2 * MiB);
+-    QEMU_BUILD_BUG_ON(offsetof(ARMPL0Owner, cpu) != 2 * MiB);
++    QEMU_BUILD_BUG_ON(offsetof(ARMPL0Owner, cpu) != 18 * MiB);
+     QEMU_BUILD_BUG_ON(offsetof(ARMPL0Owner, cpu.env) !=
+-                      2 * MiB + sizeof(CPUState));
++                      18 * MiB + sizeof(CPUState));
+     QEMU_BUILD_BUG_ON(__alignof__(ARMPL0Owner) > 2 * MiB);
+ 
+     owner = qemu_try_memalign(2 * MiB, sizeof(*owner));
+-    if (!owner || qemu_madvise(owner->table, sizeof(owner->table),
++    if (!owner || qemu_madvise(owner, offsetof(ARMPL0Owner, cpu),
+                                QEMU_MADV_HUGEPAGE)) {
+         qemu_vfree(owner);
+         warn_report("Cannot allocate ARM PL0 TLB; using the dynamic TLB");
+@@ -325,6 +332,7 @@ Object *arm_tcg_new_virt_a15(void)
+         ARM_CPU(obj)->pl0_tlb.backing = ARM_PL0_DYNAMIC;
+         return obj;
+     }
++    memset(owner->flat_log, 0, sizeof(owner->flat_log));
+ 
+     /* This specific concrete type inherits ARMCPU size and alignment. */
+     object_initialize(&owner->cpu, sizeof(owner->cpu), type);
+@@ -358,7 +366,8 @@ bool arm_pl0_table_ready(CPUState *cpu)
+            cpu->neg.tlb.f[TLB_FAST(0)].mask == 0x1fffe0 &&
+            cpu->neg.tlb.d[0].fulltlb == owner->full &&
+            owner->cpu.pl0_tlb.fill_log == owner->fill_log &&
+-           owner->cpu.pl0_tlb.fill_map == owner->fill_map;
++           owner->cpu.pl0_tlb.fill_map == owner->fill_map &&
++           owner->flat_log[0] && owner->flat_log[1];
+ }
+ 
+ /*
+@@ -406,6 +415,7 @@ static bool pl0_tlb_init(CPUState *cpu, int64_t now)
+         fill_log = owner->fill_log;
+         fill_map = owner->fill_map;
+         memset(fill_map, 0, sizeof(owner->fill_map));
++        flat_init(owner);
+     } else {
+         table = qemu_try_memalign(2 * MiB, size);
+         full = g_try_new(CPUTLBEntryFull, n);
+@@ -477,6 +487,257 @@ static bool pl0_record_locked(CPUState *cpu, ARMPL0TLB *log,
+     log->fill_log[log->fill_n++] = index;
+     return true;
+ }
++
++/*
++ * The flat TLB: see A32FlatLevel. The lock tlb.c.lock protects all of this,
++ * but translated code of the vCPU reads the tables at any time.
++ */
++#define FLAT_LOG_SIZE   65536
++#define FLAT_RAM_PAGES  (1u << 19)
++#define FLAT_SEVERAL    UINT32_MAX
++
++typedef struct FlatLog {
++    /* The pages that may have valid entries. */
++    uint32_t n;
++    uint32_t page[FLAT_LOG_SIZE];
++    /*
++     * For each page of RAM, which virtual page has a valid entry for stores
++     * to it: the number of that page plus one, 0 or FLAT_SEVERAL.
++     */
++    uint32_t stored_by[FLAT_RAM_PAGES];
++} FlatLog;
++
++static struct {
++    char *host;
++    uint64_t size;
++    ram_addr_t addr;
++} flat_ram;
++
++static inline ARMPL0Owner *flat_owner(CPUState *cpu)
++{
++    return container_of(env_archcpu(cpu_env(cpu)), ARMPL0Owner, cpu);
++}
++
++/* Return the index of the tables for @mmu_idx, or -1 if it has none. */
++static inline int flat_level(int mmu_idx)
++{
++    return !a32_flat_active ? -1 : mmu_idx == 0 ? 0 : mmu_idx == 2 ? 1 : -1;
++}
++
++/* The two entries that are not valid. The page of the second is in the log. */
++static inline uint32_t flat_unused(uint32_t page)
++{
++    return 0x80000000u - (page << 12);
++}
++
++static inline uint32_t flat_flushed(uint32_t page)
++{
++    return 0xc0000000u - (page << 12);
++}
++
++static void flat_drop_store_locked(A32FlatLevel *flat, FlatLog *log,
++                                   uint32_t page)
++{
++    uint32_t ofs = flat->store[page] + (page << 12);
++
++    if (ofs >> 31) {
++        return;
++    }
++    if (log->stored_by[ofs >> 12] == page + 1) {
++        log->stored_by[ofs >> 12] = 0;
++    }
++    qatomic_set(&flat->store[page], flat_flushed(page));
++}
++
++static void flat_clear_locked(CPUState *cpu, int level)
++{
++    ARMPL0Owner *owner = flat_owner(cpu);
++    A32FlatLevel *flat = &owner->flat[level];
++    FlatLog *log = owner->flat_log[level];
++
++    for (uint32_t i = 0; i < log->n; i++) {
++        uint32_t page = log->page[i];
++        uint32_t ofs = flat->store[page] + (page << 12);
++
++        if (!(ofs >> 31)) {
++            log->stored_by[ofs >> 12] = 0;
++        }
++        qatomic_set(&flat->load[page], flat_unused(page));
++        qatomic_set(&flat->store[page], flat_unused(page));
++    }
++    log->n = 0;
++}
++
++static void flat_clear_page_locked(CPUState *cpu, int level, vaddr addr)
++{
++    ARMPL0Owner *owner = flat_owner(cpu);
++    A32FlatLevel *flat = &owner->flat[level];
++    uint32_t page = (uint32_t)addr >> 12;
++
++    if (flat->load[page] == flat_unused(page)) {
++        return;
++    }
++    flat_drop_store_locked(flat, owner->flat_log[level], page);
++    qatomic_set(&flat->load[page], flat_flushed(page));
++}
++
++/* Stores to @length bytes at host address @start need the slow path again. */
++static void flat_reset_dirty_locked(CPUState *cpu, uintptr_t start,
++                                    uintptr_t length)
++{
++    ARMPL0Owner *owner = flat_owner(cpu);
++    uintptr_t ofs = start - (uintptr_t)flat_ram.host;
++    uint32_t first = ofs >> 12, n = DIV_ROUND_UP(length, 4096);
++
++    if (ofs >= flat_ram.size) {
++        return;
++    }
++    for (int level = 0; level < A32_FLAT_LEVELS; level++) {
++        A32FlatLevel *flat = &owner->flat[level];
++        FlatLog *log = owner->flat_log[level];
++        bool scan = n > 256;
++
++        for (uint32_t i = first; i < first + n && !scan; i++) {
++            uint32_t by = log->stored_by[i];
++
++            if (by == FLAT_SEVERAL) {
++                scan = true;
++            } else if (by) {
++                flat_drop_store_locked(flat, log, by - 1);
++            }
++        }
++        if (!scan) {
++            continue;
++        }
++        for (uint32_t i = 0; i < log->n; i++) {
++            uint32_t page = log->page[i];
++
++            /* If it is not valid, this is outside of any RAM. */
++            if (((flat->store[page] + (page << 12)) >> 12) - first < n) {
++                flat_drop_store_locked(flat, log, page);
++            }
++        }
++        memset(&log->stored_by[first], 0, n * sizeof(log->stored_by[0]));
++    }
++}
++
++/* Let loads from @page or stores to it go to offset @ofs of the RAM. */
++static void flat_set_locked(CPUState *cpu, int level, uint32_t page,
++                            uint32_t ofs, bool load, bool store)
++{
++    ARMPL0Owner *owner = flat_owner(cpu);
++    A32FlatLevel *flat = &owner->flat[level];
++    FlatLog *log = owner->flat_log[level];
++    uint32_t entry = ofs - (page << 12);
++
++    if (flat->load[page] == flat_unused(page)) {
++        if (log->n == FLAT_LOG_SIZE) {
++            flat_clear_locked(cpu, level);
++        }
++        log->page[log->n++] = page;
++        qatomic_set(&flat->load[page], flat_flushed(page));
++    }
++    if (load) {
++        qatomic_set(&flat->load[page], entry);
++    }
++    if (store && flat->store[page] != entry) {
++        uint32_t *by = &log->stored_by[ofs >> 12];
++
++        flat_drop_store_locked(flat, log, page);
++        *by = *by ? FLAT_SEVERAL : page + 1;
++        qatomic_set(&flat->store[page], entry);
++    }
++}
++
++/*
++ * Translated code took the slow path to @addr, and the TLB has an entry for
++ * it now. If there are no flags, translated code can use it from now on.
++ */
++static void flat_fill(CPUState *cpu, int level, int mmu_idx, vaddr addr)
++{
++    const CPUTLBEntry *te = tlb_entry(cpu, mmu_idx, addr);
++    uint32_t page = (uint32_t)addr >> 12, base = page << 12;
++    uintptr_t ofs = te->addend + base - (uintptr_t)flat_ram.host;
++    bool load, store;
++
++    /*
++     * With the FCSE, the guest invalidates a page by its modified address, but
++     * the entry would be under the one that the program uses.
++     */
++    if (ofs >= flat_ram.size || cpu_env(cpu)->cp15.fcseidr_ns) {
++        return;
++    }
++
++    /* Another vCPU may be about to set TLB_NOTDIRTY. */
++    qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    load = te->addr_read == base;
++    store = te->addr_write == base;
++    /*
++     * An atomic operation takes an entry for stores as a permission for both.
++     * Stage 2 can allow stores alone, and there can be a watchpoint for loads.
++     */
++    store = store && load;
++    if (load || store) {
++        flat_set_locked(cpu, level, page, ofs, load, store);
++    }
++    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++}
++
++static void flat_init(ARMPL0Owner *owner)
++{
++    for (int level = 0; level < A32_FLAT_LEVELS; level++) {
++        A32FlatLevel *flat = &owner->flat[level];
++
++        owner->flat_log[level] = g_try_new0(FlatLog, 1);
++        for (uint32_t page = 0; page < A32_FLAT_PAGES; page++) {
++            flat->load[page] = flat->store[page] = flat_unused(page);
++        }
++    }
++}
++
++static bool set_gs_base(void *p)
++{
++    if (qemu_getauxval(26 /* AT_HWCAP2 */) & 2) {    /* HWCAP2_FSGSBASE */
++        asm volatile("wrgsbase %0" : : "r"(p));
++        return true;
++    }
++    return syscall(SYS_arch_prctl, 0x1001 /* ARCH_SET_GS */, p) == 0;
++}
++
++/*
++ * Decide whether translated code may use the flat TLB. The answer is the same
++ * for all vCPUs. Call this before anything is translated.
++ */
++void arm_flat_begin(MemoryRegion *ram)
++{
++    g_assert(bql_locked());
++    if (!ram || !memory_region_is_ram(ram) ||
++        memory_region_size(ram) > FLAT_RAM_PAGES * 4096ull) {
++        return;
++    }
++    if (!set_gs_base(memory_region_get_ram_ptr(ram))) {
++        warn_report("Cannot set the GS base; using the dynamic TLB");
++        return;
++    }
++    flat_ram.host = memory_region_get_ram_ptr(ram);
++    flat_ram.size = memory_region_size(ram);
++    flat_ram.addr = memory_region_get_ram_addr(ram);
++    qatomic_store_release(&a32_flat_active, true);
++}
++
++/* Nothing else in the process uses GS. */
++void arm_cpu_exec_enter(CPUState *cpu)
++{
++    static __thread char *gs_base;
++
++    if (a32_flat_active && gs_base != flat_ram.host) {
++        bool ok = set_gs_base(flat_ram.host);
++
++        /* It has worked in arm_flat_begin(). */
++        g_assert(ok);
++        gs_base = flat_ram.host;
++    }
++}
+ #endif
+ 
+ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+@@ -498,6 +759,9 @@ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
+ #ifdef ARM_TCG_PL0_TLB
+     ARMPL0TLB *log = pl0_log(cpu, mmu_idx);
+ 
++    if (flat_level(mmu_idx) >= 0) {
++        flat_clear_locked(cpu, flat_level(mmu_idx));
++    }
+     if (log) {
+         pl0_clear_locked(cpu, log);
+         desc->large_page_first = -1;
+@@ -572,6 +836,9 @@ void tlb_destroy(CPUState *cpu)
+                 g_free(desc->fulltlb);
+                 g_free(log->fill_log);
+                 g_free(log->fill_map);
++            } else {
++                g_clear_pointer(&flat_owner(cpu)->flat_log[0], g_free);
++                g_clear_pointer(&flat_owner(cpu)->flat_log[1], g_free);
+             }
+             fast->table = NULL;
+             desc->fulltlb = NULL;
+@@ -783,6 +1050,11 @@ static bool tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+         return true;
+     }
++#ifdef ARM_TCG_PL0_TLB
++    if (flat_level(midx) >= 0) {
++        flat_clear_page_locked(cpu, flat_level(midx), page);
++    }
++#endif
+     if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
+         tlb_n_used_entries_dec(cpu, midx);
+     }
+@@ -996,6 +1268,9 @@ static void pl1_drop_asid_locked(CPUState *cpu, int64_t now)
+         CPUTLBEntry *te = tlb_entry(cpu, 2, list->page[i]);
+         uintptr_t index = tlb_index(cpu, 2, list->page[i]);
+ 
++        if (flat_level(2) >= 0) {
++            flat_clear_page_locked(cpu, 1, list->page[i]);
++        }
+         /* The page itself may be gone, or have become global since. */
+         if (!tlb_entry_is_empty(te) &&
+             desc->fulltlb[index].extra.arm.per_asid) {
+@@ -1075,6 +1350,7 @@ bool arm_find_walk_ram(CPUState *cpu, hwaddr addr)
+     ram->view = view;
+     ram->base = section->offset_within_address_space;
+     ram->size = int128_get64(section->size);
++    ram->readonly = section->readonly;
+     ram->host = memory_region_get_ram_ptr(section->mr) +
+                 section->offset_within_region;
+     return true;
+@@ -1149,7 +1425,7 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
+      */
+ #ifdef ARM_TCG_PL0_TLB
+     /* f->mask is in table bytes, not VA bits. Clear all masked aliases. */
+-    if (bits < 32 && pl0_log(cpu, midx)) {
++    if (bits < 32 && (pl0_log(cpu, midx) || flat_level(midx) >= 0)) {
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+         return true;
+     }
+@@ -1175,6 +1451,11 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
+         vaddr page = addr + i;
+         CPUTLBEntry *entry = tlb_entry(cpu, midx, page);
+ 
++#ifdef ARM_TCG_PL0_TLB
++        if (flat_level(midx) >= 0) {
++            flat_clear_page_locked(cpu, flat_level(midx), page);
++        }
++#endif
+         if (tlb_flush_entry_mask_locked(entry, page, mask)) {
+             tlb_n_used_entries_dec(cpu, midx);
+         }
+@@ -1404,6 +1685,11 @@ void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length)
+     int mmu_idx;
+ 
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
++#ifdef ARM_TCG_PL0_TLB
++    if (a32_flat_active) {
++        flat_reset_dirty_locked(cpu, start1, length);
++    }
++#endif
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+         unsigned int i;
+         unsigned int n = tlb_n_entries(&cpu->neg.tlb.f[TLB_FAST(mmu_idx)]);
+@@ -2309,6 +2595,11 @@ static bool mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+         if (unlikely(flags & TLB_BSWAP)) {
+             l->memop ^= MO_BSWAP;
+         }
++#ifdef ARM_TCG_PL0_TLB
++        if (flat_level(l->mmu_idx) >= 0) {
++            flat_fill(cpu, flat_level(l->mmu_idx), l->mmu_idx, addr);
++        }
++#endif
+     } else {
+         int size0 = l->page[1].addr - addr;
+         l->page[1].size = l->page[0].size - size0;
+--- a/accel/tcg/tcg-all.c
++++ b/accel/tcg/tcg-all.c
+@@ -287,7 +287,7 @@ static bool cohort_realize(CPUState *cpu, Error **errp)
+     return true;
+ }
+ 
+-void arm_pl0_cohort_seal(void)
++void arm_pl0_cohort_seal(MemoryRegion *ram, unsigned cpus)
+ {
+     CPUState *cpu;
+     unsigned seen = 0;
+@@ -301,7 +301,7 @@ void arm_pl0_cohort_seal(void)
+     /* Exclude incomplete or replaced CPUs and unrealized embedded objects. */
+     cpu_list_lock();
+     CPU_FOREACH(cpu) {
+-        if ((unsigned)cpu->cpu_index >= 2 || (seen & (1u << cpu->cpu_index)) ||
++        if ((unsigned)cpu->cpu_index >= cpus || (seen & (1u << cpu->cpu_index)) ||
+             !qdev_is_realized(DEVICE(cpu)) || !cpu->created || !cpu->stopped ||
+             qatomic_read(&cpu->running) || !arm_pl0_table_ready(cpu)) {
+             ok = false;
+@@ -309,9 +309,13 @@ void arm_pl0_cohort_seal(void)
+         }
+         seen |= 1u << cpu->cpu_index;
+     }
+-    ok = ok && seen == 3 && cpu_list_generation_id_get() == 2 &&
+-         qatomic_read(&arm_pl0_live_objects) == 2;
++    ok = ok && seen == (1u << cpus) - 1 &&
++         cpu_list_generation_id_get() == cpus &&
++         qatomic_read(&arm_pl0_live_objects) == cpus;
+     qatomic_cmpxchg(&a32_cohort, A32_OPEN, ok ? A32_ACTIVE : A32_GENERIC);
++    if (qatomic_read(&a32_cohort) == A32_ACTIVE) {
++        arm_flat_begin(ram);
++    }
+     cpu_list_unlock();
+ }
+ #endif
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -1747,7 +1747,7 @@ static bool cohort_candidate(MachineState *ms)
+     return tcg_enabled() && TARGET_PAGE_BITS == 12 &&
+            !strcmp(object_get_typename(OBJECT(ms)), MACHINE_TYPE_NAME("virt-8.2")) &&
+            !MACHINE_GET_CLASS(ms)->has_hotpluggable_cpus &&
+-           ms->smp.cpus == 2 && ms->smp.max_cpus == 2 &&
++           ms->smp.cpus == ms->smp.max_cpus && ms->smp.cpus <= 8 &&
+            !strcmp(ms->cpu_type, ARM_CPU_TYPE_NAME("cortex-a15"));
+ }
+ #endif
+@@ -1786,7 +1786,7 @@ void virt_machine_done(Notifier *notifier, void *data)
+     virt_build_smbios(vms);
+ #ifdef ARM_TCG_PL0_TLB
+     if (cohort_candidate(ms) && !runstate_is_running()) {
+-        arm_pl0_cohort_seal();
++        arm_pl0_cohort_seal(ms->ram, ms->smp.cpus);
+     }
+ #endif
+ }
+--- /dev/null
++++ b/include/tcg/a32-flat.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * A flat TLB for AArch32 guests
++ */
++#ifndef TCG_A32_FLAT_H
++#define TCG_A32_FLAT_H
++
++/*
++ * For PL0 and for PL1, each vCPU has one table for loads and one for stores.
++ * They have an entry for every 4 KiB page of virtual addresses. The sum of
++ * an entry and an address in its page (mod 2^32) is
++ *  - the offset in the guest's RAM, which is one block of at most 2 GiB, or
++ *  - 2^31 or more if translated code has to take the slow path.
++ *
++ * The slow path fills them from entries of the TLB that have no flags. A TLB
++ * entry that only makes room for another one leaves its copy here, so
++ * whatever invalidates a page has to look here in any case.
++ *
++ * Translated code finds the tables at a fixed distance from env, and the RAM
++ * through GS.
++ */
++#define A32_FLAT_PAGES  (1u << 20)
++#define A32_FLAT_LEVELS 2
++
++typedef struct A32FlatLevel {
++    uint32_t load[A32_FLAT_PAGES];
++    uint32_t store[A32_FLAT_PAGES];
++} A32FlatLevel;
++
++/* Decided once, before anything is translated. */
++extern bool a32_flat_active;
++
++#endif
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -2730,6 +2730,9 @@ static const TCGCPUOps arm_tcg_ops = {
+     .record_sigsegv = arm_cpu_record_sigsegv,
+     .record_sigbus = arm_cpu_record_sigbus,
+ #else
++#ifdef ARM_TCG_PL0_TLB
++    .cpu_exec_enter = arm_cpu_exec_enter,
++#endif
+     .tlb_fill_align = arm_cpu_tlb_fill_align,
+     .cpu_exec_interrupt = arm_cpu_exec_interrupt,
+     .cpu_interrupts_masked = arm_cpu_interrupts_masked,
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -887,7 +887,9 @@ extern unsigned arm_pl0_live_objects;
+ Object *arm_tcg_new_virt_a15(void);
+ bool arm_pl0_owns_table(CPUState *cpu);
+ bool arm_pl0_table_ready(CPUState *cpu);
+-void arm_pl0_cohort_seal(void);
++void arm_pl0_cohort_seal(MemoryRegion *ram, unsigned cpus);
++void arm_flat_begin(MemoryRegion *ram);
++void arm_cpu_exec_enter(CPUState *cpu);
+ 
+ /*
+  * The pages that PL1 has mapped for the current ASID alone. If @n exceeds
+@@ -911,6 +913,7 @@ typedef struct ARMWalkRAM {
+     hwaddr base;
+     hwaddr size;
+     char *host;
++    bool readonly;
+ } ARMWalkRAM;
+ 
+ void arm_tlb_drop_asid(CPUState *cpu);
+@@ -2954,6 +2957,16 @@ typedef enum ARMMMUIdx {
+     ARMMMUIdx_MSPrivNegPri = ARMMMUIdx_MPrivNegPri | ARM_MMU_IDX_M_S,
+ } ARMMMUIdx;
+ 
++#ifdef ARM_TCG_PL0_TLB
++/*
++ * As get_phys_addr(), but only for the most common case. Return false if this
++ * is something else or would fault: then nothing has been changed.
++ */
++bool arm_short_walk(CPUARMState *env, uint32_t address,
++                    MMUAccessType access_type, ARMMMUIdx mmu_idx,
++                    CPUTLBEntryFull *full);
++#endif
++
+ /*
+  * Bit macros for the core-mmu-index values for each index,
+  * for use when calling tlb_flush_by_mmuidx() and friends.
+--- a/target/arm/internals.h
++++ b/target/arm/internals.h
+@@ -1604,16 +1604,6 @@ bool get_phys_addr(CPUARMState *env, vaddr address,
+                    GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
+     __attribute__((nonnull));
+ 
+-#ifdef ARM_TCG_PL0_TLB
+-/*
+- * As get_phys_addr(), but only for the most common case. Return false if this
+- * is something else or would fault: then nothing has been changed.
+- */
+-bool arm_short_walk(CPUARMState *env, uint32_t address,
+-                    MMUAccessType access_type, ARMMMUIdx mmu_idx,
+-                    CPUTLBEntryFull *full);
+-#endif
+-
+ /**
+  * get_phys_addr_with_space_nogpc: get the physical address for a virtual
+  *                                 address
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -2104,6 +2104,11 @@ static void tcg_out_a32_can_do_io(TCGContext *s, const TCGLabelQemuLdst *l,
+ #endif
+ }
+ 
++#ifdef TCG_A32_LATE_IO
++/* Shared across already registered TCG contexts. Never changed once decided. */
++bool a32_flat_active;
++#endif
++
+ /*
+  * Some 64-bit accesses must be atomic as a whole if they are aligned, but
+  * only word by word at any other multiple of 4. prepare_host_addr() tests for
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -40,6 +40,7 @@
+ #include "tcg/startup.h"
+ #include "tcg/tcg-op-common.h"
+ #include "tcg/a32-direct.h"
++#include "tcg/a32-flat.h"
+ 
+ #if UINTPTR_MAX == UINT32_MAX
+ # define ELF_CLASS  ELFCLASS32

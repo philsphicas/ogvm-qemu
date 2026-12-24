@@ -1,0 +1,148 @@
+accel/tcg: fill the flat TLB without going through the TLB
+
+If the flat TLB has no entry for a page, the slow path fills an ordinary
+TLB entry first and copies it. That is most of the time a miss takes,
+and nearly always for plain RAM, which needs none of the information in
+that entry.
+
+So try the short way through the guest's page tables first, unless there
+are watchpoints. If it leads to the main RAM, enter the page in the flat
+TLB alone, except for a store that somebody has to learn about. Atomic
+operations do the same. All other cases go through the TLB as before.
+
+The entries now depend on where the walk has found the RAM. So accept
+only RAM of the CPU's own address space there, not what an IOMMU leads
+to. And make no entries while the FCSE is in use, since the guest would
+invalidate them under another address.
+---
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1342,7 +1342,8 @@ bool arm_find_walk_ram(CPUState *cpu, hwaddr addr)
+                   &xlat, &len, attrs, &prot);
+     ofs = (addr & TARGET_PAGE_MASK) - section->offset_within_address_space;
+     /* An IOMMU leads to a section of another address space. */
+-    if (!memory_region_is_ram(section->mr) || !(prot & PAGE_READ) ||
++    if (section->fv != view ||
++        !memory_region_is_ram(section->mr) || !(prot & PAGE_READ) ||
+         ofs >= int128_get64(section->size) ||
+         xlat != ofs + section->offset_within_region) {
+         return false;
+@@ -2556,6 +2557,71 @@ static void mmu_watch_or_dirty(CPUState *cpu, MMULookupPageData *data,
+     data->flags = flags;
+ }
+ 
++#ifdef ARM_TCG_PL0_TLB
++/*
++ * Return the host address of an access within one page that needs nothing
++ * from the TLB, or NULL. If there is no entry yet, a short walk through the
++ * guest's page tables makes one, without filling the TLB.
++ */
++static void *flat_lookup(CPUState *cpu, int mmu_idx, vaddr addr, MemOp memop,
++                         MMUAccessType type)
++{
++    const int level = flat_level(mmu_idx);
++    const ARMWalkRAM *ram = &env_archcpu(cpu_env(cpu))->walk_ram;
++    uint32_t page = (uint32_t)addr >> 12, sum;
++    CPUTLB *tlb = &cpu->neg.tlb;
++    CPUTLBEntryFull full;
++    A32FlatLevel *flat;
++    uintptr_t ofs;
++    bool store;
++
++    if (level < 0 || type == MMU_INST_FETCH ||
++        (addr & ((1 << memop_alignment_bits(memop)) - 1))) {
++        return NULL;
++    }
++    flat = &flat_owner(cpu)->flat[level];
++    sum = (uint32_t)addr + (type == MMU_DATA_STORE ?
++                            qatomic_read(&flat->store[page]) :
++                            qatomic_read(&flat->load[page]));
++    if (!(sum >> 31)) {
++        return flat_ram.host + sum;
++    }
++
++    if (!QTAILQ_EMPTY(&cpu->watchpoints) ||
++        cpu_env(cpu)->cp15.fcseidr_ns ||
++        !arm_short_walk(cpu_env(cpu), addr, type,
++                        level ? ARMMMUIdx_E10_1 : ARMMMUIdx_E10_0, &full) ||
++        full.phys_addr - ram->base >= ram->size || ram->readonly) {
++        return NULL;
++    }
++    ofs = ram->host + (full.phys_addr - ram->base) - flat_ram.host;
++    if (ofs >= flat_ram.size) {
++        return NULL;
++    }
++
++    /* As in tlb_set_page_full(). */
++    qemu_spin_lock(&tlb->c.lock);
++    store = (full.prot & PAGE_WRITE) &&
++            !cpu_physical_memory_is_clean(flat_ram.addr +
++                                          (ofs & TARGET_PAGE_MASK));
++    if (type == MMU_DATA_STORE && !store) {
++        qemu_spin_unlock(&tlb->c.lock);
++        return NULL;
++    }
++    tlb->c.dirty |= 1 << mmu_idx;
++    if (full.lg_page_size > TARGET_PAGE_BITS) {
++        tlb_add_large_page(cpu, mmu_idx, addr, 1ull << full.lg_page_size);
++    }
++    if (level == 1 && full.extra.arm.per_asid) {
++        pl1_note_asid_page_locked(cpu, addr & TARGET_PAGE_MASK);
++    }
++    flat_set_locked(cpu, level, page, ofs & TARGET_PAGE_MASK,
++                    full.prot & PAGE_READ, store);
++    qemu_spin_unlock(&tlb->c.lock);
++    return flat_ram.host + ofs;
++}
++#endif
++
+ /**
+  * mmu_lookup: translate page(s)
+  * @cpu: generic cpu state
+@@ -2586,6 +2652,14 @@ static bool mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+     crosspage = (addr ^ l->page[1].addr) & TARGET_PAGE_MASK;
+ 
+     if (likely(!crosspage)) {
++#ifdef ARM_TCG_PL0_TLB
++        l->page[0].haddr = flat_lookup(cpu, l->mmu_idx, addr, l->memop, type);
++        if (likely(l->page[0].haddr)) {
++            l->page[0].full = NULL;
++            l->page[0].flags = 0;
++            return false;
++        }
++#endif
+         mmu_lookup1(cpu, &l->page[0], l->memop, l->mmu_idx, type, ra);
+ 
+         flags = l->page[0].flags;
+@@ -2654,6 +2728,15 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+     /* Adjust the given return address.  */
+     retaddr -= GETPC_ADJ;
+ 
++#ifdef ARM_TCG_PL0_TLB
++    /* An entry for stores means that loads are allowed, too. */
++    if (!(addr & (size - 1)) && QTAILQ_EMPTY(&cpu->watchpoints)) {
++        hostaddr = flat_lookup(cpu, mmu_idx, addr, mop, MMU_DATA_STORE);
++        if (hostaddr) {
++            return hostaddr;
++        }
++    }
++#endif
+     index = tlb_index(cpu, mmu_idx, addr);
+     tlbe = tlb_entry(cpu, mmu_idx, addr);
+ 
+--- a/include/tcg/a32-flat.h
++++ b/include/tcg/a32-flat.h
+@@ -12,9 +12,10 @@
+  *  - the offset in the guest's RAM, which is one block of at most 2 GiB, or
+  *  - 2^31 or more if translated code has to take the slow path.
+  *
+- * The slow path fills them from entries of the TLB that have no flags. A TLB
+- * entry that only makes room for another one leaves its copy here, so
+- * whatever invalidates a page has to look here in any case.
++ * The slow path fills them. For most pages of RAM, a short walk through the
++ * guest's page tables is enough. For others it copies an entry of the TLB if
++ * that has no flags. The TLB need not have what is here, so whatever
++ * invalidates a page has to look at both.
+  *
+  * Translated code finds the tables at a fixed distance from env, and the RAM
+  * through GS.

@@ -1,0 +1,79 @@
+accel/tcg: poll for a while before a halted vCPU sleeps
+
+A halted vCPU often waits for just a few microseconds, for example for
+another vCPU. But its thread goes to sleep right away, and then it takes
+the host about 95 us to wake it. While a CM8148 starts, two processes
+pass data through a pipe on two vCPUs, and this happens about 50,000
+times.
+
+So let the thread look for something to do for up to 200 us before it
+sleeps, as KVM does with halt_poll_ns. How long it really polls depends
+on how long the last waits took. An idle guest hardly polls at all: for
+an idle CM8148 this takes 0.1% of a CPU.
+
+The host may have fewer free CPUs than the guest has vCPUs. So while it
+polls, the thread keeps offering its CPU to others. If the VM has a CPU
+quota, polling counts against it.
+---
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -55,6 +55,50 @@ static void mttcg_force_rcu(Notifier *notify, void *data)
+     async_run_on_cpu(cpu, do_nothing, RUN_ON_CPU_NULL);
+ }
+ 
++/*
++ * To wake a sleeping thread can take the host 100 us, but a halted vCPU often
++ * waits for less than that, such as for another vCPU. So before its thread
++ * sleeps, let it look for something to do for a while, as KVM does with
++ * halt_poll_ns. The first time is short. It doubles as long as waits end soon
++ * after it, and goes back to nothing when a wait takes longer than the limit.
++ */
++#define HALT_POLL_MIN_NS   10000
++#define HALT_POLL_MAX_NS  200000
++
++static void mttcg_wait_io_event(CPUState *cpu)
++{
++    static __thread int64_t poll_ns;
++    int64_t start, waited;
++
++    if (!cpu_thread_is_idle(cpu) || cpu_is_stopped(cpu)) {
++        qemu_wait_io_event(cpu);
++        return;
++    }
++
++    start = get_clock();
++    if (poll_ns) {
++        /* Whatever ends the wait also kicks the vCPU: see cpu_exit(). */
++        bql_unlock();
++        while (!qatomic_read(&cpu->exit_request) &&
++               get_clock() - start < poll_ns) {
++            for (int i = 0; i < 16; i++) {
++                cpu_relax();
++            }
++            /* Another thread may need this host CPU to end the wait. */
++            sched_yield();
++        }
++        bql_lock();
++    }
++    qemu_wait_io_event(cpu);
++
++    waited = get_clock() - start;
++    if (waited > HALT_POLL_MAX_NS) {
++        poll_ns = 0;
++    } else if (waited > poll_ns) {
++        poll_ns = MIN(MAX(poll_ns * 2, HALT_POLL_MIN_NS), HALT_POLL_MAX_NS);
++    }
++}
++
+ /*
+  * In the multi-threaded case each vCPU has its own thread. The TLS
+  * variable current_cpu can be used deep in the code to find the
+@@ -114,7 +158,7 @@ static void *mttcg_cpu_thread_fn(void *arg)
+         }
+ 
+         qatomic_set_mb(&cpu->exit_request, 0);
+-        qemu_wait_io_event(cpu);
++        mttcg_wait_io_event(cpu);
+     } while (!cpu->unplug || cpu_can_run(cpu));
+ 
+     tcg_cpu_destroy(cpu);
