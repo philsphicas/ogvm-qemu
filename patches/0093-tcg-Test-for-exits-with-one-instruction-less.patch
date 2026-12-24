@@ -1,0 +1,100 @@
+tcg: test for exits with one instruction less
+
+Most blocks begin with a test whether the vCPU has to leave translated
+code, for example for an interrupt. It loaded a word into a register and
+then tested the register. Test the word in memory instead.
+
+This only changes the blocks of qemu-system-arm. With icount, the test
+also counts instructions, and it stays as it was.
+---
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -2235,6 +2235,16 @@ static void tcg_out_call(TCGContext *s, const tcg_insn_unit *dest,
+ #endif
+ }
+ 
++#ifdef TCG_A32_EDGE
++/* The exit check: go to @l if the word at @ofs from env is negative. */
++static void tcg_out_a32_poll(TCGContext *s, intptr_t ofs, TCGLabel *l)
++{
++    tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_CMP, TCG_AREG0, ofs);
++    tcg_out8(s, 0);
++    tcg_out_jxx(s, JCC_JL, l, false);
++}
++#endif
++
+ static void tcg_out_jmp(TCGContext *s, const tcg_insn_unit *dest)
+ {
+     tcg_out_branch(s, 0, dest);
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -7727,25 +7727,25 @@ static TCGOp *a32_io_end(TCGContext *s, TCGOp *op)
+ 
+ #ifdef TCG_A32_EDGE
+ /*
+- * Recognize only gen_tb_start's plain exit check after optimization and
+- * register allocation. Neither operand may leave a live register behind.
+- * The body must still execute all target setup and can_do_io stores.
++ * Recognize only gen_tb_start's plain exit check: @ld loads the word, and the
++ * next op tests it and is the last one to use it. Return that op, or NULL.
+  */
+-static bool a32_entry_poll(TCGContext *s, const TCGOp *br)
++static TCGOp *a32_entry_poll(TCGContext *s, TCGOp *ld)
+ {
+-    const TCGOp *ld = QTAILQ_FIRST(&s->ops);
+-    const TCGTemp *count = arg_temp(br->args[0]);
+-    const TCGTemp *zero = arg_temp(br->args[1]);
++    TCGOp *br = QTAILQ_NEXT(ld, link);
+     intptr_t off = (intptr_t)offsetof(CPUState, neg.icount_decr.u32) -
+                    (intptr_t)sizeof(CPUState);
+ 
+-    return ld->opc == INDEX_op_ld_i32 && QTAILQ_NEXT(ld, link) == br &&
+-           ld->args[1] == tcgv_ptr_arg(tcg_env) &&
+-           (intptr_t)ld->args[2] == off && ld->args[0] == br->args[0] &&
+-           count->kind == TEMP_EBB && count->val_type == TEMP_VAL_DEAD &&
+-           zero->kind == TEMP_CONST && zero->val_type == TEMP_VAL_CONST &&
+-           zero->val == 0 && br->args[2] == TCG_COND_LT &&
+-           arg_label(br->args[3]) == s->exitreq_label;
++    if (ld == QTAILQ_FIRST(&s->ops) && br && br->opc == INDEX_op_brcond_i32 &&
++        ld->args[1] == tcgv_ptr_arg(tcg_env) &&
++        (intptr_t)ld->args[2] == off && ld->args[0] == br->args[0] &&
++        arg_temp(br->args[0])->kind == TEMP_EBB && (br->life & DEAD_ARG) &&
++        arg_temp(br->args[1])->kind == TEMP_CONST &&
++        arg_temp(br->args[1])->val == 0 && br->args[2] == TCG_COND_LT &&
++        arg_label(br->args[3]) == s->exitreq_label) {
++        return br;
++    }
++    return NULL;
+ }
+ #endif
+ 
+@@ -7892,12 +7892,24 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+             break;
+ #endif
+ #ifdef TCG_A32_EDGE
+-        case INDEX_op_brcond_i32:
+-            tcg_reg_alloc_op(s, op);
+-            if (num_insns < 0 && s->a32.helper && (tb_cflags(tb) & CF_PCREL) &&
+-                tb->a32.allow_body && a32_entry_poll(s, op)) {
+-                tb->a32.body_offset = tcg_current_code_size(s);
++        case INDEX_op_ld_i32:
++            if (num_insns < 0 && s->a32.helper) {
++                TCGOp *br = a32_entry_poll(s, op);
++
++                if (br) {
++                    tcg_out_a32_poll(s, op->args[2], arg_label(br->args[3]));
++                    /*
++                     * The body must still execute all target setup and
++                     * can_do_io stores.
++                     */
++                    if ((tb_cflags(tb) & CF_PCREL) && tb->a32.allow_body) {
++                        tb->a32.body_offset = tcg_current_code_size(s);
++                    }
++                    op = br;
++                    break;
++                }
+             }
++            tcg_reg_alloc_op(s, op);
+             break;
+ #endif
+         case INDEX_op_mov_i32:
