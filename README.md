@@ -377,7 +377,8 @@ packages:
   an interrupt from each other 200 times. It runs 2,048 random programs, and
   each of them again in such a way that no two of its instructions share a
   block. Registers, flags, memory and the fault at the end have to be the
-  same. A fourth
+  same. Finally, it runs the same code with VFP switched on and off, in ARM and
+  Thumb state. A fourth
   run, with `virtualization=on`, starts in Hyp mode and has a single stage. It
   checks that overwritten code is noticed there, although the same address
   leads to another page in supervisor mode, and that the write of an MMU

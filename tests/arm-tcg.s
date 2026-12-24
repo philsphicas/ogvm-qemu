@@ -15,6 +15,7 @@
     .equ BOUNDARY, 0x43000000
     .equ WALKED,   0x42f13000        @ the page that all of walks lead to
     .equ PAGE_END, 0x42401000        @ random programs: code below, data around it
+    .equ ON,       0x40000000        @ FPEXC with VFP switched on
     @ ARMv7 short descriptors: shareable normal memory, RW at both PLs.
     .equ SECTION,  0x11c0e
     .equ SMALL,    0x47e
@@ -1386,8 +1387,46 @@ program_done:
     cmp     r0, r1
     bne     fail
     holds   d22, 4, 3
+
+    @ Run code with VFP switched on, and with VFP switched off, as Linux
+    @ does it for each thread that it switches to. The first instruction
+    @ that needs VFP is undefined then, and the handler switches it on. Go
+    @ three times through the list at vfp_ways, so that the same translated
+    @ code finds both.
+    ldr     r0, =vfp_vectors
+    mcr     p15, 0, r0, c12, c0, 0   @ VBAR
+    isb
+    mov     r11, #3
+2:  ldr     r10, =vfp_ways
+1:  ldm     r10!, {r0, r2, r3, r6}
+    mov     r1, #0
+    mov     r4, #6
+    mov     r9, #0
+    mov     r12, #0
+    mov     r5, #0x3f800000          @ 1.0
+    vmov    s0, r1
+    vmov    s2, r5
+    vmsr    fpexc, r2
+    blx     r0
+    mov     r5, #ON
+    vmsr    fpexc, r5
+    vmov    r5, s0
+    ldm     r10!, {r0, r2, r3, r6}
+    cmp     r12, r0
+    cmpeq   r9, r2
+    cmpeq   r1, r3
+    cmpeq   r5, r6
+    cmpeq   r4, #6
+    bne     fail
+    ldr     r0, =vfp_ways_end
+    cmp     r10, r0
+    bne     1b
+    subs    r11, r11, #1
+    bne     2b
+    mov     r11, #UART
     mov     r0, #'S'
     b       finish
+    .ltorg
 
 secondary:
     bl      enable_mmu
@@ -1743,6 +1782,53 @@ literal:
     bx      lr
 1:  .word   0
 
+    @ Three routines that use VFP. All of them count in r1 how far they are.
+    @ The write to FPEXC may switch VFP off again in the middle of a block.
+    .balign 64
+vfp_arm:
+    mov     r4, #0
+    cmp     r6, #0
+    add     r1, r1, #1
+    vmoveq  s0, r1                   @ needs no VFP if r6 is not 0
+    add     r1, r1, #2
+    vmov    d1, r1, r6
+    add     r1, r1, #4
+    vmsr    fpexc, r3
+    add     r1, r1, #8
+    vadd.i32 d1, d1, d1
+    add     r1, r1, #16
+    vmov    r4, r5, d1               @ 6 in r4
+    bx      lr
+    @ With a length other than 0 in FPSCR, this VADD is undefined, too.
+vfp_length:
+    vmsr    fpscr, r3
+    add     r1, r1, #1
+    vadd.f32 s0, s2, s2
+    add     r1, r1, #2
+    bx      lr
+
+    @ How to run them: with this FPEXC, r3 and r6. Then come the number of
+    @ undefined instructions, r1 at the last of them, and r1 and s0 at the
+    @ end. s0 is 0 at first, and s2 is 1.0.
+    .equ    LEN2, 0x10000            @ vectors of two registers
+    .equ    TWO, 0x40000000          @ 2.0
+    .macro way routine, fpexc, r3, r6, undefined, at, end, s0
+    .word   \routine, \fpexc, \r3, \r6, \undefined, \at, \end, \s0
+    .endm
+vfp_ways:
+    way     vfp_arm, ON, ON, 0, 0, 0, 31, 1
+    way     vfp_arm, 0, ON, 0, 1, 1, 31, 1
+    way     vfp_arm, 0, ON, 1, 1, 3, 31, 0
+    way     vfp_arm, 0, 0, 1, 2, 15, 31, 0
+    way     vfp_arm, ON, 0, 0, 1, 15, 31, 1
+    way     vfp_thumb, ON, 0, 0, 0, 0, 3, 3
+    way     vfp_thumb, 0, 0, 0, 1, 3, 3, 3
+    way     vfp_thumb, 0, 0, 1, 0, 0, 5, 0
+    way     vfp_length, ON, 0, 0, 0, 0, 3, TWO
+    way     vfp_length, ON, LEN2, 0, 1, 1, 3, TWO
+    way     vfp_length, 0, LEN2, 0, 2, 1, 3, TWO
+vfp_ways_end:
+
 operands:
     .word   0, 1, 0x7fffffff, 0x80000000, 0x80000001, 0xffffffff
 
@@ -1864,6 +1950,32 @@ wait_irq:
     cmp     r6, #0xff
     beq     wait_irq
     bx      lr
+
+    @ An undefined instruction: count it in r12 and note r1 in r9. Switch
+    @ VFP on, clear FPSCR, and run the instruction again.
+undef:                               @ uses SP_und, which is free
+    add     r12, r12, #1
+    mov     r9, r1
+    mov     sp, #ON
+    vmsr    fpexc, sp
+    mov     sp, #0
+    vmsr    fpscr, sp
+    mrs     sp, spsr
+    tst     sp, #0x20                @ Thumb
+    subeq   lr, lr, #4
+    subne   lr, lr, #2
+    movs    pc, lr
+
+    .balign 32
+vfp_vectors:
+    b       fail
+    b       undef
+    b       fail
+    b       fail
+    b       fail
+    b       fail
+    b       fail
+    b       fail
 
     .balign 32
 program_vectors:
@@ -1993,6 +2105,17 @@ it_svc:
     addeq   r1, r1, #2
     addne   r1, r1, #4
     bx      r3
+
+    @ See vfp_arm. The state of the IT block has to survive the exception.
+    .thumb_func
+vfp_thumb:
+    adds    r1, r1, #1
+    cmp     r6, #0
+    itte    eq
+    addeq   r1, r1, #2
+    vmoveq  s0, r1
+    addne   r1, r1, #4
+    bx      lr
 
     @ The access has a check that may raise an exception. After it, movs
     @ has to set NE, which it would not do in an IT block, and the code
