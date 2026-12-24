@@ -1,0 +1,36 @@
+target/arm: report the current PC in an ARM alignment fault
+
+This is a bug in upstream QEMU 10.0.16. An indirect branch can leave a
+PC in ARM state that is not a multiple of four. The block for such a PC
+raises a prefetch abort and reports the PC as the fault address, in IFAR
+(HIFAR in Hyp mode). With CF_PCREL, two virtual PCs that name the same
+RAM address share one block if its other flags match. This block
+contained, as a constant, the PC for which it was translated, so a fault
+at one of the two addresses could be reported at the other.
+
+Compute the address from the current PC, as the translator already does
+elsewhere with CF_PCREL. Without CF_PCREL the result is the same
+constant as before.
+
+The AArch64 translator passes a constant in the same way. It is not
+built here and is not changed.
+---
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -7880,8 +7880,15 @@ static void arm_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+          * (or the execution of the kernelpage entrypoint). This should only
+          * be possible after an indirect branch, at the start of the TB.
+          */
++        TCGv_i32 live_pc = tcg_temp_new_i32();
++        TCGv vaddr = tcg_temp_new();
++
+         assert(dc->base.num_insns == 1);
+-        gen_helper_exception_pc_alignment(tcg_env, tcg_constant_tl(pc));
++        /* With CF_PCREL, this TB may be running at another alias of the page. */
++        dc->pc_curr = pc;
++        gen_pc_plus_diff(dc, live_pc, 0);
++        tcg_gen_extu_i32_tl(vaddr, live_pc);
++        gen_helper_exception_pc_alignment(tcg_env, vaddr);
+         dc->base.is_jmp = DISAS_NORETURN;
+         dc->base.pc_next = QEMU_ALIGN_UP(pc, 4);
+         return;

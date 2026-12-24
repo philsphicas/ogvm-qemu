@@ -1,0 +1,452 @@
+accel/tcg: record where each vCPU fetches its code
+
+QEMU links direct jumps only within a guest page, because the guest may
+later map any other page to different memory. All other destinations are
+looked up each time. The next two patches avoid such lookups where they
+can. Their translated code needs the physical address that belongs to a
+PC, and it must notice when that address is no longer known.
+
+Give each vCPU two arrays with one entry for every 4 KiB page of virtual
+addresses. One is for the MMU index E10_0 (PL0) and one for E10_1 (PL1),
+since a page may be executable in only one of them. An entry is the
+distance from the virtual to the physical page plus one, or 0 if nothing
+is known. The sum of a PC and its entry is then either the physical PC
+plus one, which is odd, or the PC itself, which is even.
+
+An entry describes a mapping, not a block. It is made from a successful
+translation of an instruction fetch, and every TLB flush that covers its
+page and MMU index drops it. This includes page and range flushes that
+have to drop a whole index because of a large mapping. Only the vCPU's
+own thread touches its entries, or another thread while that vCPU is
+stopped.
+
+A lookup heeds breakpoints, single-stepping, one-insn-per-tb and the
+nochain, cpu and exec log flags. The code that uses the records tests
+for none of them, so it must find no records while one is in force. For
+breakpoints and single-stepping, cpu_exec_loop drops the records before
+it enters a block, and the next patch makes no new ones. The other
+settings may change while vCPUs run. Translated code therefore reaches
+the records through a pointer. It is set to an empty, read-only array
+before a value that forbids links is stored, and back to the records
+only after a value that allows them is. The common log code gets a hook
+for this, which is NULL in other builds. Where it is set, the log mask
+may only be changed with the BQL held.
+
+The two arrays take 8 MiB of address space per vCPU, whatever its CPU
+model. They start out as zeroed memory and are written only where a
+record is made or dropped, or where a page is flushed by its address.
+Two lists of the records that were made, so that a flush does not have
+to scan the arrays, take another 32 KiB. Each has room for 4,096
+records; the next one first drops all records of its MMU index. The
+empty array is one 4 MiB mapping for all vCPUs. Nothing makes a record
+until the next patch.
+---
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -355,6 +355,7 @@ typedef union IcountDecr {
+  * @plugin_mem_cbs: active plugin memory callbacks
+  * @plugin_mem_value_low: 64 lower bits of latest accessed mem value.
+  * @plugin_mem_value_high: 64 higher bits of latest accessed mem value.
++ * @fetch_page: what translated code sees of the records in CPUFetchMap.
+  */
+ typedef struct CPUNegativeOffsetState {
+     CPUTLB tlb;
+@@ -368,6 +369,8 @@ typedef struct CPUNegativeOffsetState {
+ #endif
+     IcountDecr icount_decr;
+     bool can_do_io;
++    /* Last, so that translated code reaches them with a short offset. */
++    const uint32_t *fetch_page[2];
+ } CPUNegativeOffsetState;
+ 
+ struct KVMState;
+@@ -507,6 +510,7 @@ struct CPUState {
+ 
+     struct CPUJumpCache *tb_jmp_cache;
+     struct CPUPhysTBHint *tb_phys_hint;
++    struct CPUFetchMap *fetch_map;
+ 
+     GArray *gdb_regs;
+     int gdb_num_regs;
+--- a/include/qemu/log.h
++++ b/include/qemu/log.h
+@@ -84,6 +84,12 @@ typedef struct QEMULogItem {
+ 
+ extern const QEMULogItem qemu_log_items[];
+ 
++/*
++ * If this is not NULL, the functions below call it to store a new mask in
++ * qemu_loglevel. An accelerator can use it to prepare its running vCPUs.
++ */
++extern void (*qemu_store_loglevel)(int log_flags);
++
+ bool qemu_set_log(int log_flags, Error **errp);
+ bool qemu_set_log_filename(const char *filename, Error **errp);
+ bool qemu_set_log_filename_flags(const char *name, int flags, Error **errp);
+--- a/accel/tcg/internal-target.h
++++ b/accel/tcg/internal-target.h
+@@ -52,6 +52,9 @@ G_NORETURN void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr);
+ #define TCG_A32_LINKS 1
+ #endif
+ 
++/* Set one_insn_per_tb so that running vCPUs heed it at their next exit. */
++void a32_set_one_insn_per_tb(bool value);
++
+ /**
+  * tcg_req_mo:
+  * @type: TCGBar
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -45,4 +45,58 @@ typedef struct CPUPhysTBHint {
+     TranslationBlock *array[TB_PHYS_HINT_SIZE];
+ } CPUPhysTBHint;
+ 
++#define FETCH_MAP_SIZE (1 << 20)
++#define FETCH_LOG_SIZE 4096
++
++/*
++ * Where this vCPU last fetched each 4 KiB virtual page of AArch32 code from.
++ *
++ * @page[0] serves PL0 and @page[1] serves PL1; the levels are separate
++ * because a page may be executable at only one of them. An entry is
++ *     (physical page address - virtual page address) + 1  (mod 2^32),
++ * so that PC + entry is the physical PC plus one, or 0 when nothing is
++ * known. PCs are even: PC + 0 never equals a physical PC plus one.
++ *
++ * Entries have the same validity as the virtual jump cache with respect to
++ * the TLB: they are created from an exact fetch TLB entry and removed by
++ * every flush that covers the page. They do not refer to translation blocks.
++ * Only the vCPU's thread touches them, or another while the vCPU is stopped.
++ *
++ * Translated code finds the entries through neg.fetch_page. That leads to an
++ * empty table while links must not be used: see a32_change_settings(). All
++ * other code uses @page, so the entries stay right in the meantime.
++ *
++ * @log lists the entries set since the last clear, at most FETCH_LOG_SIZE.
++ */
++typedef struct CPUFetchMap {
++    uint32_t page[2][FETCH_MAP_SIZE];
++    uint32_t n[2];
++    uint32_t log[2][FETCH_LOG_SIZE];
++} CPUFetchMap;
++
++static inline void fetch_map_clear(CPUState *cpu, unsigned level)
++{
++    CPUFetchMap *map = cpu->fetch_map;
++
++    /* As for the jump cache, a reset may come before realization. */
++    if (map) {
++        for (uint32_t i = 0; i < map->n[level]; i++) {
++            map->page[level][map->log[level][i]] = 0;
++        }
++        map->n[level] = 0;
++    }
++}
++
++static inline void fetch_map_set(CPUState *cpu, unsigned level,
++                                 uint32_t pc, uint32_t phys_pc)
++{
++    CPUFetchMap *map = cpu->fetch_map;
++
++    if (unlikely(map->n[level] == FETCH_LOG_SIZE)) {
++        fetch_map_clear(cpu, level);
++    }
++    map->log[level][map->n[level]++] = pc >> 12;
++    map->page[level][pc >> 12] = phys_pc - pc + 1;
++}
++
+ #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -505,6 +505,41 @@ static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
+     }
+ }
+ 
++/*
++ * Drop fetch records along with the jump cache. The records are per level,
++ * so only the levels in @idxmap are affected. Blocks that begin on the
++ * previous page need no care here: links never bind to two-page blocks.
++ */
++static void fetch_map_flush(CPUState *cpu, uint16_t idxmap)
++{
++#ifdef TCG_A32_LINKS
++    if (idxmap & (1 << 0)) {
++        fetch_map_clear(cpu, 0);
++    }
++    if (idxmap & (1 << 2)) {
++        fetch_map_clear(cpu, 1);
++    }
++#endif
++}
++
++static void fetch_map_flush_page(CPUState *cpu, vaddr addr, uint16_t idxmap)
++{
++#ifdef TCG_A32_LINKS
++    CPUFetchMap *map = cpu->fetch_map;
++
++    if (map) {
++        uint32_t page = (uint32_t)addr >> 12;
++
++        if (idxmap & (1 << 0)) {
++            map->page[0][page] = 0;
++        }
++        if (idxmap & (1 << 2)) {
++            map->page[1][page] = 0;
++        }
++    }
++#endif
++}
++
+ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+ {
+     uint16_t asked = data.host_int;
+@@ -530,6 +565,7 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ 
+     tcg_flush_jmp_cache(cpu);
++    fetch_map_flush(cpu, asked);
+ 
+     if (to_clean == ALL_MMUIDX_BITS) {
+         qatomic_set(&cpu->neg.tlb.c.full_flush_count,
+@@ -694,6 +730,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+      */
+     if (full) {
+         tcg_flush_jmp_cache(cpu);
++        fetch_map_flush(cpu, idxmap);
+         return;
+     }
+ 
+@@ -703,6 +740,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+      */
+     tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
+     tb_jmp_cache_clear_page(cpu, addr);
++    fetch_map_flush_page(cpu, addr, idxmap);
+ }
+ 
+ /**
+@@ -934,9 +972,19 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+      */
+     if (full || d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
+         tcg_flush_jmp_cache(cpu);
++        fetch_map_flush(cpu, d.idxmap);
+         return;
+     }
+ 
++    if (d.bits < 32) {
++        /* Aliases of the masked addresses are flushed as well. */
++        fetch_map_flush(cpu, d.idxmap);
++    } else {
++        for (vaddr i = 0; i < d.len; i += TARGET_PAGE_SIZE) {
++            fetch_map_flush_page(cpu, d.addr + i, d.idxmap);
++        }
++    }
++
+     /*
+      * Discard jump cache entries for any tb which might potentially
+      * overlap the flushed pages, which includes the previous.
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -799,6 +799,102 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
+     return;
+ }
+ 
++#ifdef TCG_A32_LINKS
++/*
++ * A lookup heeds breakpoints, single-stepping, one_insn_per_tb and
++ * qemu_loglevel. Links and the table of computed branches do not test for
++ * them, but match nothing without a fetch record. So while one of them is in
++ * force they must find none, and call the functions below instead.
++ *
++ * Breakpoints and single-stepping only change while the vCPU is stopped, or
++ * by its own action, and then it returns to cpu_exec_loop. For these it is
++ * enough that cpu_exec_loop drops the records, and that none are added.
++ */
++static bool a32_may_stop(CPUState *cpu)
++{
++    return !QTAILQ_EMPTY(&cpu->breakpoints) || cpu->singlestep_enabled;
++}
++
++static bool a32_settings_allow_links(bool one_insn, int loglevel)
++{
++    return !one_insn && !(loglevel & (CPU_LOG_TB_NOCHAIN | CPU_LOG_TB_CPU |
++                                      CPU_LOG_EXEC));
++}
++
++/* The empty table, which is mapped read-only and serves every vCPU. */
++static const uint32_t *no_fetch_records;
++
++static void a32_use_fetch_records(CPUState *cpu, bool use)
++{
++    for (unsigned level = 0; level < 2; level++) {
++        qatomic_set(&cpu->neg.fetch_page[level],
++                    use ? cpu->fetch_map->page[level] : no_fetch_records);
++    }
++}
++
++/*
++ * The other two may change at any time, and from then on every exit from a
++ * block must heed the new value, as a lookup does. Links and computed
++ * branches load neg.fetch_page each time. Lead that to the empty table before
++ * a value that forbids links is stored, and back to the records only after a
++ * value that allows them is. If an exit still loads the pointer to its
++ * records, a load of the setting at that point could also still have returned
++ * a value that allows links.
++ *
++ * The BQL protects both settings and the list of vCPUs.
++ */
++static void a32_change_settings(bool one_insn, int loglevel)
++{
++    bool allow = a32_settings_allow_links(one_insn, loglevel);
++    CPUState *cpu;
++
++    g_assert(bql_locked());
++    if (!allow) {
++        CPU_FOREACH(cpu) {
++            a32_use_fetch_records(cpu, false);
++        }
++    }
++    smp_wmb();
++    /* Store only a change: qemu_loglevel has readers that are not atomic. */
++    if (one_insn != qatomic_read(&one_insn_per_tb)) {
++        qatomic_set(&one_insn_per_tb, one_insn);
++    }
++    if (loglevel != qatomic_read(&qemu_loglevel)) {
++        qatomic_set(&qemu_loglevel, loglevel);
++    }
++    smp_wmb();
++    if (allow) {
++        CPU_FOREACH(cpu) {
++            a32_use_fetch_records(cpu, true);
++        }
++    }
++}
++
++void a32_set_one_insn_per_tb(bool value)
++{
++    a32_change_settings(value, qatomic_read(&qemu_loglevel));
++}
++
++static void a32_store_loglevel(int log_flags)
++{
++    a32_change_settings(qatomic_read(&one_insn_per_tb), log_flags);
++}
++
++static bool a32_init_links(Error **errp)
++{
++    void *map = mmap(NULL, FETCH_MAP_SIZE * sizeof(uint32_t), PROT_READ,
++                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++
++    if (map == MAP_FAILED) {
++        error_setg_errno(errp, errno, "cannot map the empty fetch records");
++        return false;
++    }
++    no_fetch_records = map;
++    qemu_store_loglevel = a32_store_loglevel;
++    return true;
++}
++#endif
++
+ static inline bool cpu_handle_halt(CPUState *cpu)
+ {
+ #ifndef CONFIG_USER_ONLY
+@@ -1105,6 +1201,13 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                 cpu->cflags_next_tb = -1;
+             }
+ 
++#ifdef TCG_A32_LINKS
++            if (unlikely(a32_may_stop(cpu))) {
++                fetch_map_clear(cpu, 0);
++                fetch_map_clear(cpu, 1);
++            }
++#endif
++
+             if (check_for_breakpoints(cpu, pc, &cflags)) {
+                 break;
+             }
+@@ -1209,9 +1312,21 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+         tcg_target_initialized = true;
+     }
+ 
++#ifdef TCG_A32_LINKS
++    if (!no_fetch_records && !a32_init_links(errp)) {
++        return false;
++    }
++#endif
++
+     cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
+ #if defined(TARGET_ARM) && !defined(TARGET_AARCH64) && !defined(CONFIG_USER_ONLY)
+     cpu->tb_phys_hint = g_new0(CPUPhysTBHint, 1);
++#endif
++#ifdef TCG_A32_LINKS
++    cpu->fetch_map = g_new0(CPUFetchMap, 1);
++    a32_use_fetch_records(cpu,
++        a32_settings_allow_links(qatomic_read(&one_insn_per_tb),
++                                 qatomic_read(&qemu_loglevel)));
+ #endif
+     tlb_init(cpu);
+ #ifndef CONFIG_USER_ONLY
+@@ -1234,6 +1349,9 @@ void tcg_exec_unrealizefn(CPUState *cpu)
+     if (cpu->tb_phys_hint) {
+         g_free_rcu(cpu->tb_phys_hint, rcu);
+     }
++#endif
++#ifdef TCG_A32_LINKS
++    g_free(cpu->fetch_map);
+ #endif
+     g_free_rcu(cpu->tb_jmp_cache, rcu);
+ }
+--- a/accel/tcg/tcg-all.c
++++ b/accel/tcg/tcg-all.c
+@@ -46,6 +46,7 @@
+ #include "cpu.h"
+ #include "exec/helper-proto.h"
+ #include "tb-hash.h"
++#include "internal-target.h"
+ #endif
+ 
+ 
+@@ -140,6 +141,9 @@ static int tcg_init_machine(MachineState *ms)
+     tcg_ctx->a32.hflags = offsetof(CPUARMState, hflags.flags);
+     tcg_ctx->a32.thumb = offsetof(CPUARMState, thumb);
+     tcg_ctx->a32.condexec = offsetof(CPUARMState, condexec_bits);
++    /* The fetch records are for these two MMU indexes. */
++    QEMU_BUILD_BUG_ON((ARMMMUIdx_E10_0 & ARM_MMU_IDX_COREIDX_MASK) != 0);
++    QEMU_BUILD_BUG_ON((ARMMMUIdx_E10_1 & ARM_MMU_IDX_COREIDX_MASK) != 2);
+ #endif
+     /*
+      * There's no guest base to take into account, so go ahead and
+@@ -230,7 +234,11 @@ static void tcg_set_one_insn_per_tb(Object *obj, bool value, Error **errp)
+     TCGState *s = TCG_STATE(obj);
+     s->one_insn_per_tb = value;
+     /* Set the global also: this changes the behaviour */
++#ifdef TCG_A32_LINKS
++    a32_set_one_insn_per_tb(value);
++#else
+     qatomic_set(&one_insn_per_tb, value);
++#endif
+ }
+ 
+ static int tcg_gdbstub_supported_sstep_flags(void)
+--- a/util/log.c
++++ b/util/log.c
+@@ -45,6 +45,7 @@ static __thread FILE *thread_file;
+ static __thread Notifier qemu_log_thread_cleanup_notifier;
+ 
+ int qemu_loglevel;
++void (*qemu_store_loglevel)(int log_flags);
+ static bool log_per_thread;
+ static GArray *debug_regions;
+ 
+@@ -273,7 +274,11 @@ static bool qemu_set_log_internal(const char *filename, bool changed_name,
+ #ifdef CONFIG_TRACE_LOG
+     log_flags |= LOG_TRACE;
+ #endif
+-    qemu_loglevel = log_flags;
++    if (qemu_store_loglevel) {
++        qemu_store_loglevel(log_flags);
++    } else {
++        qemu_loglevel = log_flags;
++    }
+ 
+     daemonized = is_daemonized();
+     need_to_open_file = false;

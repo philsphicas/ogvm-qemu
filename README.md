@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus eight patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus fourteen patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the build it
 pins, checks it against a SHA256 pinned in ogvm and
 installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
@@ -35,12 +35,19 @@ name. Keep the previous build for instances that require that board.
 | 0028 | Invalidate cached code across a large mapping when a page or range flush drops the whole MMU index. |
 | 0029 | Backport QEMU's AArch32 `pointer_wrap` behavior for accesses spanning two pages. Only virtual addresses use the guest width; page-table walks can still use wider physical addresses. |
 | 0030 | Compute the cached CPU state flags (`hflags`) in one step for an ARMv7-A CPU without EL2 or EL3. Everything else uses QEMU's original code. |
+| 0031 | Fix an upstream bug: a vCPU that was still running discarded translated code could continue into more of it, instead of the code that the guest had written in its place. |
+| 0032 | Fix part of an upstream bug: after a conditional Thumb instruction such as a system register read, a path that skipped it could also skip an instruction that should always run. |
+| 0033 | Fix an upstream bug: a branch to a misaligned ARM address could report the address of another mapping of the same page. |
+| 0034 | Add records, for each vCPU, of which physical page it fetches each virtual page of code from. The next two patches fill and use them. |
+| 0035 | Find the targets of computed branches, such as returns, in a table for each vCPU that is indexed by physical address. |
+| 0036 | Link direct jumps to other pages, behind a check that the page is still mapped to the same memory. |
 
 ### ARM translation tradeoffs
 
-- **Branch targets.** For ordinary PC-relative ARM and Thumb branches,
-  the x86_64 code generator emits a shared jump-cache probe. It checks
-  the virtual PC, CPU state and TB flags. A miss can reuse a valid
+- **Branch targets.** For ordinary PC-relative ARM and Thumb branches
+  that cannot use the links or the table described under *Jumps between
+  pages*, the x86_64 code generator emits a shared jump-cache probe. It
+  checks the virtual PC, CPU state and TB flags. A miss can reuse a valid
   instruction translation; the physical hint is not a substitute for
   translating the guest address. Each ARM vCPU holds 4,096 hints (32 KiB
   of pointers). Only matching, valid, single-page blocks qualify. The
@@ -51,7 +58,8 @@ name. Keep the previous build for instances that require that board.
   can avoid those stores. The branch probe is not used for single stepping,
   breakpoints, execution logging or one-instruction blocks requested with
   `one-insn-per-tb`. Instruction counting also excludes the specialized
-  branch and I/O paths.
+  branch and I/O paths. Jumps between pages use QEMU's ordinary lookup in
+  the same cases, also when such a setting changes while the VM runs.
 - **User accesses.** On the Cortex-A15, each vCPU trades host memory for
   a fixed 65,536-slot TLB for PL0 (unprivileged) accesses, plus full
   descriptors, a bitmap and a log of up to 8,192 touched slots. Pages
@@ -81,11 +89,39 @@ name. Keep the previous build for instances that require that board.
   upstream's rules for one kind of CPU, so compare it with
   `target/arm/tcg/hflags.c` and `target/arm/helper.c` when changing the
   QEMU version.
+- **Jumps between pages.** QEMU links translated blocks directly only
+  within a 4 KiB page, because the guest may later map any other page to
+  different memory. It looks up every other destination each time. With
+  0034 to 0036, `qemu-system-arm` also links direct jumps to other pages,
+  and keeps the targets of computed branches in a table by physical
+  address. Before it follows either of them, generated code checks which
+  physical page the vCPU last fetched the destination from. A TLB flush
+  drops these records, but neither the links nor the table. When the guest
+  switches to another address space and back, C code renews the record of a
+  page when that page is first used again at the same privilege level. The
+  links and table entries that lead to it can then be used again, without
+  looking up each destination.
+- **Cost of jumps between pages.** Each ARM vCPU needs about 65 KiB for the
+  table, 32 KiB to list its records, and 8 MiB of address space for the
+  records themselves. The host has to provide memory only for the parts of
+  the 8 MiB that have been written. That depends on how widely the guest's
+  code, and the pages that it flushes from the TLB one by one, are spread
+  out. All vCPUs share one read-only mapping of 4 MiB without records. A
+  TLB flush also has to clear the records in use, and discarded code has to
+  be removed from the table of every vCPU. On these new paths, a jump to a
+  block that spans two pages always goes through C code, and so does a
+  linked jump whose destination has moved to different memory.
+- **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033 fix, and
+  the fixes are compiled only into `qemu-system-arm`. The code that 0031
+  fixes is unchanged in `qemu-system-x86_64`, which uses it under TCG but
+  not under KVM. 0032 does not solve the whole problem: a path that did run
+  the conditional instruction can still treat the instructions after the
+  IT block as conditional, as in upstream QEMU.
 
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-a583fd871d2c`. The archive's full SHA256 is in
+`10.0.16-03a4603681dc`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -145,11 +181,16 @@ packages:
   with single-threaded `icount`. Each run must shut down within 20 seconds
   and write exactly `PASS` to the PL011 UART. The four bytes mark split
   loads and stores, remapped data and code, self-modifying code, and a
-  Thumb instruction spanning two pages. The first stage fills the PL0 log
+  last stage with several special cases. The first stage fills the PL0 log
   and checks a split load during eviction and a split store after remapping.
   The remap stage covers 4 KiB aliases and executable 1 MiB sections
   on both CPUs, including invalidation two pages away from cached code
-  and an intervening eviction of another section.
+  and an intervening eviction of another section. It also remaps the
+  destination of a direct jump between pages. The self-modifying stage
+  includes a block that overwrites itself and then the code after it. The
+  last stage checks a Thumb instruction spanning two pages, the state that
+  a conditional system register read leaves behind, and a misaligned ARM
+  address in two mappings of the same page.
 
 The archive ships what ogvm runs:
 

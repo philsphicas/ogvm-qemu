@@ -1,0 +1,344 @@
+accel/tcg: link direct jumps to other pages
+
+A direct jump to another page looks up its destination every time. A
+plain link would stay in place when the guest maps that page to
+different memory.
+
+Link these jumps too, behind a check that runs on every pass. The
+generated code adds the vCPU's fetch record for the page of the PC to
+the PC and compares the sum with a key in the link, which is the
+physical PC of the destination plus one. If they are equal, it takes the
+jump; otherwise it calls C code, where an unlinked jump leads as well.
+The C code makes the record if it is missing, and takes the jump after
+all if it is linked and its key matches. If not, it looks up the block
+and links it if it can. In TCG ops, such a jump is a goto_tb with an
+index above TB_EXIT_IDXMAX. It never falls through, so
+reachable_code_pass() treats what follows as dead.
+
+Each vCPU checks its own record, so vCPUs with different mappings can
+share a link, and a link survives TLB flushes. The key is written once,
+before the jump is linked for the first time, and matches nothing until
+then. All later destinations have the same physical PC, so another vCPU
+may see the two changes in either order. To the rest of QEMU the jump is
+like any other direct jump: discarding either of its blocks resets it,
+and the flags of the destination follow from the source block. A linked
+block still checks for exit requests when it starts.
+
+The jumps are used under the same conditions as the table of the
+previous patch, except that they need no number for the flags. When a
+TLB flush has dropped a record, the first branch that needs it goes
+through C code to make it again. A destination that spans two pages is
+not linked, as elsewhere in QEMU, and goes through C code every time. A
+link stays bound to one physical PC for as long as its source block
+exists. If the jump leads to other memory later, or at another mapping
+of its source block, it goes through C code every time.
+---
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -63,6 +63,20 @@ void tcg_gen_exit_tb(const TranslationBlock *tb, unsigned idx);
+  */
+ void tcg_gen_goto_tb(unsigned idx);
+ 
++/**
++ * tcg_gen_goto_page() - output a guarded goto_tb for another guest page
++ * @idx: Direct jump slot index (0 or 1)
++ * @level: Which of the vCPU's fetch records to check (0 or 1)
++ *
++ * Each time the jump is reached it checks, with the vCPU's own record, that
++ * the destination page is still mapped where it was when the jump was linked.
++ * A jump that cannot be taken looks up its destination: unlike with
++ * tcg_gen_goto_tb(), no exit_tb follows. The guest PC must be up to date.
++ *
++ * Only for guests and hosts that set TCGContext.a32.link.
++ */
++void tcg_gen_goto_page(unsigned idx, unsigned level);
++
+ /**
+  * tcg_gen_lookup_and_goto_ptr() - look up the current TB, jump to it if valid
+  * @addr: Guest address of the target TB
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -346,6 +346,14 @@ static inline TCGRegSet output_pref(const TCGOp *op, unsigned i)
+     return i < ARRAY_SIZE(op->output_pref) ? op->output_pref[i] : 0;
+ }
+ 
++/*
++ * A guarded cross-page link holds two patchable words. These are their
++ * positions, and that of the unlinked path, before the return address that
++ * tcg_out_goto_page() passes to a32_link_page().
++ */
++#define A32_LINK_KEY      17
++#define A32_LINK_DISP      9
++#define A32_LINK_FAIL      5
+ /* Neither a known PC (physical PC + 1) nor an unknown one (even). */
+ #define A32_LINK_UNBOUND  0xffffffffu
+ 
+@@ -373,8 +381,11 @@ struct TCGContext {
+         const void *helper, *entry;
+         const bool *one_insn;
+         int hflags, thumb, condexec;
++        /* Guarded cross-page links: C handler and shared stub. */
++        const void *link, *link_entry;
+         /* Computed branches: C helper and native probe. */
+         const void *jump, *jump_entry;
++        int pc;
+     } a32;
+     int page_mask;
+     uint8_t page_bits;
+--- a/accel/tcg/internal-target.h
++++ b/accel/tcg/internal-target.h
+@@ -52,6 +52,9 @@ G_NORETURN void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr);
+ #define TCG_A32_LINKS 1
+ #endif
+ 
++/* Called only from translated code, by links to another guest page. */
++const void *a32_link_page(CPUArchState *env, uintptr_t ra);
++
+ /* Set one_insn_per_tb so that running vCPUs heed it at their next exit. */
+ void a32_set_one_insn_per_tb(bool value);
+ 
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -953,6 +953,81 @@ static uint32_t a32_fetch_key(CPUArchState *env, unsigned mmu_idx, uint32_t pc)
+     return pc + record;
+ }
+ 
++/*
++ * Link @ra to @tb_next, whose physical PC is @key - 1. Its flags follow from
++ * the source block, as for any direct jump. A link is only ever made for one
++ * physical PC: if it is shared by mappings that need different ones, all but
++ * the first keep coming here.
++ */
++static void a32_add_link(uintptr_t ra, uint32_t key, uint32_t cflags,
++                         TranslationBlock *tb_next)
++{
++    uint32_t *key_rw = (uint32_t *)(ra - A32_LINK_KEY - tcg_splitwx_diff);
++    uint32_t old = qatomic_read(key_rw);
++    TranslationBlock *tb;
++
++    if (old != key && old != A32_LINK_UNBOUND) {
++        return;
++    }
++    tb = tcg_tb_lookup(ra);
++    if (!tb || tb_cflags(tb) != cflags) {
++        return;
++    }
++    for (int n = 0; n < ARRAY_SIZE(tb->jmp_insn_offset); n++) {
++        if ((uintptr_t)tb->tc.ptr + tb->jmp_insn_offset[n] ==
++            ra - A32_LINK_DISP) {
++            old = qatomic_cmpxchg(key_rw, A32_LINK_UNBOUND, key);
++            if (old == key || old == A32_LINK_UNBOUND) {
++                tb_add_jump(tb, n, tb_next);
++            }
++            return;
++        }
++    }
++}
++
++/*
++ * A link found no usable record for the page of the current PC, or has no
++ * destination yet, or has a different one. Return the code to run.
++ */
++const void *a32_link_page(CPUArchState *env, uintptr_t ra)
++{
++    CPUState *cpu = env_cpu(env);
++    CPUARMTBFlags flags = arm_a32_tb_flags(env);
++    uint32_t cflags = cpu->tcg_cflags;
++    uint32_t pc = env->regs[15];
++    TranslationBlock *tb;
++    uint32_t key;
++    int32_t disp;
++
++    /* See helper_lookup_tb_ptr. */
++    cpu->neg.can_do_io = true;
++
++    key = a32_fetch_key(env, EX_TBFLAG_ANY(flags, MMUIDX), pc);
++    /*
++     * IT state is not part of the key. The translator makes no links where
++     * a block may leave some behind, so this is only a safeguard.
++     */
++    if (unlikely(!key || env->condexec_bits)) {
++        return lookup_tb_ptr_slow(env);
++    }
++
++    /* Usually the link was made before the last TLB flush. */
++    disp = qatomic_read((int32_t *)(ra - A32_LINK_DISP));
++    if (disp && qatomic_read((uint32_t *)(ra - A32_LINK_KEY)) == key) {
++        return a32_enter(env, (void *)(ra - A32_LINK_FAIL + disp));
++    }
++
++    tb = tb_lookup_phys(cpu, pc, flags.flags2, flags.flags, cflags, key - 1);
++    if (!tb) {
++        return tcg_code_gen_epilogue;
++    }
++    /* The second page of a block has no record; see cpu_exec_loop. */
++    if (tb_page_addr1(tb) == -1) {
++        a32_add_link(ra, key, cflags, tb);
++    }
++    return a32_enter(env, tb->tc.ptr);
++}
++
+ static void jump_table_free(CPUJumpTable *jt)
+ {
+     qemu_vfree(jt);
+--- a/accel/tcg/tcg-all.c
++++ b/accel/tcg/tcg-all.c
+@@ -144,7 +144,9 @@ static int tcg_init_machine(MachineState *ms)
+     /* The fetch records are for these two MMU indexes. */
+     QEMU_BUILD_BUG_ON((ARMMMUIdx_E10_0 & ARM_MMU_IDX_COREIDX_MASK) != 0);
+     QEMU_BUILD_BUG_ON((ARMMMUIdx_E10_1 & ARM_MMU_IDX_COREIDX_MASK) != 2);
++    tcg_ctx->a32.link = a32_link_page;
+     tcg_ctx->a32.jump = HELPER(lookup_a32_jump);
++    tcg_ctx->a32.pc = offsetof(CPUARMState, regs[15]);
+ #endif
+     /*
+      * There's no guest base to take into account, so go ahead and
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -2658,6 +2658,13 @@ static void gen_goto_tb(DisasContext *s, int n, target_long diff)
+         tcg_gen_exit_tb(s->base.tb, n);
+     } else {
+         gen_update_pc(s, diff);
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++        if (use_fetch_records(s)) {
++            tcg_gen_goto_page(n, get_mem_index(s) >> 1);
++            s->base.is_jmp = DISAS_NORETURN;
++            return;
++        }
++#endif
+         gen_branch_lookup(s);
+     }
+     s->base.is_jmp = DISAS_NORETURN;
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -3367,6 +3367,16 @@ void tcg_gen_goto_tb(unsigned idx)
+     tcg_gen_op1i(INDEX_op_goto_tb, 0, idx);
+ }
+ 
++/* Both levels of guarded jumps are encoded after the plain ones. */
++void tcg_gen_goto_page(unsigned idx, unsigned level)
++{
++    tcg_debug_assert(!(tcg_ctx->gen_tb->cflags & CF_NO_GOTO_TB));
++    tcg_debug_assert(idx <= TB_EXIT_IDXMAX && level <= 1);
++    plugin_gen_disable_mem_helpers();
++    tcg_gen_op1i(INDEX_op_goto_tb, 0,
++                 (level + 1) * (TB_EXIT_IDXMAX + 1) + idx);
++}
++
+ void tcg_gen_goto_ptr(TCGv_ptr ptr)
+ {
+     tcg_debug_assert(!(tcg_ctx->gen_tb->cflags & CF_NO_GOTO_PTR));
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -3572,6 +3572,12 @@ reachable_code_pass(TCGContext *s)
+             }
+             break;
+ 
++        case INDEX_op_goto_tb:
++            /* A plain goto_tb falls through while it is unlinked. */
++            if (op->args[0] <= TB_EXIT_IDXMAX) {
++                break;
++            }
++            /* fall through */
+         case INDEX_op_br:
+         case INDEX_op_exit_tb:
+         case INDEX_op_goto_ptr:
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -2573,8 +2573,68 @@ static void tcg_out_exit_tb(TCGContext *s, uintptr_t a0)
+     }
+ }
+ 
++#ifdef TCG_A32_EDGE
++/*
++ * A guarded link to a block on another guest page; see CPUFetchMap.
++ *
++ * Only the jmp is a link in the usual sense: patching, unlinking and
++ * invalidation treat it like any other. The key is the physical PC of the
++ * destination plus one. It is written once, before the first link is made,
++ * so every destination of this jmp has that physical PC and another vCPU
++ * may see the two words change in either order.
++ *
++ * The load of neg.fetch_page must stay in every pass. It is what makes a
++ * change of the logging or one-insn-per-tb settings effective here.
++ *
++ * All registers are free at the end of a block. A link that is not made or
++ * does not match calls out; its own jmp *%rax keeps a prediction context.
++ */
++static void tcg_out_goto_page(TCGContext *s, int which, int level)
++{
++    const int map = (int)offsetof(CPUState, neg.fetch_page[level]) -
++                    (int)sizeof(CPUState);
++    const int gap = QEMU_ALIGN_PTR_UP(s->code_ptr, 4) - s->code_ptr;
++    const tcg_insn_unit *key, *disp, *fail;
++
++    if (gap) {
++        tcg_out_nopn(s, gap);
++    }
++    tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_EAX, TCG_AREG0, s->a32.pc);
++    tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_EDX, TCG_REG_EAX);
++    tcg_out_shifti(s, SHIFT_SHR, TCG_REG_EDX, 12);
++    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_ECX, TCG_AREG0, map);
++    tcg_out_modrm_sib_offset(s, OPC_ADD_GvEv, TCG_REG_EAX,
++                             TCG_REG_ECX, TCG_REG_EDX, 2, 0);
++    tcg_out8(s, 0x3d);                  /* cmp $key, %eax */
++    key = s->code_ptr;
++    tcg_out32(s, A32_LINK_UNBOUND);
++    tcg_out8(s, OPC_JCC_short + JCC_JNE);
++    tcg_out8(s, 6);
++    tcg_out8(s, 0x90);                  /* align the displacement */
++    tcg_out8(s, OPC_JMP_long);
++    set_jmp_insn_offset(s, which);
++    disp = s->code_ptr;
++    tcg_out32(s, 0);
++    set_jmp_reset_offset(s, which);
++    fail = s->code_ptr;
++    tcg_out_branch(s, 1, s->a32.link_entry);
++    g_assert(QEMU_PTR_IS_ALIGNED(key, 4) && QEMU_PTR_IS_ALIGNED(disp, 4) &&
++             s->code_ptr - key == A32_LINK_KEY &&
++             s->code_ptr - disp == A32_LINK_DISP &&
++             s->code_ptr - fail == A32_LINK_FAIL);
++    tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, TCG_REG_EAX);
++}
++#endif
++
+ static void tcg_out_goto_tb(TCGContext *s, int which)
+ {
++#ifdef TCG_A32_EDGE
++    if (which > TB_EXIT_IDXMAX) {
++        which -= TB_EXIT_IDXMAX + 1;
++        tcg_out_goto_page(s, which & TB_EXIT_IDXMAX, which >> 1);
++        return;
++    }
++#endif
+     /*
+      * Jump displacement must be aligned for atomic patching;
+      * see if we need to add extra nops before jump
+@@ -4422,6 +4482,19 @@ static void tcg_out_a32_probe(TCGContext *s)
+ #undef CPU_OFS
+ }
+ 
++/*
++ * Shared by all guarded links: pass the return address, which identifies
++ * the link, and return to it with the code to run in RAX.
++ */
++static void tcg_out_a32_link(TCGContext *s)
++{
++    s->a32.link_entry = tcg_splitwx_to_rx(s->code_ptr);
++    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_RSI, TCG_REG_ESP, 0);
++    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_RDI, TCG_AREG0);
++    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R8, (uintptr_t)s->a32.link);
++    tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, TCG_REG_R8);
++}
++
+ /*
+  * Shared by all computed branches: find the block in CPUJumpTable. The
+  * arguments are those of helper_lookup_a32_jump(), which gets the first two
+@@ -4561,6 +4634,7 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+ #ifdef TCG_A32_EDGE
+     if (s->a32.helper) {
+         tcg_out_a32_probe(s);
++        tcg_out_a32_link(s);
+         tcg_out_a32_jump(s);
+     }
+ #endif
