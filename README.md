@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus sixty-eight patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus seventy-two patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the builds it
 pins, checks them against the SHA256 sums pinned in ogvm and installs them
 at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
@@ -96,6 +96,10 @@ name. Keep the previous build for instances that require that board.
 | 0088 | Keep `r0`, `r2`, `r3` and the PC in registers of the host. |
 | 0089 | Let a block test whether VFP is switched on before it uses it, instead of translating code separately for both cases. |
 | 0090 | Avoid the return to the main loop after a write to the ARM FPSCR. |
+| 0091 | Store a word with the ARM `STREX` in the block itself if the TLB of 0078 allows it, instead of calling a C function. |
+| 0092 | Run the ARM instructions `UADD8` and `SEL`, which string functions use, without calling a C function. |
+| 0093 | Test with one host instruction less whether the vCPU has to leave translated code, at the start of an ARM block. |
+| 0094 | Go on with an ARM block at the target of an unconditional branch that leads ahead on the same page. |
 
 ### ARM translation tradeoffs
 
@@ -252,8 +256,12 @@ name. Keep the previous build for instances that require that board.
   block can already be that long, so this limit is not new, but a single
   interrupt may be noticed later than before.
 - **Longer blocks.** With 0061, an ARM block goes on past up to four forward
-  conditional branches, but past none from its 64th instruction on. If the
-  guest overwrites code, QEMU has to discard and translate longer blocks.
+  conditional branches, but past none from its 64th instruction on. With 0094,
+  it also goes on at the target of up to two unconditional branches that lead
+  ahead on the same page, but of none from its 32nd instruction on. If the
+  guest overwrites code, QEMU has to discard and translate longer blocks. That
+  also happens if the code between such a branch and its target changes, and
+  the log of `-d in_asm` shows that code, too.
   `info jit` still counts only the first two jumps of a block. 0060 also
   changes `qemu-system-x86_64`, whose blocks still have at most two.
 - **Halted vCPUs.** A vCPU often waits for just a few microseconds, for
@@ -283,7 +291,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-d3b0580ac127`. The archive's full SHA256 is in
+`10.0.16-1440634c9e90`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):

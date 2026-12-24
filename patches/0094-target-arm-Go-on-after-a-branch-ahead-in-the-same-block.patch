@@ -1,0 +1,89 @@
+target/arm: go on after a branch ahead in the same block
+
+If an unconditional B or BL leads ahead on the same page, continue
+translating at its target instead of ending the block. This saves the
+jump between two blocks and the update of the PC. It is done at most
+twice in a block, and no more from its 32nd instruction on.
+
+This applies to the same kinds of blocks that go on after a conditional
+branch: not with icount, one-insn-per-tb, single-stepping, "log nochain"
+or plugins that watch the translation, not on a page with a breakpoint
+or in an IT block, and not with pages smaller than 4 KiB or for M-profile
+and XScale CPUs.
+
+The bytes that are skipped count as part of the block. So if they
+change, the block is translated again, although it need not be, and
+"log in_asm" shows them, too.
+---
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -7299,8 +7299,48 @@ static bool trans_CLRM(DisasContext *s, arg_CLRM *a)
+  * Branch, branch with link
+  */
+ 
++/* So many unconditional branches may a TB go on after, up to this size. */
++#define FOLLOW_MAX        2
++#define FOLLOW_MAX_INSNS  32
++
++/*
++ * If the target of an unconditional branch by @diff lies ahead on the same
++ * page, go on with it in this TB. The TB also counts as made from what lies in
++ * between, so at worst it is invalidated without need.
++ */
++static bool follow_branch(DisasContext *s, target_long diff)
++{
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    const uint32_t dest = s->pc_curr + diff;
++
++    if (diff <= 0 || s->base.is_jmp != DISAS_NEXT ||
++        s->condjmp || s->condexec_mask || s->condexec_stored ||
++        s->nb_followed == FOLLOW_MAX ||
++        s->base.num_insns >= MIN(s->base.max_insns, FOLLOW_MAX_INSNS) ||
++        ((dest ^ (uint32_t)s->base.pc_first) & TARGET_PAGE_MASK) ||
++        dest < (uint32_t)s->base.pc_next || !use_a32_exits(s)) {
++        return false;
++    }
++    s->nb_followed++;
++    s->base.pc_next += dest - (uint32_t)s->base.pc_next;
++    if (!s->thumb) {
++        /* As in arm_tr_init_disas_context(). */
++        const int left = -(dest | (uint32_t)TARGET_PAGE_MASK);
++
++        s->base.max_insns = MIN(s->base.max_insns,
++                                s->base.num_insns + left / 4);
++    }
++    return true;
++#else
++    return false;
++#endif
++}
++
+ static bool trans_B(DisasContext *s, arg_i *a)
+ {
++    if (follow_branch(s, jmp_diff(s, a->imm))) {
++        return true;
++    }
+     gen_jmp(s, jmp_diff(s, a->imm));
+     return true;
+ }
+@@ -7327,6 +7367,9 @@ static bool trans_B_cond_thumb(DisasContext *s, arg_ci *a)
+ static bool trans_BL(DisasContext *s, arg_i *a)
+ {
+     gen_pc_plus_diff(s, cpu_R[14], curr_insn_len(s) | s->thumb);
++    if (follow_branch(s, jmp_diff(s, a->imm))) {
++        return true;
++    }
+     gen_jmp(s, jmp_diff(s, a->imm));
+     return true;
+ }
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -79,6 +79,8 @@ typedef struct DisasContext {
+     /* The side exits so far, in the order of their branches. */
+     DisasSideExit side_exits[TCG_SIDE_JUMPS];
+     int nb_side_exits;
++    /* How many unconditional branches the TB has gone on after. */
++    int nb_followed;
+     /* The insns so far that may turn out to be undefined, latest first. */
+     DisasUndef *undefs;
+     /* M-profile ECI/ICI exception-continuable instruction state */

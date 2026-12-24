@@ -1,0 +1,65 @@
+target/arm: run UADD8 and SEL without a call
+
+Some string functions, such as glibc's strlen() for ARMv7, use UADD8 and
+SEL for each word of a string. Both called a C function. Do the same
+with a few simple operations in the block itself.
+---
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -6390,6 +6390,32 @@ static bool trans_##NAME(DisasContext *s, arg_rrr *a)   \
+     return op_par_addsub_ge(s, a, helper);              \
+ }
+ 
++/* As the helper, but without a call. @ge is the address of env->GE. */
++static void gen_uadd8(TCGv_i32 d, TCGv_i32 a, TCGv_i32 b, TCGv_ptr ge)
++{
++    TCGv_i32 s = tcg_temp_new_i32();
++    TCGv_i32 t = tcg_temp_new_i32();
++    TCGv_i32 c = tcg_temp_new_i32();
++
++    /* Add the low 7 bits of each byte. Bit 7 has the carry from them. */
++    tcg_gen_andi_i32(s, a, 0x7f7f7f7f);
++    tcg_gen_andi_i32(t, b, 0x7f7f7f7f);
++    tcg_gen_add_i32(s, s, t);
++    /* The carry out of bit 7, and the sum there. */
++    tcg_gen_and_i32(c, a, b);
++    tcg_gen_xor_i32(t, a, b);
++    tcg_gen_andi_i32(t, t, 0x80808080);
++    tcg_gen_xor_i32(d, s, t);
++    tcg_gen_and_i32(t, t, s);
++    tcg_gen_or_i32(c, c, t);
++    tcg_gen_andi_i32(c, c, 0x80808080);
++    /* Bring bits 7, 15, 23 and 31 together. */
++    tcg_gen_shri_i32(c, c, 7);
++    tcg_gen_muli_i32(c, c, 0x00204081);
++    tcg_gen_extract_i32(c, c, 21, 4);
++    tcg_gen_st_i32(c, ge, 0);
++}
++
+ DO_PAR_ADDSUB_GE(SADD16, gen_helper_sadd16)
+ DO_PAR_ADDSUB_GE(SASX, gen_helper_saddsubx)
+ DO_PAR_ADDSUB_GE(SSAX, gen_helper_ssubaddx)
+@@ -6401,7 +6427,7 @@ DO_PAR_ADDSUB_GE(UADD16, gen_helper_uadd16)
+ DO_PAR_ADDSUB_GE(UASX, gen_helper_uaddsubx)
+ DO_PAR_ADDSUB_GE(USAX, gen_helper_usubaddx)
+ DO_PAR_ADDSUB_GE(USUB16, gen_helper_usub16)
+-DO_PAR_ADDSUB_GE(UADD8, gen_helper_uadd8)
++DO_PAR_ADDSUB_GE(UADD8, gen_uadd8)
+ DO_PAR_ADDSUB_GE(USUB8, gen_helper_usub8)
+ 
+ DO_PAR_ADDSUB(QADD16, gen_helper_qadd16)
+@@ -6593,7 +6619,13 @@ static bool trans_SEL(DisasContext *s, arg_rrr *a)
+     t2 = load_reg(s, a->rm);
+     t3 = tcg_temp_new_i32();
+     tcg_gen_ld_i32(t3, tcg_env, offsetof(CPUARMState, GE));
+-    gen_helper_sel_flags(t1, t3, t1, t2);
++    /* Each of the four bits becomes a byte of zeros or ones. */
++    tcg_gen_muli_i32(t3, t3, 0x00204081);
++    tcg_gen_andi_i32(t3, t3, 0x01010101);
++    tcg_gen_muli_i32(t3, t3, 0xff);
++    tcg_gen_xor_i32(t1, t1, t2);
++    tcg_gen_and_i32(t1, t1, t3);
++    tcg_gen_xor_i32(t1, t1, t2);
+     store_reg(s, a->rd, t1);
+     return true;
+ }
