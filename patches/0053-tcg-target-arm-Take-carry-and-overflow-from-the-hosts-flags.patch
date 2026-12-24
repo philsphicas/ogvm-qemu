@@ -1,0 +1,815 @@
+tcg, target/arm: take carry and overflow from the host's flags
+
+Most ARM code sets the condition flags with comparisons and
+subtractions. QEMU computes the carry with a comparison of its own and
+the overflow from both operands and the result, although an addition or
+subtraction on x86 yields both. A conditional instruction then has to
+combine the flags again.
+
+Add three TCG ops: an addition and a subtraction that also return the
+carry and the overflow as 0 or 1, and one that extracts a single bit.
+On x86 hosts they use SETcc and BT. Other hosts get an equivalent
+sequence of existing ops. In most cases the flags are only needed in the
+CPU state. The liveness pass then turns these ops into forms that store
+the bytes there directly.
+
+For this, V has to be 0 or 1 as C is, and not bit 31 of its field. A
+build with A64 code keeps bit 31, because that code computes V there,
+and it also keeps the old code for additions and subtractions. VF_SHIFT
+says where V is. ADC and SBC still compute both flags as before.
+
+If the last instruction that set the flags was a CMP, SUBS or RSBS in
+the same block, the conditions CS, CC, HI, LS, GE, LT, GT and LE now
+compare its two operands again instead of combining flags.
+tcg_unchanged_since() first makes sure that nothing has changed the
+flags since then. Labels, helpers that may write to the CPU state and
+places where a plugin may get callbacks all count as changes.
+
+The flags are still in the CPU state wherever another block, a helper or
+an exception may look at them. Saved states do not change, because they
+contain the CPSR and not the separate fields.
+---
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -152,6 +152,18 @@ void tcg_gen_add2_i32(TCGv_i32 rl, TCGv_i32 rh, TCGv_i32 al,
+                       TCGv_i32 ah, TCGv_i32 bl, TCGv_i32 bh);
+ void tcg_gen_sub2_i32(TCGv_i32 rl, TCGv_i32 rh, TCGv_i32 al,
+                       TCGv_i32 ah, TCGv_i32 bl, TCGv_i32 bh);
++/*
++ * RET = A + B or A - B. CF and VF become 0 or 1: the carry out (no borrow
++ * for the subtraction) and signed overflow. If CF, VF or the RET of
++ * tcg_gen_bit_i32 is a global, all writes to it must be 0 or 1: the host
++ * may update only the low byte.
++ */
++void tcg_gen_add_cv_i32(TCGv_i32 ret, TCGv_i32 cf, TCGv_i32 vf,
++                        TCGv_i32 a, TCGv_i32 b);
++void tcg_gen_sub_cv_i32(TCGv_i32 ret, TCGv_i32 cf, TCGv_i32 vf,
++                        TCGv_i32 a, TCGv_i32 b);
++/* RET = bit POS of ARG */
++void tcg_gen_bit_i32(TCGv_i32 ret, TCGv_i32 arg, unsigned pos);
+ void tcg_gen_mulu2_i32(TCGv_i32 rl, TCGv_i32 rh, TCGv_i32 arg1, TCGv_i32 arg2);
+ void tcg_gen_muls2_i32(TCGv_i32 rl, TCGv_i32 rh, TCGv_i32 arg1, TCGv_i32 arg2);
+ void tcg_gen_mulsu2_i32(TCGv_i32 rl, TCGv_i32 rh, TCGv_i32 arg1, TCGv_i32 arg2);
+--- a/include/tcg/tcg-opc.h
++++ b/include/tcg/tcg-opc.h
+@@ -78,6 +78,20 @@ DEF(brcond_i32, 0, 2, 2, TCG_OPF_BB_END | TCG_OPF_COND_BRANCH)
+ 
+ DEF(add2_i32, 2, 4, 0, 0)
+ DEF(sub2_i32, 2, 4, 0, 0)
++/*
++ * Condition flags as 0 or 1. add_cv and sub_cv: result, carry out (no borrow
++ * for sub), signed overflow = a, b. bit: one bit of the input.
++ */
++DEF(add_cv_i32, 3, 2, 0, 0)
++DEF(sub_cv_i32, 3, 2, 0, 0)
++DEF(bit_i32, 1, 1, 1, 0)
++/*
++ * What liveness makes of those if the flags are only needed in memory. They
++ * store one byte at an offset from env, or nothing if the offset is 0.
++ */
++DEF(add_cvm_i32, 1, 2, 2, 0)
++DEF(sub_cvm_i32, 1, 2, 2, 0)
++DEF(bitm_i32, 0, 1, 2, 0)
+ DEF(mulu2_i32, 2, 2, 0, 0)
+ DEF(muls2_i32, 2, 2, 0, 0)
+ DEF(muluh_i32, 1, 2, 0, 0)
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -827,6 +827,20 @@ void tcg_op_remove(TCGContext *s, TCGOp *op);
+  */
+ void tcg_remove_ops_after(TCGOp *op);
+ 
++/**
++ * tcg_unchanged_since:
++ * @since: an op, as returned by tcg_last_op() some time ago
++ * @temps: temporaries
++ * @n: number of them
++ *
++ * Return true if, wherever control comes from, @since was the last op that
++ * could have changed any of @temps. Labels and helpers that write globals
++ * count as changes. So do the places where a plugin may later get callbacks,
++ * labels included; see plugin_gen_tb_end().
++ */
++bool tcg_unchanged_since(const TCGOp *since, const TCGTemp *const *temps,
++                         int n);
++
+ void tcg_optimize(TCGContext *s);
+ 
+ TCGLabel *gen_new_label(void);
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -259,6 +259,17 @@ typedef enum ARMFPStatusFlavour {
+ } ARMFPStatusFlavour;
+ #define FPST_COUNT  8
+ 
++/*
++ * Which bit of env->VF is the V flag. The A64 code computes it in bit 31, and
++ * leaves the other bits undefined. Without A64 code VF is 0 or 1, like CF, so
++ * that the host can store its own overflow flag there.
++ */
++#ifdef TARGET_AARCH64
++#define VF_SHIFT 31
++#else
++#define VF_SHIFT 0
++#endif
++
+ typedef struct CPUArchState {
+     /* Regs for current mode.  */
+     uint32_t regs[16];
+@@ -269,7 +280,7 @@ typedef struct CPUArchState {
+      */
+     /* cpsr flag cache for faster execution */
+     uint32_t CF; /* 0 or 1 */
+-    uint32_t VF; /* V is the bit 31. All other bits are undefined */
++    uint32_t VF; /* V is bit VF_SHIFT; see there about the other bits */
+     uint32_t NF; /* N is bit 31. All other bits are undefined.  */
+     uint32_t ZF; /* Z set if zero.  */
+     bool thumb;  /* True if CPU is in thumb mode; cpsr[5] */
+@@ -1582,7 +1593,7 @@ static inline uint32_t pstate_read(CPUARMState *env)
+ 
+     ZF = (env->ZF == 0);
+     return (env->NF & 0x80000000) | (ZF << 30)
+-        | (env->CF << 29) | ((env->VF & 0x80000000) >> 3)
++        | (env->CF << 29) | (((env->VF >> VF_SHIFT) & 1) << 28)
+         | env->pstate | env->daif | (env->btype << 10);
+ }
+ 
+@@ -1591,7 +1602,7 @@ static inline void pstate_write(CPUARMState *env, uint32_t val)
+     env->ZF = (~val) & PSTATE_Z;
+     env->NF = val;
+     env->CF = (val >> 29) & 1;
+-    env->VF = (val << 3) & 0x80000000;
++    env->VF = ((val >> 28) & 1) << VF_SHIFT;
+     env->daif = val & PSTATE_DAIF;
+     env->btype = (val >> 10) & 3;
+     env->pstate = val & ~CACHED_PSTATE_BITS;
+@@ -1623,7 +1634,7 @@ static inline uint32_t xpsr_read(CPUARMState *env)
+     int ZF;
+     ZF = (env->ZF == 0);
+     return (env->NF & 0x80000000) | (ZF << 30)
+-        | (env->CF << 29) | ((env->VF & 0x80000000) >> 3) | (env->QF << 27)
++        | (env->CF << 29) | (((env->VF >> VF_SHIFT) & 1) << 28) | (env->QF << 27)
+         | (env->thumb << 24) | ((env->condexec_bits & 3) << 25)
+         | ((env->condexec_bits & 0xfc) << 8)
+         | (env->GE << 16)
+@@ -1637,7 +1648,7 @@ static inline void xpsr_write(CPUARMState *env, uint32_t val, uint32_t mask)
+         env->ZF = (~val) & XPSR_Z;
+         env->NF = val;
+         env->CF = (val >> 29) & 1;
+-        env->VF = (val << 3) & 0x80000000;
++        env->VF = ((val >> 28) & 1) << VF_SHIFT;
+     }
+     if (mask & XPSR_Q) {
+         env->QF = ((val & XPSR_Q) != 0);
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -9655,7 +9655,7 @@ uint32_t cpsr_read(CPUARMState *env)
+     int ZF;
+     ZF = (env->ZF == 0);
+     return env->uncached_cpsr | (env->NF & 0x80000000) | (ZF << 30) |
+-        (env->CF << 29) | ((env->VF & 0x80000000) >> 3) | (env->QF << 27)
++        (env->CF << 29) | (((env->VF >> VF_SHIFT) & 1) << 28) | (env->QF << 27)
+         | (env->thumb << 5) | ((env->condexec_bits & 3) << 25)
+         | ((env->condexec_bits & 0xfc) << 8)
+         | (env->GE << 16) | (env->daif & CPSR_AIF);
+@@ -9672,7 +9672,7 @@ void cpsr_write(CPUARMState *env, uint32_t val, uint32_t mask,
+         env->ZF = (~val) & CPSR_Z;
+         env->NF = val;
+         env->CF = (val >> 29) & 1;
+-        env->VF = (val << 3) & 0x80000000;
++        env->VF = ((val >> 28) & 1) << VF_SHIFT;
+     }
+     if (mask & CPSR_Q) {
+         env->QF = ((val & CPSR_Q) != 0);
+--- a/target/arm/tcg/translate-vfp.c
++++ b/target/arm/tcg/translate-vfp.c
+@@ -350,7 +350,7 @@ static bool trans_VSEL(DisasContext *s, arg_VSEL *a)
+ 
+         tcg_gen_extu_i32_i64(zf, cpu_ZF);
+         tcg_gen_ext_i32_i64(nf, cpu_NF);
+-        tcg_gen_ext_i32_i64(vf, cpu_VF);
++        tcg_gen_ext_i32_i64(vf, arm_gen_vf_sign());
+ 
+         vfp_load_reg64(frn, rn);
+         vfp_load_reg64(frm, rm);
+@@ -390,17 +390,18 @@ static bool trans_VSEL(DisasContext *s, arg_VSEL *a)
+             tcg_gen_movcond_i32(TCG_COND_EQ, dest, cpu_ZF, zero, frn, frm);
+             break;
+         case 1: /* vs: V */
+-            tcg_gen_movcond_i32(TCG_COND_LT, dest, cpu_VF, zero, frn, frm);
++            tcg_gen_movcond_i32(TCG_COND_LT, dest, arm_gen_vf_sign(), zero,
++                                frn, frm);
+             break;
+         case 2: /* ge: N == V -> N ^ V == 0 */
+             tmp = tcg_temp_new_i32();
+-            tcg_gen_xor_i32(tmp, cpu_VF, cpu_NF);
++            tcg_gen_xor_i32(tmp, arm_gen_vf_sign(), cpu_NF);
+             tcg_gen_movcond_i32(TCG_COND_GE, dest, tmp, zero, frn, frm);
+             break;
+         case 3: /* gt: !Z && N == V */
+             tcg_gen_movcond_i32(TCG_COND_NE, dest, cpu_ZF, zero, frn, frm);
+             tmp = tcg_temp_new_i32();
+-            tcg_gen_xor_i32(tmp, cpu_VF, cpu_NF);
++            tcg_gen_xor_i32(tmp, arm_gen_vf_sign(), cpu_NF);
+             tcg_gen_movcond_i32(TCG_COND_GE, dest, tmp, zero, dest, frm);
+             break;
+         }
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -23,6 +23,7 @@
+ 
+ #include "translate.h"
+ #include "translate-a32.h"
++#include "tcg/tcg-temp-internal.h"
+ #include "qemu/log.h"
+ #include "arm_ldst.h"
+ #include "semihosting/semihost.h"
+@@ -457,6 +458,55 @@ static void gen_add16(TCGv_i32 dest, TCGv_i32 t0, TCGv_i32 t1)
+     tcg_gen_xor_i32(dest, t0, tmp);
+ }
+ 
++/*
++ * The comparison or subtraction that last set all the flags. A condition on
++ * them is a comparison of A with B, which is cheaper than combining flags.
++ */
++static __thread struct {
++    const TCGOp *op;
++    TCGv_i32 a, b;
++} last_cmp;
++
++/* A copy that later instructions will not change. */
++static TCGv_i32 last_cmp_operand(TCGv_i32 var)
++{
++    TCGv_i32 copy;
++
++    if (tcgv_i32_temp(var)->kind == TEMP_CONST) {
++        return var;
++    }
++    copy = tcg_temp_ebb_new_i32();
++    tcg_gen_mov_i32(copy, var);
++    return copy;
++}
++
++static bool flags_from_last_cmp(void)
++{
++    const TCGTemp *flags[] = {
++        tcgv_i32_temp(cpu_NF), tcgv_i32_temp(cpu_ZF),
++        tcgv_i32_temp(cpu_CF), tcgv_i32_temp(cpu_VF),
++    };
++
++    if (last_cmp.op
++        && !tcg_unchanged_since(last_cmp.op, flags, ARRAY_SIZE(flags))) {
++        last_cmp.op = NULL;
++    }
++    return last_cmp.op;
++}
++
++/* The V flag in bit 31. Other bits are undefined. */
++TCGv_i32 arm_gen_vf_sign(void)
++{
++    TCGv_i32 tmp;
++
++    if (VF_SHIFT == 31) {
++        return cpu_VF;
++    }
++    tmp = tcg_temp_new_i32();
++    tcg_gen_shli_i32(tmp, cpu_VF, 31);
++    return tmp;
++}
++
+ /* Set N and Z flags from var.  */
+ static inline void gen_logic_CC(TCGv_i32 var)
+ {
+@@ -482,7 +532,16 @@ static void gen_sub_carry(TCGv_i32 dest, TCGv_i32 t0, TCGv_i32 t1)
+ /* dest = T0 + T1. Compute C, N, V and Z flags */
+ static void gen_add_CC(TCGv_i32 dest, TCGv_i32 t0, TCGv_i32 t1)
+ {
+-    TCGv_i32 tmp = tcg_temp_new_i32();
++    TCGv_i32 tmp;
++
++    if (VF_SHIFT == 0) {
++        tcg_gen_add_cv_i32(cpu_NF, cpu_CF, cpu_VF, t0, t1);
++        tcg_gen_mov_i32(cpu_ZF, cpu_NF);
++        tcg_gen_mov_i32(dest, cpu_NF);
++        return;
++    }
++
++    tmp = tcg_temp_new_i32();
+     tcg_gen_movi_i32(tmp, 0);
+     tcg_gen_add2_i32(cpu_NF, cpu_CF, t0, tmp, t1, tmp);
+     tcg_gen_mov_i32(cpu_ZF, cpu_NF);
+@@ -514,6 +573,9 @@ static void gen_adc_CC(TCGv_i32 dest, TCGv_i32 t0, TCGv_i32 t1)
+     tcg_gen_xor_i32(cpu_VF, cpu_NF, t0);
+     tcg_gen_xor_i32(tmp, t0, t1);
+     tcg_gen_andc_i32(cpu_VF, cpu_VF, tmp);
++    if (VF_SHIFT == 0) {
++        tcg_gen_shri_i32(cpu_VF, cpu_VF, 31);
++    }
+     tcg_gen_mov_i32(dest, cpu_NF);
+ }
+ 
+@@ -521,6 +583,27 @@ static void gen_adc_CC(TCGv_i32 dest, TCGv_i32 t0, TCGv_i32 t1)
+ static void gen_sub_CC(TCGv_i32 dest, TCGv_i32 t0, TCGv_i32 t1)
+ {
+     TCGv_i32 tmp;
++
++    if (VF_SHIFT == 0) {
++        TCGv_i32 a = last_cmp_operand(t0);
++        TCGv_i32 b = last_cmp_operand(t1);
++
++        if (tcgv_i32_temp(b)->kind == TEMP_CONST
++            && tcgv_i32_temp(b)->val == 0) {
++            tcg_gen_mov_i32(cpu_NF, a);
++            tcg_gen_movi_i32(cpu_CF, 1);
++            tcg_gen_movi_i32(cpu_VF, 0);
++        } else {
++            tcg_gen_sub_cv_i32(cpu_NF, cpu_CF, cpu_VF, a, b);
++        }
++        tcg_gen_mov_i32(cpu_ZF, cpu_NF);
++        tcg_gen_mov_i32(dest, cpu_NF);
++        last_cmp.op = tcg_last_op();
++        last_cmp.a = a;
++        last_cmp.b = b;
++        return;
++    }
++
+     tcg_gen_sub_i32(cpu_NF, t0, t1);
+     tcg_gen_mov_i32(cpu_ZF, cpu_NF);
+     tcg_gen_setcond_i32(TCG_COND_GEU, cpu_CF, t0, t1);
+@@ -565,7 +648,7 @@ static void gen_sar(TCGv_i32 dest, TCGv_i32 t0, TCGv_i32 t1)
+ 
+ static void shifter_out_im(TCGv_i32 var, int shift)
+ {
+-    tcg_gen_extract_i32(cpu_CF, var, shift, 1);
++    tcg_gen_bit_i32(cpu_CF, var, shift);
+ }
+ 
+ /* Shift by immediate.  Includes special handling for shift == 0.  */
+@@ -675,7 +758,7 @@ void arm_test_cc(DisasCompare *cmp, int cc)
+     case 6: /* vs: V */
+     case 7: /* vc: !V */
+         cond = TCG_COND_LT;
+-        value = cpu_VF;
++        value = arm_gen_vf_sign();
+         break;
+ 
+     case 8: /* hi: C && !Z */
+@@ -693,7 +776,7 @@ void arm_test_cc(DisasCompare *cmp, int cc)
+         /* Since we're only interested in the sign bit, == 0 is >= 0.  */
+         cond = TCG_COND_GE;
+         value = tcg_temp_new_i32();
+-        tcg_gen_xor_i32(value, cpu_VF, cpu_NF);
++        tcg_gen_xor_i32(value, arm_gen_vf_sign(), cpu_NF);
+         break;
+ 
+     case 12: /* gt: !Z && N == V */
+@@ -702,7 +785,7 @@ void arm_test_cc(DisasCompare *cmp, int cc)
+         value = tcg_temp_new_i32();
+         /* (N == V) is equal to the sign bit of ~(NF ^ VF).  Propagate
+          * the sign bit then AND with ZF to yield the result.  */
+-        tcg_gen_xor_i32(value, cpu_VF, cpu_NF);
++        tcg_gen_xor_i32(value, arm_gen_vf_sign(), cpu_NF);
+         tcg_gen_sari_i32(value, value, 31);
+         tcg_gen_andc_i32(value, cpu_ZF, value);
+         break;
+@@ -736,7 +819,19 @@ void arm_jump_cc(DisasCompare *cmp, TCGLabel *label)
+ 
+ void arm_gen_test_cc(int cc, TCGLabel *label)
+ {
++    /* Conditions that need C or V, as comparisons */
++    static const TCGCond cmp_cond[16] = {
++        [2] = TCG_COND_GEU, [3] = TCG_COND_LTU,
++        [8] = TCG_COND_GTU, [9] = TCG_COND_LEU,
++        [10] = TCG_COND_GE, [11] = TCG_COND_LT,
++        [12] = TCG_COND_GT, [13] = TCG_COND_LE,
++    };
+     DisasCompare cmp;
++
++    if (cmp_cond[cc] != TCG_COND_NEVER && flags_from_last_cmp()) {
++        tcg_gen_brcond_i32(cmp_cond[cc], last_cmp.a, last_cmp.b, label);
++        return;
++    }
+     arm_test_cc(&cmp, cc);
+     arm_jump_cc(&cmp, label);
+ }
+@@ -8022,6 +8117,8 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
+         dc->base.max_insns = MIN(dc->base.max_insns, bound);
+     }
+ 
++    last_cmp.op = NULL;
++
+     cpu_V0 = tcg_temp_new_i64();
+     cpu_V1 = tcg_temp_new_i64();
+     cpu_M0 = tcg_temp_new_i64();
+@@ -8355,6 +8452,7 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+          * just generated and instead emit an exception
+          */
+         tcg_remove_ops_after(insn_eci_rewind);
++        last_cmp.op = NULL;
+         dc->pc_save = insn_eci_pc_save;
+         dc->condjmp = 0;
+         gen_exception_insn(dc, 0, EXCP_INVSTATE, syn_uncategorized());
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -349,6 +349,7 @@ static inline void gen_a64_update_pc(DisasContext *s, target_long diff)
+ void arm_test_cc(DisasCompare *cmp, int cc);
+ void arm_jump_cc(DisasCompare *cmp, TCGLabel *label);
+ void arm_gen_test_cc(int cc, TCGLabel *label);
++TCGv_i32 arm_gen_vf_sign(void);
+ MemOp pow2_align(unsigned i);
+ void unallocated_encoding(DisasContext *s);
+ void gen_exception_insn_el(DisasContext *s, target_long pc_diff, int excp,
+--- a/tcg/i386/tcg-target-con-set.h
++++ b/tcg/i386/tcg-target-con-set.h
+@@ -27,6 +27,7 @@ C_O0_I3(L, L, L)
+ C_O0_I3(s, L, L)
+ C_O0_I4(L, L, L, L)
+ C_O0_I4(r, r, ri, ri)
++C_O1_I1(q, r)
+ C_O1_I1(r, 0)
+ C_O1_I1(r, L)
+ C_O1_I1(r, q)
+@@ -58,3 +59,4 @@ C_O2_I2(a, d, a, r)
+ C_O2_I2(r, r, L, L)
+ C_O2_I3(a, d, 0, 1, r)
+ C_N1_O1_I4(r, r, 0, 1, re, re)
++C_O3_I2(r, q, q, 0, re)
+--- a/tcg/i386/tcg-target-has.h
++++ b/tcg/i386/tcg-target-has.h
+@@ -51,6 +51,7 @@
+ #define TCG_TARGET_HAS_muls2_i32        1
+ #define TCG_TARGET_HAS_muluh_i32        0
+ #define TCG_TARGET_HAS_mulsh_i32        0
++#define TCG_TARGET_HAS_flags_i32        1
+ 
+ #if TCG_TARGET_REG_BITS == 64
+ /* Keep 32-bit values zero-extended in a register.  */
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -1513,6 +1513,12 @@ static void tcg_out_addi_mem_i32(TCGContext *s, TCGReg base, intptr_t ofs,
+     }
+ }
+ 
++/* Store a condition of the host flags as one byte in env. */
++static void tcg_out_setcc_env(TCGContext *s, int jcc, intptr_t ofs)
++{
++    tcg_out_modrm_offset(s, (OPC_SETCC & ~P_REXB_RM) | jcc, 0, TCG_AREG0, ofs);
++}
++
+ static void tcg_out_addi(TCGContext *s, int reg, tcg_target_long val)
+ {
+     if (val != 0) {
+@@ -3053,6 +3059,51 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc, TCGType type,
+             tgen_arithr(s, ARITH_ADC + rexw, a1, args[5]);
+         }
+         break;
++    case INDEX_op_add_cv_i32:
++    case INDEX_op_sub_cv_i32:
++    case INDEX_op_add_cvm_i32:
++    case INDEX_op_sub_cvm_i32:
++        {
++            bool sub = opc == INDEX_op_sub_cv_i32 ||
++                       opc == INDEX_op_sub_cvm_i32;
++            bool mem = opc == INDEX_op_add_cvm_i32 ||
++                       opc == INDEX_op_sub_cvm_i32;
++            int jcc = sub ? JCC_JAE : JCC_JB;
++            int b = mem ? 2 : 4;
++
++            c = sub ? ARITH_SUB : ARITH_ADD;
++            if (const_args[b]) {
++                /* INC and DEC would leave the carry flag alone. */
++                tgen_arithi(s, c, a0, args[b], 1);
++            } else {
++                tgen_arithr(s, c, a0, args[b]);
++            }
++            if (mem) {
++                if (args[3]) {
++                    tcg_out_setcc_env(s, jcc, args[3]);
++                }
++                if (args[4]) {
++                    tcg_out_setcc_env(s, JCC_JO, args[4]);
++                }
++            } else {
++                tcg_out_modrm(s, OPC_SETCC | jcc, 0, a1);
++                tcg_out_modrm(s, OPC_SETCC | JCC_JO, 0, a2);
++                tcg_out_ext8u(s, a1, a1);
++                tcg_out_ext8u(s, a2, a2);
++            }
++        }
++        break;
++    case INDEX_op_bit_i32:
++        tcg_out_modrm(s, OPC_GRPBT, OPC_GRPBT_BT, a1);
++        tcg_out8(s, a2);
++        tcg_out_modrm(s, OPC_SETCC | JCC_JB, 0, a0);
++        tcg_out_ext8u(s, a0, a0);
++        break;
++    case INDEX_op_bitm_i32:
++        tcg_out_modrm(s, OPC_GRPBT, OPC_GRPBT_BT, a0);
++        tcg_out8(s, a1);
++        tcg_out_setcc_env(s, JCC_JB, a2);
++        break;
+     OP_32_64(sub2):
+         if (const_args[4]) {
+             tgen_arithi(s, ARITH_SUB + rexw, a0, args[4], 1);
+@@ -3912,6 +3963,17 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
+     case INDEX_op_sub2_i64:
+         return C_N1_O1_I4(r, r, 0, 1, re, re);
+ 
++    case INDEX_op_add_cv_i32:
++    case INDEX_op_sub_cv_i32:
++        return C_O3_I2(r, q, q, 0, re);
++    case INDEX_op_add_cvm_i32:
++    case INDEX_op_sub_cvm_i32:
++        return C_O1_I2(r, 0, re);
++    case INDEX_op_bit_i32:
++        return C_O1_I1(q, r);
++    case INDEX_op_bitm_i32:
++        return C_O0_I1(r);
++
+     case INDEX_op_ctz_i32:
+     case INDEX_op_ctz_i64:
+         return have_bmi1 ? C_N1_I2(r, r, rW) : C_N1_I2(r, r, r);
+--- a/tcg/tcg-has.h
++++ b/tcg/tcg-has.h
+@@ -47,6 +47,11 @@
+ #define TCG_TARGET_HAS_sub2_i32         1
+ #endif
+ 
++/* add_cv, sub_cv and bit, with their forms that store the flags. */
++#ifndef TCG_TARGET_HAS_flags_i32
++#define TCG_TARGET_HAS_flags_i32        0
++#endif
++
+ /* Only one of DIV or DIV2 should be defined.  */
+ #if defined(TCG_TARGET_HAS_div_i32)
+ #define TCG_TARGET_HAS_div2_i32         0
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -1188,6 +1188,64 @@ void tcg_gen_sub2_i32(TCGv_i32 rl, TCGv_i32 rh, TCGv_i32 al,
+     }
+ }
+ 
++void tcg_gen_add_cv_i32(TCGv_i32 ret, TCGv_i32 cf, TCGv_i32 vf,
++                        TCGv_i32 a, TCGv_i32 b)
++{
++    if (TCG_TARGET_HAS_flags_i32) {
++        tcg_gen_op5_i32(INDEX_op_add_cv_i32, ret, cf, vf, a, b);
++    } else {
++        TCGv_i32 r = tcg_temp_ebb_new_i32();
++        TCGv_i32 v = tcg_temp_ebb_new_i32();
++        TCGv_i32 t = tcg_temp_ebb_new_i32();
++
++        /* V = (r ^ a) & ~(a ^ b), in the sign bit */
++        tcg_gen_add_i32(r, a, b);
++        tcg_gen_xor_i32(v, r, a);
++        tcg_gen_xor_i32(t, a, b);
++        tcg_gen_andc_i32(v, v, t);
++        tcg_gen_setcond_i32(TCG_COND_LTU, cf, r, a);
++        tcg_gen_shri_i32(vf, v, 31);
++        tcg_gen_mov_i32(ret, r);
++        tcg_temp_free_i32(r);
++        tcg_temp_free_i32(v);
++        tcg_temp_free_i32(t);
++    }
++}
++
++void tcg_gen_sub_cv_i32(TCGv_i32 ret, TCGv_i32 cf, TCGv_i32 vf,
++                        TCGv_i32 a, TCGv_i32 b)
++{
++    if (TCG_TARGET_HAS_flags_i32) {
++        tcg_gen_op5_i32(INDEX_op_sub_cv_i32, ret, cf, vf, a, b);
++    } else {
++        TCGv_i32 r = tcg_temp_ebb_new_i32();
++        TCGv_i32 v = tcg_temp_ebb_new_i32();
++        TCGv_i32 t = tcg_temp_ebb_new_i32();
++
++        /* V = (r ^ a) & (a ^ b), in the sign bit */
++        tcg_gen_sub_i32(r, a, b);
++        tcg_gen_xor_i32(v, r, a);
++        tcg_gen_xor_i32(t, a, b);
++        tcg_gen_and_i32(v, v, t);
++        tcg_gen_setcond_i32(TCG_COND_GEU, cf, a, b);
++        tcg_gen_shri_i32(vf, v, 31);
++        tcg_gen_mov_i32(ret, r);
++        tcg_temp_free_i32(r);
++        tcg_temp_free_i32(v);
++        tcg_temp_free_i32(t);
++    }
++}
++
++void tcg_gen_bit_i32(TCGv_i32 ret, TCGv_i32 arg, unsigned pos)
++{
++    tcg_debug_assert(pos < 32);
++    if (TCG_TARGET_HAS_flags_i32) {
++        tcg_gen_op3i_i32(INDEX_op_bit_i32, ret, arg, pos);
++    } else {
++        tcg_gen_extract_i32(ret, arg, pos, 1);
++    }
++}
++
+ void tcg_gen_mulu2_i32(TCGv_i32 rl, TCGv_i32 rh, TCGv_i32 arg1, TCGv_i32 arg2)
+ {
+     if (TCG_TARGET_HAS_mulu2_i32) {
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -869,6 +869,7 @@ static int tcg_out_pool_finalize(TCGContext *s)
+ #define C_O2_I2(O1, O2, I1, I2)         C_PFX4(c_o2_i2_, O1, O2, I1, I2),
+ #define C_O2_I3(O1, O2, I1, I2, I3)     C_PFX5(c_o2_i3_, O1, O2, I1, I2, I3),
+ #define C_O2_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_o2_i4_, O1, O2, I1, I2, I3, I4),
++#define C_O3_I2(O1, O2, O3, I1, I2)     C_PFX5(c_o3_i2_, O1, O2, O3, I1, I2),
+ #define C_N1_O1_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_n1_o1_i4_, O1, O2, I1, I2, I3, I4),
+ 
+ typedef enum {
+@@ -893,6 +894,7 @@ static TCGConstraintSetIndex tcg_target_op_def(TCGOpcode, TCGType, unsigned);
+ #undef C_O2_I2
+ #undef C_O2_I3
+ #undef C_O2_I4
++#undef C_O3_I2
+ #undef C_N1_O1_I4
+ 
+ /* Put all of the constraint sets into an array, indexed by the enum. */
+@@ -920,6 +922,7 @@ typedef struct TCGConstraintSet {
+ #define C_O2_I2(O1, O2, I1, I2)         { 2, 2, { #O1, #O2, #I1, #I2 } },
+ #define C_O2_I3(O1, O2, I1, I2, I3)     { 2, 3, { #O1, #O2, #I1, #I2, #I3 } },
+ #define C_O2_I4(O1, O2, I1, I2, I3, I4) { 2, 4, { #O1, #O2, #I1, #I2, #I3, #I4 } },
++#define C_O3_I2(O1, O2, O3, I1, I2)     { 3, 2, { #O1, #O2, #O3, #I1, #I2 } },
+ #define C_N1_O1_I4(O1, O2, I1, I2, I3, I4) { 2, 4, { "&" #O1, #O2, #I1, #I2, #I3, #I4 } },
+ 
+ static const TCGConstraintSet constraint_sets[] = {
+@@ -941,6 +944,7 @@ static const TCGConstraintSet constraint_sets[] = {
+ #undef C_O2_I2
+ #undef C_O2_I3
+ #undef C_O2_I4
++#undef C_O3_I2
+ #undef C_N1_O1_I4
+ 
+ /* Expand the enumerator to be returned from tcg_target_op_def(). */
+@@ -963,6 +967,7 @@ static const TCGConstraintSet constraint_sets[] = {
+ #define C_O2_I2(O1, O2, I1, I2)         C_PFX4(c_o2_i2_, O1, O2, I1, I2)
+ #define C_O2_I3(O1, O2, I1, I2, I3)     C_PFX5(c_o2_i3_, O1, O2, I1, I2, I3)
+ #define C_O2_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_o2_i4_, O1, O2, I1, I2, I3, I4)
++#define C_O3_I2(O1, O2, O3, I1, I2)     C_PFX5(c_o3_i2_, O1, O2, O3, I1, I2)
+ #define C_N1_O1_I4(O1, O2, I1, I2, I3, I4) C_PFX6(c_n1_o1_i4_, O1, O2, I1, I2, I3, I4)
+ 
+ #include "tcg-target.c.inc"
+@@ -2223,6 +2228,13 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
+         return TCG_TARGET_HAS_add2_i32;
+     case INDEX_op_sub2_i32:
+         return TCG_TARGET_HAS_sub2_i32;
++    case INDEX_op_add_cv_i32:
++    case INDEX_op_sub_cv_i32:
++    case INDEX_op_bit_i32:
++    case INDEX_op_add_cvm_i32:
++    case INDEX_op_sub_cvm_i32:
++    case INDEX_op_bitm_i32:
++        return TCG_TARGET_HAS_flags_i32;
+     case INDEX_op_mulu2_i32:
+         return TCG_TARGET_HAS_mulu2_i32;
+     case INDEX_op_muls2_i32:
+@@ -3485,6 +3497,44 @@ TCGOp *tcg_op_insert_after(TCGContext *s, TCGOp *old_op,
+     return new_op;
+ }
+ 
++bool tcg_unchanged_since(const TCGOp *since, const TCGTemp *const *temps,
++                         int n)
++{
++    TCGOp *op;
++
++    QTAILQ_FOREACH_REVERSE(op, &tcg_ctx->ops, link) {
++        int nb_oargs;
++
++        if (op == since) {
++            return true;
++        }
++        switch (op->opc) {
++        case INDEX_op_set_label:
++        case INDEX_op_plugin_cb:
++        case INDEX_op_plugin_mem_cb:
++            return false;
++        case INDEX_op_call:
++            if (!(tcg_call_flags(op) & (TCG_CALL_NO_WRITE_GLOBALS |
++                                        TCG_CALL_NO_READ_GLOBALS))) {
++                return false;
++            }
++            nb_oargs = TCGOP_CALLO(op);
++            break;
++        default:
++            nb_oargs = tcg_op_defs[op->opc].nb_oargs;
++            break;
++        }
++        for (int i = 0; i < nb_oargs; i++) {
++            for (int j = 0; j < n; j++) {
++                if (arg_temp(op->args[i]) == temps[j]) {
++                    return false;
++                }
++            }
++        }
++    }
++    return false;
++}
++
+ static void move_label_uses(TCGLabel *to, TCGLabel *from)
+ {
+     TCGLabelUse *u;
+@@ -3821,6 +3871,38 @@ liveness_pass_0(TCGContext *s)
+     }
+ }
+ 
++/*
++ * True if nothing reads this output of an op, except perhaps from env, and
++ * the op does not read the older value: inputs start at argument FIRST.
++ */
++static bool la_flag_only_in_env(const TCGOp *op, const TCGTemp *ts,
++                                int first, int nb_iargs)
++{
++    for (int i = first; i < first + nb_iargs; i++) {
++        if (arg_temp(op->args[i]) == ts) {
++            return false;
++        }
++    }
++    return ts->state == TS_DEAD
++           || (ts->state == (TS_DEAD | TS_MEM)
++               && ts->kind == TEMP_GLOBAL && !ts->indirect_reg);
++}
++
++/*
++ * OP is about to store this flag itself. Forget the older value, which may
++ * be in a register, and return the offset for the new one: 0 if unused.
++ */
++static TCGArg la_flag_to_env(TCGContext *s, TCGOp *op, TCGTemp *ts)
++{
++    TCGArg ofs = ts->state & TS_MEM ? ts->mem_offset : 0;
++    TCGOp *discard = tcg_op_insert_before(s, op, INDEX_op_discard, 1);
++
++    discard->args[0] = temp_arg(ts);
++    ts->state = TS_DEAD;
++    la_reset_pref(ts);
++    return ofs;
++}
++
+ /* Liveness analysis : update the opc_arg_life array to tell if a
+    given input arguments is dead. Instructions updating dead
+    temporaries are removed. */
+@@ -4050,6 +4132,62 @@ liveness_pass_1(TCGContext *s)
+             nb_oargs = 1;
+             goto do_not_remove;
+ 
++        case INDEX_op_add_cv_i32:
++            opc_new = INDEX_op_add_i32;
++            opc_new2 = INDEX_op_add_cvm_i32;
++            goto do_addsub_cv;
++        case INDEX_op_sub_cv_i32:
++            opc_new = INDEX_op_sub_i32;
++            opc_new2 = INDEX_op_sub_cvm_i32;
++        do_addsub_cv:
++            nb_iargs = 2;
++            nb_oargs = 3;
++            {
++                TCGTemp *cts = arg_temp(op->args[1]);
++                TCGTemp *vts = arg_temp(op->args[2]);
++
++                if (cts->state == TS_DEAD && vts->state == TS_DEAD) {
++                    if (arg_temp(op->args[0])->state == TS_DEAD) {
++                        goto do_remove;
++                    }
++                    /* The flags are not used: a plain add or sub is enough. */
++                    op->opc = opc = opc_new;
++                    op->args[1] = op->args[3];
++                    op->args[2] = op->args[4];
++                    nb_oargs = 1;
++                } else if (la_flag_only_in_env(op, cts, 3, 2)
++                           && la_flag_only_in_env(op, vts, 3, 2)) {
++                    TCGArg c_ofs = la_flag_to_env(s, op, cts);
++                    TCGArg v_ofs = la_flag_to_env(s, op, vts);
++
++                    op->opc = opc = opc_new2;
++                    op->args[1] = op->args[3];
++                    op->args[2] = op->args[4];
++                    op->args[3] = c_ofs;
++                    op->args[4] = v_ofs;
++                    nb_oargs = 1;
++                }
++            }
++            goto do_not_remove;
++
++        case INDEX_op_bit_i32:
++            nb_iargs = 1;
++            nb_oargs = 1;
++            ts = arg_temp(op->args[0]);
++            if (ts->state == TS_DEAD) {
++                goto do_remove;
++            }
++            if (la_flag_only_in_env(op, ts, 1, 1)) {
++                TCGArg ofs = la_flag_to_env(s, op, ts);
++
++                op->opc = opc = INDEX_op_bitm_i32;
++                op->args[0] = op->args[1];
++                op->args[1] = op->args[2];
++                op->args[2] = ofs;
++                nb_oargs = 0;
++            }
++            goto do_not_remove;
++
+         default:
+             /* XXX: optimize by hardcoding common cases (e.g. triadic ops) */
+             nb_iargs = def->nb_iargs;

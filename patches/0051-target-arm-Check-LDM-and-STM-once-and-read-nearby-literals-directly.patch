@@ -1,0 +1,476 @@
+target/arm: check LDM and STM once and read nearby literals directly
+
+LDM, STM, PUSH and POP become one guest access for each register, and
+every one of them looks up the TLB entry of the page again. Literals,
+which are loads relative to the PC, look it up as well, although they
+are usually on the page that the code itself runs from.
+
+Make a block transfer a single guest access. Its MemOp has the list of
+registers, and the generated code moves the words between guest memory
+and the registers in env. One check covers all words, because it also
+tests the page of the last one. If the block crosses a page, or if this
+check fails for another reason, the slow path transfers one word after
+the other. When a word faults, the ones before it have then been
+transferred, just as with separate accesses. A load leaves its results
+in env, so the translator discards what it knew about those registers. A
+loaded PC is the result of the access.
+
+This is used for at least two registers and little-endian data. The old
+code remains for the forms that access the user bank, for exception
+returns, for loads that include the base register and for stores that
+include the PC.
+
+Read a literal of one, two or four bytes straight from host memory if it
+is little-endian, aligned, and in RAM on the page where its block
+starts. LDRD and VLDR are not changed. A block only runs while that page
+is mapped at its virtual address and may be executed, and in stage 1 for
+AArch32 a page that can be executed can also be read. The generated code
+reads the value every time, as the guest may change it. Stage 2 can
+forbid reads from a page that can be executed, so CPUs with EL2 do not
+use this.
+
+Such a read does not look for watchpoints. Inserting the first
+watchpoint for reads therefore flushes all translated code, for any
+guest under TCG, and all blocks that are translated after that read
+their literals through the TLB. The flush has to wait for the other
+vCPUs. A vCPU that inserts another watchpoint for reads before it is
+done asks for a flush too, so that it does not run old code afterwards.
+
+Neither change is used with icount, one-insn-per-tb, "log nochain",
+single-stepping or plugins that watch the translation, in a page with a
+breakpoint, with pages smaller than 4 KiB, or on XScale and M-profile
+CPUs. Both are only in qemu-system-arm, and need TCG_A32_EDGE.
+---
+--- a/accel/tcg/ldst_common.c.inc
++++ b/accel/tcg/ldst_common.c.inc
+@@ -8,6 +8,45 @@
+  * This work is licensed under the terms of the GNU GPL, version 2 or later.
+  * See the COPYING file in the top-level directory.
+  */
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++#include "tcg/a32-direct.h"
++
++/*
++ * The slow path of a block transfer; see MO_A32_BLOCK. The block may cross
++ * a page, or its page may need care, which any one word would also need.
++ * If a word faults, the ones before it have been transferred, as they would
++ * have been by an access for each. The base register of a load must not be
++ * in the list, since the instruction may have to be restarted.
++ */
++static uint32_t a32_load_block(CPUArchState *env, uint32_t addr,
++                               MemOpIdx oi, uintptr_t ra)
++{
++    unsigned list = a32_block_list(oi);
++    uint32_t val = 0;
++
++    oi = a32_block_word(oi);
++    for (; list; list &= list - 1, addr += 4) {
++        val = do_ld4_mmu(env_cpu(env), addr, oi, ra, MMU_DATA_LOAD);
++        if (list != 1 << 15) {
++            env->regs[ctz32(list)] = val;
++        }
++    }
++    /* This is the value of R15 if that was in the list. */
++    return val;
++}
++
++static void a32_store_block(CPUArchState *env, uint32_t addr,
++                            MemOpIdx oi, uintptr_t ra)
++{
++    unsigned list = a32_block_list(oi);
++
++    oi = a32_block_word(oi);
++    for (; list; list &= list - 1, addr += 4) {
++        do_st4_mmu(env_cpu(env), addr, env->regs[ctz32(list)], oi, ra);
++    }
++}
++#endif
++
+ /*
+  * Load helpers for tcg-ldst.h
+  */
+@@ -30,6 +69,11 @@ tcg_target_ulong helper_ldul_mmu(CPUArchState *env, uint64_t addr,
+                                  MemOpIdx oi, uintptr_t retaddr)
+ {
+     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_32);
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++    if (get_memop(oi) & MO_A32_BLOCK) {
++        return a32_load_block(env, addr, oi, retaddr);
++    }
++#endif
+     return do_ld4_mmu(env_cpu(env), addr, oi, retaddr, MMU_DATA_LOAD);
+ }
+ 
+@@ -97,6 +141,12 @@ void helper_stl_mmu(CPUArchState *env, uint64_t addr, uint32_t val,
+                     MemOpIdx oi, uintptr_t retaddr)
+ {
+     tcg_debug_assert((get_memop(oi) & MO_SIZE) == MO_32);
++#if defined(TARGET_ARM) && !defined(TARGET_AARCH64)
++    if (get_memop(oi) & MO_A32_BLOCK) {
++        a32_store_block(env, addr, oi, retaddr);
++        return;
++    }
++#endif
+     do_st4_mmu(env_cpu(env), addr, val, oi, retaddr);
+ }
+ 
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -56,6 +56,7 @@
+ #include "exec/log.h"
+ #include "system/cpu-timers.h"
+ #include "system/tcg.h"
++#include "tcg/a32-direct.h"
+ #include "qapi/error.h"
+ #include "accel/tcg/cpu-ops.h"
+ #include "tb-jmp-cache.h"
+@@ -69,6 +70,8 @@
+ 
+ TBContext tb_ctx;
+ 
++bool tcg_read_watchpoints;
++
+ /*
+  * Encode VAL as a signed leb128 sequence at P.
+  * Return P incremented past the encoded value.
+--- /dev/null
++++ b/include/tcg/a32-direct.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * AArch32 guest accesses that need fewer checks than one per word
++ */
++#ifndef TCG_A32_DIRECT_H
++#define TCG_A32_DIRECT_H
++
++#include "exec/memopidx.h"
++
++/*
++ * LDM and STM as one operation. A 32-bit guest load or store with this bit
++ * in its MemOp transfers env->regs[n] for each n set in MO_A32_LIST, at
++ * ascending addresses. One check covers the whole block.
++ *
++ * All guest registers are in env at that point, as for any guest access. A
++ * load writes to env, except for R15, which is its result: the translator
++ * must then discard the other registers, whose values it may have cached.
++ * If a later word faults, earlier ones have been transferred.
++ */
++#define MO_A32_BLOCK        0x800
++#define MO_A32_LIST_SHIFT   12
++
++static inline unsigned a32_block_list(MemOpIdx oi)
++{
++    return get_memop(oi) >> MO_A32_LIST_SHIFT;
++}
++
++/* What is left is the MemOp and MMU index of each word. */
++static inline MemOpIdx a32_block_word(MemOpIdx oi)
++{
++    return make_memop_idx(get_memop(oi) & (MO_A32_BLOCK - 1), get_mmuidx(oi));
++}
++
++/*
++ * Set for good when the first watchpoint for reads is inserted. Blocks that
++ * are translated from then on read literals through the TLB, and older ones
++ * are flushed. Use atomic accesses.
++ */
++extern bool tcg_read_watchpoints;
++
++#endif
+--- a/system/watchpoint.c
++++ b/system/watchpoint.c
+@@ -21,7 +21,33 @@
+ #include "qemu/error-report.h"
+ #include "exec/cputlb.h"
+ #include "exec/target_page.h"
++#include "exec/tb-flush.h"
+ #include "hw/core/cpu.h"
++#include "system/tcg.h"
++#include "tcg/a32-direct.h"
++
++/*
++ * Translated code may read literals without looking for watchpoints. When the
++ * first one for reads is inserted, make it look from then on. That is only
++ * certain once the flush of the existing code is done, which has to wait for
++ * the other vCPUs. One that inserts a watchpoint before then queues a flush
++ * as well, and so does not run any of the old code after that.
++ */
++static bool literals_checked;
++
++static void literals_checked_work(CPUState *cpu, run_on_cpu_data data)
++{
++    qatomic_set(&literals_checked, true);
++}
++
++static void check_literals(CPUState *cpu)
++{
++    if (!qatomic_read(&literals_checked)) {
++        qatomic_set(&tcg_read_watchpoints, true);
++        tb_flush(cpu);
++        async_safe_run_on_cpu(cpu, literals_checked_work, RUN_ON_CPU_NULL);
++    }
++}
+ 
+ /* Add a watchpoint.  */
+ int cpu_watchpoint_insert(CPUState *cpu, vaddr addr, vaddr len,
+@@ -49,6 +75,10 @@ int cpu_watchpoint_insert(CPUState *cpu, vaddr addr, vaddr len,
+         QTAILQ_INSERT_TAIL(&cpu->watchpoints, wp, entry);
+     }
+ 
++    if ((flags & BP_MEM_READ) && tcg_enabled()) {
++        check_literals(cpu);
++    }
++
+     in_page = -(addr | TARGET_PAGE_MASK);
+     if (len <= in_page) {
+         tlb_flush_page(cpu, addr);
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -29,6 +29,7 @@
+ #include "cpregs.h"
+ #include "exec/helper-proto.h"
+ #include "exec/plugin-gen.h"
++#include "tcg/a32-direct.h"
+ 
+ #define HELPER_H "helper.h"
+ #include "exec/helper-info.c.inc"
+@@ -5367,12 +5368,107 @@ static void op_addr_ri_post(DisasContext *s, arg_ldst_ri *a,
+     store_reg(s, a->rn, addr);
+ }
+ 
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++/*
++ * The host address of a literal at @ofs from Align(PC, 4), or NULL if it has
++ * to be read as other data.
++ *
++ * A block only runs while its first page is mapped at this virtual page and
++ * can be fetched at this level. In stage 1 for AArch32, a page that can be
++ * fetched can also be read. So a literal on that page can come straight from
++ * RAM. It is still read each time, as the guest may change it. A change of
++ * the mapping, or of the level, leaves the block first. Stage 2, which needs
++ * EL2, can allow fetches from a page that cannot be read.
++ */
++static const void *literal_in_ram(DisasContext *s, int ofs, MemOp mop)
++{
++    uint32_t va = s->pc_curr + jmp_diff(s, ofs - (s->pc_curr & 3));
++
++#ifndef CONFIG_USER_ONLY
++    if (arm_dc_feature(s, ARM_FEATURE_EL2)) {
++        return NULL;
++    }
++#endif
++    if (!use_a32_exits(s) || s->be_data != MO_LE || s->sctlr_b ||
++        qatomic_read(&tcg_read_watchpoints) ||
++        tb_page_addr0(s->base.tb) == -1 || !s->base.host_addr[0] ||
++        ((va ^ s->base.pc_first) & TARGET_PAGE_MASK) ||
++        (va & (memop_size(mop) - 1))) {
++        return NULL;
++    }
++    return s->base.host_addr[0] + (int32_t)(va - (uint32_t)s->base.pc_first);
++}
++
++static void gen_load_literal(TCGv_i32 val, const void *host, MemOp mop)
++{
++    TCGv_ptr ptr = tcg_constant_ptr(host);
++
++    switch (mop & MO_SSIZE) {
++    case MO_UB:
++        tcg_gen_ld8u_i32(val, ptr, 0);
++        break;
++    case MO_SB:
++        tcg_gen_ld8s_i32(val, ptr, 0);
++        break;
++    case MO_UW:
++        tcg_gen_ld16u_i32(val, ptr, 0);
++        break;
++    case MO_SW:
++        tcg_gen_ld16s_i32(val, ptr, 0);
++        break;
++    case MO_UL:
++        tcg_gen_ld_i32(val, ptr, 0);
++        break;
++    default:
++        g_assert_not_reached();
++    }
++}
++
++/* Whether LDM or STM of these registers can be one MO_A32_BLOCK. */
++static bool use_block_op(DisasContext *s, int list)
++{
++    return ctpop16(list) > 1 && use_a32_exits(s) && s->be_data == MO_LE &&
++        !s->sctlr_b;
++}
++
++static MemOp block_memop(int list)
++{
++    return MO_UL | MO_ALIGN | MO_A32_BLOCK | list << MO_A32_LIST_SHIFT;
++}
++
++/* @addr is the lowest address of the block. */
++static void gen_block_writeback(DisasContext *s, arg_ldst_block *a,
++                                TCGv_i32 addr, int n)
++{
++    if (a->w) {
++        if (a->i || !a->b) {
++            addr = tcg_temp_new_i32();
++            tcg_gen_addi_i32(addr, cpu_R[a->rn], a->i ? n * 4 : -n * 4);
++        }
++        store_reg(s, a->rn, addr);
++    }
++}
++#endif
++
+ static bool op_load_ri(DisasContext *s, arg_ldst_ri *a,
+                        MemOp mop, int mem_idx)
+ {
+     ISSInfo issinfo = make_issinfo(s, a->rt, a->p, a->w);
+     TCGv_i32 addr, tmp;
+ 
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    if (a->rn == 15 && a->p && !a->w && mem_idx == get_mem_index(s)) {
++        const void *host = literal_in_ram(s, a->u ? a->imm : -a->imm, mop);
++
++        if (host) {
++            tmp = tcg_temp_new_i32();
++            gen_load_literal(tmp, host, mop);
++            store_reg_from_load(s, a->rt, tmp);
++            return true;
++        }
++    }
++#endif
++
+     addr = op_addr_ri_pre(s, a);
+ 
+     tmp = tcg_temp_new_i32();
+@@ -6583,6 +6679,17 @@ static bool op_stm(DisasContext *s, arg_ldst_block *a)
+     addr = op_addr_block_pre(s, a, n);
+     mem_idx = get_mem_index(s);
+ 
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    if (!user && !(list & (1 << 15)) && use_block_op(s, list)) {
++        /* The data come from env: there is no value to pass. */
++        tcg_gen_qemu_st_i32(addr, gen_aa32_addr(s, addr, MO_UL), mem_idx,
++                            block_memop(list));
++        gen_block_writeback(s, a, addr, n);
++        clear_eci_state(s);
++        return true;
++    }
++#endif
++
+     for (i = j = 0; i < 16; i++) {
+         if (!(list & (1 << i))) {
+             continue;
+@@ -6667,6 +6774,28 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
+ 
+     addr = op_addr_block_pre(s, a, n);
+     mem_idx = get_mem_index(s);
++
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    if (!user && !exc_return && !(list & (1 << a->rn)) &&
++        use_block_op(s, list)) {
++        tmp = tcg_temp_new_i32();
++        tcg_gen_qemu_ld_i32(tmp, gen_aa32_addr(s, addr, MO_UL), mem_idx,
++                            block_memop(list));
++        for (i = 0; i < 15; i++) {
++            if (list & (1 << i)) {
++                /* The new value is in env. */
++                tcg_gen_discard_i32(cpu_R[i]);
++            }
++        }
++        gen_block_writeback(s, a, addr, n);
++        if (list & (1 << 15)) {
++            store_reg_from_load(s, 15, tmp);
++        }
++        clear_eci_state(s);
++        return true;
++    }
++#endif
++
+     loaded_base = false;
+     loaded_var = NULL;
+ 
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -2194,6 +2194,12 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+         intptr_t disp = 0;
+         int tlb_mask;
+ 
++#ifdef TCG_A32_EDGE
++        if (opc & MO_A32_BLOCK) {
++            /* The words are aligned: test the page of the last one. */
++            s_mask = 4 * ctpop32(a32_block_list(oi)) - 1;
++        }
++#endif
+         ldst = new_ldst_label(s);
+         ldst->is_ld = is_ld;
+         ldst->oi = oi;
+@@ -2453,6 +2459,35 @@ static void tcg_out_qemu_ld_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
+     }
+ }
+ 
++#ifdef TCG_A32_EDGE
++/*
++ * Transfer a block of registers; see MO_A32_BLOCK. The addend is in L0, and
++ * L1 is free. Neither can be @h.base. R15 is loaded last, so @pc may be any.
++ */
++static void tcg_out_a32_block(TCGContext *s, bool is_ld, TCGReg pc,
++                              HostAddress h, MemOpIdx oi)
++{
++    const int regs = s->a32.pc - 15 * 4;
++    unsigned list = a32_block_list(oi);
++
++    tcg_debug_assert(tcg_use_softmmu && h.index == TCG_REG_L0);
++    tgen_arithr(s, ARITH_ADD + P_REXW, TCG_REG_L0, h.base);
++    for (int ofs = 0; list; ofs += 4, list &= list - 1) {
++        int r = ctz32(list);
++
++        if (!is_ld) {
++            tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_L1, TCG_AREG0, regs + r * 4);
++            tcg_out_st(s, TCG_TYPE_I32, TCG_REG_L1, TCG_REG_L0, ofs);
++        } else if (r != 15) {
++            tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_L1, TCG_REG_L0, ofs);
++            tcg_out_st(s, TCG_TYPE_I32, TCG_REG_L1, TCG_AREG0, regs + r * 4);
++        } else {
++            tcg_out_ld(s, TCG_TYPE_I32, pc, TCG_REG_L0, ofs);
++        }
++    }
++}
++#endif
++
+ static void tcg_out_qemu_ld(TCGContext *s, TCGReg datalo, TCGReg datahi,
+                             TCGReg addr, MemOpIdx oi, TCGType data_type)
+ {
+@@ -2460,6 +2495,11 @@ static void tcg_out_qemu_ld(TCGContext *s, TCGReg datalo, TCGReg datahi,
+     HostAddress h;
+ 
+     ldst = prepare_host_addr(s, &h, addr, oi, true, datalo, datahi);
++#ifdef TCG_A32_EDGE
++    if (get_memop(oi) & MO_A32_BLOCK) {
++        tcg_out_a32_block(s, true, datalo, h, oi);
++    } else
++#endif
+     tcg_out_qemu_ld_direct(s, datalo, datahi, h, data_type, get_memop(oi));
+ 
+     if (ldst) {
+@@ -2587,6 +2627,11 @@ static void tcg_out_qemu_st(TCGContext *s, TCGReg datalo, TCGReg datahi,
+     HostAddress h;
+ 
+     ldst = prepare_host_addr(s, &h, addr, oi, false, datalo, datahi);
++#ifdef TCG_A32_EDGE
++    if (get_memop(oi) & MO_A32_BLOCK) {
++        tcg_out_a32_block(s, false, datalo, h, oi);
++    } else
++#endif
+     tcg_out_qemu_st_direct(s, datalo, datahi, h, get_memop(oi));
+ 
+     if (ldst) {
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -38,6 +38,7 @@
+ #include "exec/tlb-common.h"
+ #include "tcg/startup.h"
+ #include "tcg/tcg-op-common.h"
++#include "tcg/a32-direct.h"
+ 
+ #if UINTPTR_MAX == UINT32_MAX
+ # define ELF_CLASS  ELFCLASS32

@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus twenty-six patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus thirty-one patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the build it
 pins, checks it against a SHA256 pinned in ogvm and
 installs it at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. ogvm runs every VM
@@ -53,6 +53,11 @@ name. Keep the previous build for instances that require that board.
 | 0046 | Take most ARM exceptions, such as system calls and page faults, without the BQL. |
 | 0047 | Check the dirty bits of a page in one RCU section when the TLB is filled. |
 | 0048 | Skip empty MMU indexes when a page is flushed. |
+| 0049 | Keep the TLB entries for the kernel's global mappings when an ARM guest changes its ASID, as Linux does when it switches to the address space of another process. |
+| 0050 | Put each vCPU's TLB table for user accesses at a fixed distance from its CPU state, so that the check of such an access can do without two loads. |
+| 0051 | Check the TLB once for an ARM `LDM` or `STM`, and read integer literals on the page of the code straight from memory. |
+| 0052 | Reach the ARM flags and the TLB tables with shorter host instructions, and add a constant to the PC with a single one. |
+| 0053 | Take the carry and the overflow of ARM additions and subtractions from the host's flags, and test most conditions after a `CMP` or `SUBS` directly on its two operands. |
 
 ### ARM translation tradeoffs
 
@@ -78,7 +83,23 @@ name. Keep the previous build for instances that require that board.
   256 MiB apart collide but still need matching tags. Flushes can walk
   the log instead of scanning the whole table. Log overflow evicts entries
   without forgetting large mappings. If allocation or the huge-page advice
-  fails, QEMU warns and uses its dynamic TLB.
+  fails, QEMU warns and uses its dynamic TLB. On `virt-8.2` with exactly
+  two Cortex-A15 vCPUs and no room for more, 0050 allocates the table right
+  in front of the CPU state, so that translated code finds it without
+  loading its address. All vCPUs share the translated code, so this is used
+  for the whole machine or not at all.
+- **Process switches.** With short descriptors, Linux changes the ASID when
+  it switches to the address space of another process, and upstream QEMU
+  then empties the whole TLB. On a CPU without EL2 and EL3, 0049 keeps the
+  global entries of PL1, which include nearly all mappings of the kernel.
+  Each vCPU needs 4 KiB for a log of the PL1 entries that are for one ASID
+  only. If the log has overflowed by the next change or invalidation of the
+  ASID, after 1,024 entries, or if the table should grow, all entries of PL1
+  are dropped as before.
+- **Watchpoints.** With 0051, integer literals on the page of the code are
+  read without the TLB, where watchpoints are found. The first watchpoint for
+  reads therefore discards all translated code, and later code reads its
+  literals through the TLB.
 - **Large pages.** The common soft-MMU code, including x86 TCG, tracks
   the span from the first to the last large page instead of rounding out
   to a power of two. An invalidation inside that span can still flush
@@ -139,6 +160,10 @@ name. Keep the previous build for instances that require that board.
   `one-insn-per-tb`, nor in a page with a breakpoint. 0047 and 0048 are in
   code that `qemu-system-x86_64` shares, so it uses them too, but only under
   TCG.
+- **Code shared with x86.** `qemu-system-x86_64` also shares parts of 0049
+  (the count of used TLB entries), 0051 (the flush for a watchpoint) and
+  0052 (the order of the TLB descriptors, and additions to a value in the
+  CPU state). It uses them only under TCG.
 - **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037
   and 0038 fix, and the fixes are compiled only into `qemu-system-arm`.
   `qemu-system-x86_64` still has those that 0031, 0037 and 0038 fix, but
@@ -149,7 +174,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-3420bf6797f1`. The archive's full SHA256 is in
+`10.0.16-24e9e133f168`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -220,10 +245,13 @@ packages:
   conditional system register accesses leave behind, and a misaligned ARM
   address in two mappings of the same page. It also checks that a pending
   interrupt is taken as soon as the guest unmasks it, that the GIC does not
-  miss one from the UART, and that `MSR CPSR_c` changes the mode. A fourth
-  run, with `virtualization=on`, starts in Hyp mode and has a single stage.
-  It checks that overwritten code is noticed there, although the same
-  address leads to another page in supervisor mode.
+  miss one from the UART, and that `MSR CPSR_c` changes the mode. Other
+  cases cover pages that are mapped for one ASID, block transfers across two
+  pages and with a fault halfway, literals that change, and the flags of
+  additions and subtractions. A fourth run, with `virtualization=on`, starts
+  in Hyp mode and has a single stage. It checks that overwritten code is
+  noticed there, although the same address leads to another page in
+  supervisor mode.
 
 The archive ships what ogvm runs:
 

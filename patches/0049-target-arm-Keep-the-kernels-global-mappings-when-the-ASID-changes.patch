@@ -1,0 +1,404 @@
+target/arm: keep the kernel's global mappings when the ASID changes
+
+With short descriptors, a write that changes CONTEXTIDR empties the
+whole TLB, and so does every TLBIASID. A Linux guest changes the
+register when it switches to the address space of another process.
+Nearly all mappings of the kernel itself are global, which means that
+they hold for every ASID. The kernel needs them again right after the
+switch, so QEMU walks the page tables for them once more.
+
+Keep the global entries of the MMU index E10_1 (PL1) in both cases, and
+the fetch records of that level. All other entries for virtual addresses
+are dropped as before. Those for physical addresses, which the page
+table walks use, do not depend on the ASID and stay as well. The TLB
+therefore still never holds an entry for an ASID other than the current
+one. This is why a TLBIASID for a different ASID now has nothing to do.
+A write to CONTEXTIDR that leaves the ASID alone no longer drops
+anything either.
+
+The page table walk notes in a TLB entry whether its mapping is for one
+ASID only. Each vCPU logs the page of every such entry that it adds for
+PL1, so that they can be found without a scan of the table. The log has
+room for 1,024 entries and takes 4 KiB. If it has overflowed by the next
+change of the ASID or TLBIASID for the current one, or if the table
+should grow by then, the whole index is flushed. For the global entries
+that is only an eviction, so the extent of large mappings is remembered.
+When PL1 runs code from a page that is mapped for one ASID, that page
+gets no fetch record.
+
+The number of used entries decides when a TLB table grows or shrinks. It
+was not exact: filling a page again counted it twice, and dropping an
+entry of the victim TLB subtracted one that was no longer counted. That
+mattered little as long as each change of the ASID started over. The
+table of PL1 can now live much longer, so count the entries in the main
+table. The count can still be too high if an IOMMU between the CPU and
+memory takes all permissions away from a page. The table is then larger
+than it has to be, or is flushed without need, but no translation is
+wrong. This part is in common code and applies to all targets.
+
+The page table walk makes its note in every Arm system emulator. Keeping
+the global entries needs ARM_TCG_PL0_TLB, which is defined in builds of
+qemu-system-arm for 64-bit x86 Linux hosts without plugins, the TCG
+interpreter or --enable-debug-tcg. Other builds still flush everything.
+So does a CPU with EL2 or EL3, because its other security states and
+stage 2 have ASIDs or page tables of their own. Nothing changes with
+long descriptors.
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -947,6 +947,12 @@ static uint32_t a32_fetch_key(CPUArchState *env, unsigned mmu_idx, uint32_t pc)
+         if (unlikely(phys_pc >= (A32_LINK_UNBOUND & TARGET_PAGE_MASK))) {
+             return 0;
+         }
++#ifdef ARM_TCG_PL0_TLB
++        /* See arm_tlb_drop_asid(). */
++        if (level == 1 && unlikely(arm_tlb_pl1_per_asid(cpu, pc))) {
++            return 0;
++        }
++#endif
+         fetch_map_set(cpu, level, pc, phys_pc);
+         record = cpu->fetch_map->page[level][pc >> 12];
+     }
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -413,6 +413,9 @@ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
+         desc->large_page_last = 0;
+         return;
+     }
++    if (mmu_idx == 2) {
++        env_archcpu(cpu_env(cpu))->pl1_asid_pages.n = 0;
++    }
+ #endif
+     tlb_mmu_resize_locked(desc, fast, now);
+     tlb_mmu_flush_locked(desc, fast);
+@@ -661,10 +664,9 @@ static void tlb_flush_vtlb_page_mask_locked(CPUState *cpu, int mmu_idx,
+     int k;
+ 
+     assert_cpu_is_self(cpu);
++    /* n_used_entries is about the size of the main table: do not count these. */
+     for (k = 0; k < CPU_VTLB_SIZE; k++) {
+-        if (tlb_flush_entry_mask_locked(&d->vtable[k], page, mask)) {
+-            tlb_n_used_entries_dec(cpu, mmu_idx);
+-        }
++        tlb_flush_entry_mask_locked(&d->vtable[k], page, mask);
+     }
+ }
+ 
+@@ -852,6 +854,116 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
+     tlb_flush_page_by_mmuidx_all_cpus_synced(src, addr, ALL_MMUIDX_BITS);
+ }
+ 
++#ifdef ARM_TCG_PL0_TLB
++/* The indexes for AArch32 virtual addresses, but not the one of PL1. */
++#define A32_VA_BUT_PL1  (((1 << (ARMMMUIdx_Stage2_S & \
++                                 ARM_MMU_IDX_COREIDX_MASK)) - 1) & ~(1 << 2))
++#define PL1_GROW_MAX    (1u << 14)
++
++/* PL1 is about to fill an entry that is for the current ASID alone. */
++static void pl1_note_asid_page_locked(CPUState *cpu, vaddr page)
++{
++    ARMPL1ASIDPages *list = &env_archcpu(cpu_env(cpu))->pl1_asid_pages;
++
++    if (list->n < ARM_PL1_ASID_PAGES) {
++        list->page[list->n] = page;
++    }
++    list->n += list->n <= ARM_PL1_ASID_PAGES;
++}
++
++/* Drop the entries of PL1 that are for the current ASID alone. */
++static void pl1_drop_asid_locked(CPUState *cpu, int64_t now)
++{
++    ARMPL1ASIDPages *list = &env_archcpu(cpu_env(cpu))->pl1_asid_pages;
++    CPUTLBDesc *desc = &cpu->neg.tlb.d[2];
++    size_t size = tlb_n_entries(&cpu->neg.tlb.f[2]);
++    uint32_t n = list->n;
++
++    list->n = 0;
++    if (n > ARM_PL1_ASID_PAGES ||
++        (desc->n_used_entries * 100 / size > 70 && size < PL1_GROW_MAX)) {
++        /*
++         * There is too much to look for, or the table should grow, which
++         * takes a flush: see tlb_mmu_resize_locked(). For global mappings
++         * this is only an eviction: their fetch records stay, so remember
++         * how far the large ones extend.
++         */
++        vaddr first = desc->large_page_first;
++        vaddr last = desc->large_page_last;
++
++        tlb_flush_one_mmuidx_locked(cpu, 2, now);
++        desc->large_page_first = first;
++        desc->large_page_last = last;
++        return;
++    }
++    if (!n) {
++        return;
++    }
++    for (uint32_t i = 0; i < n; i++) {
++        CPUTLBEntry *te = tlb_entry(cpu, 2, list->page[i]);
++        uintptr_t index = tlb_index(cpu, 2, list->page[i]);
++
++        /* The page itself may be gone, or have become global since. */
++        if (!tlb_entry_is_empty(te) &&
++            desc->fulltlb[index].extra.arm.per_asid) {
++            memset(te, -1, sizeof(*te));
++            tlb_n_used_entries_dec(cpu, 2);
++        }
++    }
++    for (int k = 0; k < CPU_VTLB_SIZE; k++) {
++        CPUTLBEntry *te = &desc->vtable[k];
++
++        if (!tlb_entry_is_empty(te) && desc->vfulltlb[k].extra.arm.per_asid) {
++            memset(te, -1, sizeof(*te));
++        }
++    }
++}
++
++/*
++ * CONTEXTIDR is about to select another ASID, or the guest invalidates the
++ * current one. With short descriptors both leave global mappings alone. That
++ * is nearly all the kernel has, and it would need them again at once.
++ *
++ * So keep the global entries of PL1, and its fetch records, which are only
++ * made for global pages. Everything else is dropped as before, which means
++ * that the TLB never holds an entry for any other ASID.
++ */
++void arm_tlb_drop_asid(CPUState *cpu)
++{
++    CPUARMState *env = cpu_env(cpu);
++    int64_t now;
++    uint16_t work;
++
++    assert_cpu_is_self(cpu);
++
++    /* Other security states and stage 2 have ASIDs or tables of their own. */
++    if (arm_feature(env, ARM_FEATURE_EL2) ||
++        arm_feature(env, ARM_FEATURE_EL3)) {
++        tlb_flush(cpu);
++        return;
++    }
++
++    now = get_clock_realtime();
++    qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    pl1_drop_asid_locked(cpu, now);
++    work = cpu->neg.tlb.c.dirty & A32_VA_BUT_PL1;
++    cpu->neg.tlb.c.dirty &= ~work;
++    for (; work != 0; work &= work - 1) {
++        tlb_flush_one_mmuidx_locked(cpu, ctz32(work), now);
++    }
++    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++
++    tcg_flush_jmp_cache(cpu);
++    fetch_map_flush(cpu, 1 << 0);
++}
++
++/* PL1 has just fetched from the page of @pc. Is that mapped for one ASID? */
++bool arm_tlb_pl1_per_asid(CPUState *cpu, vaddr pc)
++{
++    return cpu->neg.tlb.d[2].fulltlb[tlb_index(cpu, 2, pc)].extra.arm.per_asid;
++}
++#endif
++
+ /*
+  * Return true if a page in [addr, addr + len - 1], compared only in the
+  * bits of @mask, may lie within the large page region of @d.  This is
+@@ -1307,7 +1419,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+     hwaddr iotlb, xlat, sz, paddr_page;
+     vaddr addr_page;
+     int asidx, wp_flags, prot;
+-    bool is_ram, is_romd;
++    bool is_ram, is_romd, was_empty;
+ 
+     assert_cpu_is_self(cpu);
+ 
+@@ -1411,14 +1523,14 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+      * Only evict the old entry to the victim tlb if it's for a
+      * different page; otherwise just overwrite the stale data.
+      */
+-    if (!tlb_hit_page_anyprot(te, addr_page) && !tlb_entry_is_empty(te)) {
++    was_empty = tlb_entry_is_empty(te);
++    if (!was_empty && !tlb_hit_page_anyprot(te, addr_page)) {
+         unsigned vidx = desc->vindex++ % CPU_VTLB_SIZE;
+         CPUTLBEntry *tv = &desc->vtable[vidx];
+ 
+         /* Evict the old entry into the victim tlb.  */
+         copy_tlb_helper_locked(tv, te);
+         desc->vfulltlb[vidx] = desc->fulltlb[index];
+-        tlb_n_used_entries_dec(cpu, mmu_idx);
+     }
+ 
+ #ifdef ARM_TCG_PL0_TLB
+@@ -1426,6 +1538,8 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+ 
+     if (log) {
+         pl0_record_locked(cpu, log, index, true);
++    } else if (mmu_idx == 2 && full->extra.arm.per_asid) {
++        pl1_note_asid_page_locked(cpu, addr_page);
+     }
+ #endif
+     /* refill the tlb */
+@@ -1470,7 +1584,9 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+                     MMU_DATA_STORE, prot & PAGE_WRITE);
+ 
+     copy_tlb_helper_locked(te, &tn);
+-    tlb_n_used_entries_inc(cpu, mmu_idx);
++    if (was_empty) {
++        tlb_n_used_entries_inc(cpu, mmu_idx);
++    }
+     qemu_spin_unlock(&tlb->c.lock);
+ }
+ 
+@@ -1617,6 +1733,9 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
+                 return false;
+             }
+ #endif
++            if (tlb_entry_is_empty(tlb)) {
++                tlb_n_used_entries_inc(cpu, mmu_idx);
++            }
+             copy_tlb_helper_locked(&tmptlb, tlb);
+             copy_tlb_helper_locked(tlb, vtlb);
+             copy_tlb_helper_locked(vtlb, &tmptlb);
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -256,11 +256,14 @@ struct CPUTLBEntryFull {
+          * Otherwise, pte_attrs is the same as the MAIR_EL1 8-bit format.
+          * For shareability and guarded, as in the SH and GP fields respectively
+          * of the VMSAv8-64 PTEs.
++         * per_asid is set if a short-descriptor mapping is not global: it is
++         * for the ASID in CONTEXTIDR alone.
+          */
+         struct {
+             uint8_t pte_attrs;
+             uint8_t shareability;
+             bool guarded;
++            bool per_asid;
+         } arm;
+     } extra;
+ };
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -867,6 +867,19 @@ typedef struct ARMPL0TLB {
+     unsigned long *fill_map;
+     uint32_t fill_n;
+ } ARMPL0TLB;
++
++/*
++ * The pages that PL1 has mapped for the current ASID alone. If @n exceeds
++ * the array, the list is incomplete. Also protected by tlb.c.lock.
++ */
++#define ARM_PL1_ASID_PAGES 1024
++typedef struct ARMPL1ASIDPages {
++    uint32_t n;
++    uint32_t page[ARM_PL1_ASID_PAGES];
++} ARMPL1ASIDPages;
++
++void arm_tlb_drop_asid(CPUState *cpu);
++bool arm_tlb_pl1_per_asid(CPUState *cpu, vaddr pc);
+ #endif
+ 
+ /**
+@@ -1155,6 +1168,7 @@ struct ArchCPU {
+ 
+ #ifdef ARM_TCG_PL0_TLB
+     ARMPL0TLB pl0_tlb;
++    ARMPL1ASIDPages pl1_asid_pages;
+ #endif
+ };
+ 
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -400,7 +400,13 @@ static void contextidr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+          * format) this register includes the ASID, so do a TLB flush.
+          * For PMSA it is purely a process ID and no action is needed.
+          */
++#ifdef ARM_TCG_PL0_TLB
++        if ((raw_read(env, ri) ^ value) & 0xff) {
++            arm_tlb_drop_asid(CPU(cpu));
++        }
++#else
+         tlb_flush(CPU(cpu));
++#endif
+     }
+     raw_write(env, ri, value);
+ }
+--- a/target/arm/ptw.c
++++ b/target/arm/ptw.c
+@@ -1177,6 +1177,7 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
+         ap = ((desc >> 10) & 3) | ((desc >> 13) & 4);
+         xn = desc & (1 << 4);
+         pxn = desc & 1;
++        result->f.extra.arm.per_asid = desc & (1 << 17);
+         ns = extract32(desc, 19, 1);
+     } else {
+         if (cpu_isar_feature(aa32_pxn, cpu)) {
+@@ -1193,6 +1194,7 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
+             goto do_fault;
+         }
+         ap = ((desc >> 4) & 3) | ((desc >> 7) & 4);
++        result->f.extra.arm.per_asid = desc & (1 << 11);
+         switch (desc & 3) {
+         case 0: /* Page translation fault.  */
+             fi->type = ARMFault_Translation;
+--- a/target/arm/tcg/tlb-insns.c
++++ b/target/arm/tcg/tlb-insns.c
+@@ -47,6 +47,40 @@ static CPAccessResult access_ttlbos(CPUARMState *env, const ARMCPRegInfo *ri,
+ }
+ #endif
+ 
++/*
++ * Invalidate by ASID on one CPU. With short descriptors the TLB only ever
++ * holds mappings for the ASID in CONTEXTIDR, and global ones, which must stay.
++ */
++static void tlbiasid_work(CPUState *cs, run_on_cpu_data data)
++{
++#ifdef ARM_TCG_PL0_TLB
++    CPUARMState *env = cpu_env(cs);
++
++    if (!extended_addresses_enabled(env) &&
++        !arm_feature(env, ARM_FEATURE_EL2) &&
++        !arm_feature(env, ARM_FEATURE_EL3)) {
++        if (data.host_int == (env->cp15.contextidr_ns & 0xff)) {
++            arm_tlb_drop_asid(cs);
++        }
++        return;
++    }
++#endif
++    tlb_flush(cs);
++}
++
++static void tlbiasid_all_cpus_synced(CPUState *src, uint64_t value)
++{
++    const run_on_cpu_data data = RUN_ON_CPU_HOST_INT(value & 0xff);
++    CPUState *cs;
++
++    CPU_FOREACH(cs) {
++        if (cs != src) {
++            async_run_on_cpu(cs, tlbiasid_work, data);
++        }
++    }
++    async_safe_run_on_cpu(src, tlbiasid_work, data);
++}
++
+ /* IS variants of TLB operations must affect all cores */
+ static void tlbiall_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                              uint64_t value)
+@@ -61,7 +95,7 @@ static void tlbiasid_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+ {
+     CPUState *cs = env_cpu(env);
+ 
+-    tlb_flush_all_cpus_synced(cs);
++    tlbiasid_all_cpus_synced(cs, value);
+ }
+ 
+ static void tlbimva_is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+@@ -124,9 +158,9 @@ static void tlbiasid_write(CPUARMState *env, const ARMCPRegInfo *ri,
+     CPUState *cs = env_cpu(env);
+ 
+     if (tlb_force_broadcast(env)) {
+-        tlb_flush_all_cpus_synced(cs);
++        tlbiasid_all_cpus_synced(cs, value);
+     } else {
+-        tlb_flush(cs);
++        tlbiasid_work(cs, RUN_ON_CPU_HOST_INT(value & 0xff));
+     }
+ }
+ 
