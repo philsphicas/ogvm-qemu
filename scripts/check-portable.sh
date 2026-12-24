@@ -3,8 +3,8 @@
 # packages:
 #   scripts/check-portable.sh OUTDIR [IMAGE...]
 # Each image (default: Ubuntu 22.04 and 24.04, Debian 12 and 13 and Azure
-# Linux 3) gets the extracted archive and a bare-metal ARM test, mounted
-# read-only. The test is assembled once on the host with Clang and LLD.
+# Linux 3) gets the extracted archive and two bare-metal ARM tests, mounted
+# read-only. The tests are assembled once on the host with Clang and LLD.
 # In each image the check:
 #   - lists the devices and machine versions ogvm uses;
 #   - boots SeaBIOS from the archive's share/qemu (relocated data files) with
@@ -12,6 +12,7 @@
 #     chardev that resolves localhost (glibc's NSS);
 #   - runs the ARM test on virt-8.2 with MTTCG and two fallback modes, and its
 #     Hyp mode stage;
+#   - runs the Cortex-M test on mps2-an385;
 #   - runs qemu-img and qemu-io as ogvm does: convert a raw image to qcow2,
 #     check it, read its info, copy it back out with dd and write to it.
 # With /dev/kvm available it also boots under KVM.
@@ -32,6 +33,8 @@ trap 'rm -rf "$extracted"' EXIT
 tar -C "$extracted" -xzf "$archive"
 clang --target=arm-none-eabi -mcpu=cortex-a15 -nostdlib -fuse-ld=lld \
 	-Wl,--image-base=0x40010000 -o "$extracted/arm-tcg.elf" "$(dirname "$0")/../tests/arm-tcg.s"
+clang --target=arm-none-eabi -mcpu=cortex-m3 -mthumb -nostdlib -fuse-ld=lld \
+	-Wl,-Ttext=0 -o "$extracted/arm-m.elf" "$(dirname "$0")/../tests/arm-m.s"
 chmod -R a+rX "$extracted"
 
 # Runs as an unprivileged user in the image, from a directory unrelated to the
@@ -77,18 +80,22 @@ for accel in tcg $ACCELS; do
 		{ echo "SeaBIOS did not boot under $accel" >&2; cat /tmp/bios.log >&2; exit 1; }
 	echo "x86_64 $accel: SeaBIOS booted with a virtio NIC"
 done
-check_arm() {
+run_arm() {
 	rm -f uart
-	echo "arm: virt-8.2, cortex-a15, $*"
-	timeout -k 2 20 "$arm" -M virt-8.2,highmem=off -cpu cortex-a15 -smp 2 -m 128 \
-		-display none -nodefaults -no-reboot -serial file:uart -kernel /qemu/arm-tcg.elf "$@" &&
+	timeout -k 2 20 "$arm" -display none -no-reboot -serial file:uart "$@" &&
 		[ "$(wc -c <uart)" -eq 4 ] && [ "$(cat uart)" = PASS ] ||
-		{ echo "expected a clean shutdown and exactly PASS on PL011" >&2; od -c -N64 uart >&2; exit 1; }
+		{ echo "expected a clean shutdown and exactly PASS on the first UART" >&2; od -c -N64 uart >&2; exit 1; }
+}
+check_arm() {
+	echo "arm: virt-8.2, cortex-a15, $*"
+	run_arm -M virt-8.2,highmem=off -cpu cortex-a15 -smp 2 -m 128 -nodefaults -kernel /qemu/arm-tcg.elf "$@"
 }
 check_arm -accel tcg,thread=multi
 check_arm -accel tcg,thread=multi,one-insn-per-tb=on
 check_arm -accel tcg,thread=single -icount shift=0
 check_arm -accel tcg -machine virtualization=on
+echo "arm: mps2-an385, cortex-m3"
+run_arm -M mps2-an385 -monitor none -kernel /qemu/arm-m.elf
 '
 cpuset=()
 [ -z "${OGVM_QEMU_CPUSET:-}" ] || cpuset=(--cpuset-cpus "$OGVM_QEMU_CPUSET")

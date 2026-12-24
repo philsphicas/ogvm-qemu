@@ -1,0 +1,24 @@
+target/arm: declare that SDIV and UDIV can raise an exception
+
+This is a bug in upstream QEMU 10.0.16. Cortex-M CPUs can trap a
+division by zero. The helper then raises an exception, which saves
+registers of the guest on its stack. But according to its declaration,
+the helper does not need them. So if a block changed a register before
+the division and again after it, env did not have the first of these
+values, and an older one was saved.
+
+With the next patches, more depends on such declarations.
+---
+--- a/target/arm/helper.h
++++ b/target/arm/helper.h
+@@ -6,8 +6,8 @@ DEF_HELPER_3(add_saturate, i32, env, i32, i32)
+ DEF_HELPER_3(sub_saturate, i32, env, i32, i32)
+ DEF_HELPER_3(add_usaturate, i32, env, i32, i32)
+ DEF_HELPER_3(sub_usaturate, i32, env, i32, i32)
+-DEF_HELPER_FLAGS_3(sdiv, TCG_CALL_NO_RWG, s32, env, s32, s32)
+-DEF_HELPER_FLAGS_3(udiv, TCG_CALL_NO_RWG, i32, env, i32, i32)
++DEF_HELPER_FLAGS_3(sdiv, TCG_CALL_NO_WG, s32, env, s32, s32)
++DEF_HELPER_FLAGS_3(udiv, TCG_CALL_NO_WG, i32, env, i32, i32)
+ DEF_HELPER_FLAGS_1(rbit, TCG_CALL_NO_RWG_SE, i32, i32)
+ 
+ #define PAS_OP(pfx)  \

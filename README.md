@@ -1,12 +1,12 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus sixty-one patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus sixty-six patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the builds it
 pins, checks them against the SHA256 sums pinned in ogvm and installs them
 at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
 image operation with one of them, so hosts need no QEMU packages and nobody
-has to build QEMU to use ogvm. ogvm 0.3.0 uses this build for the CM8148,
-and still QEMU 9.2.4 for the OM22xx.
+has to build QEMU to use ogvm. ogvm 0.3.0 uses the build of release `v4` for
+the CM8148, and still QEMU 9.2.4 for the OM22xx.
 
 ## Guest compatibility
 
@@ -89,6 +89,11 @@ name. Keep the previous build for instances that require that board.
 | 0081 | Remove the user TLB of 0027 and 0050, which it replaces. |
 | 0082 | Look for the target of most computed branches in the translated block itself. Shared code is only needed if it is not found there. |
 | 0083 | Let the thread of a halted vCPU look for work for up to 200 microseconds before it sleeps. |
+| 0084 | Store changed ARM registers and flags in the CPU state on the slow path of most accesses and when a branch leaves the block, instead of before every access. |
+| 0085 | Fix an upstream bug: if a Cortex-M CPU trapped a division by zero, the exception could save an older value of a register. |
+| 0086 | Prepare the code generator for ARM registers that stay in registers of the host as long as translated code runs. |
+| 0087 | Prepare QEMU's register allocator for them. |
+| 0088 | Keep `r0`, `r2`, `r3` and the PC in registers of the host. |
 
 ### ARM translation tradeoffs
 
@@ -122,6 +127,21 @@ name. Keep the previous build for instances that require that board.
   All vCPUs share the translated code, so this is used for the whole machine
   or not at all. If QEMU cannot allocate the tables or set the GS base when
   it starts, it uses its dynamic TLB, as on every other machine.
+- **Registers.** QEMU has the registers of the guest in memory, in the CPU
+  state. A block loads those that it needs. Upstream QEMU stores what it has
+  changed before every access to guest memory, because that may raise an
+  exception. With 0084, `qemu-system-arm` does so on the slow path of an
+  access, and when a branch leaves the block. Most block transfers, such as
+  `LDM`, still store everything first. With 0086 to 0088, `r0`, `r2`, `r3` and the PC
+  stay in registers of the host from one block to the next, which leaves ten
+  for everything else. They are stored when a C function needs them, and when
+  the vCPU leaves translated code. So the CPU state may be out of date while
+  translated code runs. That matters if you look at it with a debugger on the
+  host, but not for QEMU's GDB server or a snapshot, which stop the vCPU first.
+  A C function that translated code calls has to be declared accordingly: if
+  it looks at registers in the CPU state, or can raise an exception, it must
+  not have `TCG_CALL_NO_RWG`, and in the second case also not
+  `TCG_CALL_NO_SIDE_EFFECTS`. 0085 corrects two that had the first of these.
 - **Process switches.** With short descriptors, Linux changes the ASID when
   it switches to the address space of another process, and upstream QEMU
   then empties the whole TLB. On a CPU without EL2 and EL3, 0049 keeps the
@@ -241,12 +261,12 @@ name. Keep the previous build for instances that require that board.
   code of 0062 is used. 0064 works under the same conditions as the block
   transfers of 0051 and leaves lists of S registers as they were.
 - **Code shared with x86.** `qemu-system-x86_64` also shares parts of 0049
-  (the count of used TLB entries), 0051 (the flush for a watchpoint) and
+  (the count of used TLB entries), 0051 (the flush for a watchpoint),
   0052 (the order of the TLB descriptors, and additions to a value in the
-  CPU state), and all of 0074, 0076, 0077 and 0083. It uses them only under
-  TCG.
+  CPU state) and 0084 (which one of several equal values the optimizer
+  takes), and all of 0074, 0076, 0077 and 0083. It uses them only under TCG.
 - **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037,
-  0038, 0067 and 0074 fix. The fixes in 0031, 0037 and 0038 are compiled only
+  0038, 0067, 0074 and 0085 fix. The fixes in 0031, 0037 and 0038 are compiled only
   into `qemu-system-arm`. `qemu-system-x86_64` still has these three faults,
   but only under TCG, not under KVM. As in upstream QEMU, a write to code can
   still be missed if another vCPU translates the same code at that moment;
@@ -255,7 +275,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-1b418f08f7b9`. The archive's full SHA256 is in
+`10.0.16-12d647579a23`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -346,11 +366,16 @@ packages:
   faults far into a long block. The guest also stores
   words at any address around the end of a page, writes to a page with code
   through three addresses, also with `STREX`, and lets the two CPUs wait for
-  an interrupt from each other 200 times. A fourth
+  an interrupt from each other 200 times. It runs 2,048 random programs, and
+  each of them again in such a way that no two of its instructions share a
+  block. Registers, flags, memory and the fault at the end have to be the
+  same. A fourth
   run, with `virtualization=on`, starts in Hyp mode and has a single stage. It
   checks that overwritten code is noticed there, although the same address
   leads to another page in supervisor mode, and that the write of an MMU
-  register traps to Hyp mode if it should.
+  register traps to Hyp mode if it should;
+- it boots a [Cortex-M3 guest](tests/arm-m.s) on `mps2-an385`. It traps
+  divisions by zero, and checks the registers that the exception saves.
 
 The archive ships what ogvm runs:
 
@@ -395,7 +420,7 @@ The archive is a function of the build id's inputs. These are fixed:
 
 Use Docker or Podman on x86_64 Linux. The portability check also needs
 Clang with the ARM target and LLD on the build host (`clang` and `lld`
-on Ubuntu). It assembles the test guest outside the archive; neither a
+on Ubuntu). It assembles the test guests outside the archive; neither a
 guest OS nor appliance firmware is needed.
 
 ```bash
