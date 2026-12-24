@@ -1,0 +1,893 @@
+target/arm: drop the user TLB of fixed size
+
+The flat TLB serves nearly all accesses of user mode. What remains for
+the ordinary TLB includes devices, stores to pages whose writes are
+tracked, accesses that cross a page, fetches of code, and watchpoints.
+The dynamic TLB is good enough for these. So the one with 65,536 fixed
+entries, the list of its used entries and its own check in translated
+code can go.
+
+A guest that cannot have a flat TLB, because of its machine, its CPU
+model or more than 2 GiB of RAM, now uses the dynamic TLB for user mode
+as well.
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -706,7 +706,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
+          * now: a grace period must not depend on when the other vCPUs stop.
+          */
+         rcu_read_lock();
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+         arm_forget_walk_ram(cpu);
+ #endif
+         g_assert(cpu == current_cpu);
+@@ -960,7 +960,7 @@ static uint32_t a32_fetch_key(CPUArchState *env, unsigned mmu_idx, uint32_t pc)
+         if (unlikely(phys_pc >= (A32_LINK_UNBOUND & TARGET_PAGE_MASK))) {
+             return 0;
+         }
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+         /* See arm_tlb_drop_asid(). */
+         if (level == 1 && unlikely(arm_tlb_pl1_per_asid(cpu, pc))) {
+             return 0;
+@@ -1549,7 +1549,7 @@ int cpu_exec(CPUState *cpu)
+     }
+ 
+     RCU_READ_LOCK_GUARD();
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+     arm_forget_walk_ram(cpu);
+ #endif
+     cpu_exec_enter(cpu);
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -48,7 +48,7 @@
+ #endif
+ #include "tcg/tcg-ldst.h"
+ #include "tcg/a32-flat.h"
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+ #include <sys/syscall.h>
+ #include "qemu/bitops.h"
+ #include "qemu/madvise.h"
+@@ -281,211 +281,65 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+     }
+ }
+ 
+-#ifdef ARM_TCG_PL0_TLB
+-#define PL0_TLB_BITS 16
+-#define PL0_LOG_SIZE 8192
+-
++#ifdef ARM_TCG_FLAT_TLB
+ /*
+- * Heap only. Do not enlarge ARMCPU or change the type's QOM requirements.
+- * Place the fast array immediately before the object, not its env; the
+- * other three arrays replace the normal, separately allocated PL0 storage.
+- * The owner lives from object_initialize through final unref, even if the
+- * CPU is never realized, or is unrealized and realized again.
++ * A vCPU with a flat TLB. Do not enlarge ARMCPU or change the type's QOM
++ * requirements for it. The owner lives from object_initialize() through the
++ * final unref, even if the CPU is never realized, or is unrealized and
++ * realized again.
+  */
+-typedef struct ARMPL0Owner {
++typedef struct ARMFlatOwner {
+     A32FlatLevel flat[A32_FLAT_LEVELS];
+-    CPUTLBEntry table[1u << PL0_TLB_BITS];
+     ARMCPU cpu;
+-    CPUTLBEntryFull full[1u << PL0_TLB_BITS];
+-    uint32_t fill_log[PL0_LOG_SIZE];
+-    unsigned long fill_map[BITS_TO_LONGS(1u << PL0_TLB_BITS)];
+     struct FlatLog *flat_log[A32_FLAT_LEVELS];
+-} ARMPL0Owner;
+-
+-static void flat_init(ARMPL0Owner *owner);
++} ARMFlatOwner;
+ 
+-static void arm_pl0_owner_free(void *obj)
++static void arm_flat_owner_free(void *obj)
+ {
+-    qemu_vfree(container_of((ARMCPU *)obj, ARMPL0Owner, cpu));
++    qemu_vfree(container_of((ARMCPU *)obj, ARMFlatOwner, cpu));
+ }
+ 
+ Object *arm_tcg_new_virt_a15(void)
+ {
+     const char *type = ARM_CPU_TYPE_NAME("cortex-a15");
+-    ARMPL0Owner *owner;
++    ARMFlatOwner *owner;
+     Object *obj;
+ 
+-    QEMU_BUILD_BUG_ON(sizeof(ARMPL0TLB) != 24);
+-    QEMU_BUILD_BUG_ON(sizeof_field(ARMPL0Owner, flat) != 16 * MiB);
+-    QEMU_BUILD_BUG_ON(sizeof_field(ARMPL0Owner, table) != 2 * MiB);
+-    QEMU_BUILD_BUG_ON(offsetof(ARMPL0Owner, cpu) != 18 * MiB);
+-    QEMU_BUILD_BUG_ON(offsetof(ARMPL0Owner, cpu.env) !=
+-                      18 * MiB + sizeof(CPUState));
+-    QEMU_BUILD_BUG_ON(__alignof__(ARMPL0Owner) > 2 * MiB);
++    QEMU_BUILD_BUG_ON(offsetof(ARMFlatOwner, cpu) != 16 * MiB);
++    QEMU_BUILD_BUG_ON(offsetof(ARMFlatOwner, cpu.env) !=
++                      16 * MiB + sizeof(CPUState));
++    QEMU_BUILD_BUG_ON(__alignof__(ARMFlatOwner) > 2 * MiB);
+ 
+     owner = qemu_try_memalign(2 * MiB, sizeof(*owner));
+-    if (!owner || qemu_madvise(owner, offsetof(ARMPL0Owner, cpu),
++    if (!owner || qemu_madvise(owner, offsetof(ARMFlatOwner, cpu),
+                                QEMU_MADV_HUGEPAGE)) {
+         qemu_vfree(owner);
+-        warn_report("Cannot allocate ARM PL0 TLB; using the dynamic TLB");
+-        obj = object_new(type);
+-        ARM_CPU(obj)->pl0_tlb.backing = ARM_PL0_DYNAMIC;
+-        return obj;
++        warn_report("Cannot allocate ARM flat TLB; using the dynamic TLB");
++        return object_new(type);
+     }
+     memset(owner->flat_log, 0, sizeof(owner->flat_log));
+ 
+     /* This specific concrete type inherits ARMCPU size and alignment. */
+     object_initialize(&owner->cpu, sizeof(owner->cpu), type);
+     obj = OBJECT(&owner->cpu);
+-    obj->free = arm_pl0_owner_free;
+-    owner->cpu.pl0_tlb.backing = ARM_PL0_ADJACENT;
++    obj->free = arm_flat_owner_free;
+     return obj;
+ }
+ 
+-bool arm_pl0_owns_table(CPUState *cpu)
+-{
+-    CPUARMState *env = cpu_env(cpu);
+-
+-    return OBJECT(cpu)->free == arm_pl0_owner_free &&
+-           env_archcpu(env)->pl0_tlb.backing == ARM_PL0_ADJACENT &&
+-           TARGET_PAGE_BITS == 12 && TARGET_VIRT_ADDR_SPACE_BITS == 32 &&
+-           PL0_TLB_BITS <= CPU_TLB_DYN_MAX_BITS &&
+-           arm_feature(env, ARM_FEATURE_V7) && !arm_feature(env, ARM_FEATURE_M) &&
+-           !arm_feature(env, ARM_FEATURE_PMSA);
+-}
+-
+-bool arm_pl0_table_ready(CPUState *cpu)
+-{
+-    ARMPL0Owner *owner;
+-
+-    if (!arm_pl0_owns_table(cpu)) {
+-        return false;
+-    }
+-    owner = container_of(env_archcpu(cpu_env(cpu)), ARMPL0Owner, cpu);
+-    return cpu->neg.tlb.f[TLB_FAST(0)].table == owner->table &&
+-           cpu->neg.tlb.f[TLB_FAST(0)].mask == 0x1fffe0 &&
+-           cpu->neg.tlb.d[0].fulltlb == owner->full &&
+-           owner->cpu.pl0_tlb.fill_log == owner->fill_log &&
+-           owner->cpu.pl0_tlb.fill_map == owner->fill_map &&
+-           owner->flat_log[0] && owner->flat_log[1];
+-}
+-
+-/*
+- * E10_0 indexes 4 KiB pages by the low 16 bits of the virtual page number.
+- * Pages 256 MiB apart share a slot; primary and victim probes check full tags.
+- * A non-NULL fill_log selects the fixed table for this CPU only.
+- */
+-static inline ARMPL0TLB *pl0_log(CPUState *cpu, unsigned idx)
++static bool has_flat_owner(CPUState *cpu)
+ {
+-    ARMPL0TLB *log = &env_archcpu(cpu_env(cpu))->pl0_tlb;
+-
+-    return idx == 0 && log->fill_log ? log : NULL;
++    return OBJECT(cpu)->free == arm_flat_owner_free;
+ }
+ 
+-static bool pl0_tlb_init(CPUState *cpu, int64_t now)
++/* Whether @cpu has the tables. If so, arm_flat_ready() is true once realized. */
++bool arm_owns_flat(CPUState *cpu)
+ {
+     CPUARMState *env = cpu_env(cpu);
+-    ARMPL0TLB *log = &env_archcpu(env)->pl0_tlb;
+-    CPUTLBDesc *desc = &cpu->neg.tlb.d[0];
+-    CPUTLBDescFast *fast = &cpu->neg.tlb.f[TLB_FAST(0)];
+-    const size_t n = 1u << PL0_TLB_BITS;
+-    const size_t size = n * sizeof(CPUTLBEntry);
+-    CPUTLBEntry *table;
+-    CPUTLBEntryFull *full;
+-    uint32_t *fill_log;
+-    unsigned long *fill_map;
+-
+-    QEMU_BUILD_BUG_ON((ARMMMUIdx_E10_0 & ARM_MMU_IDX_COREIDX_MASK) != 0);
+-    *log = (ARMPL0TLB) { .backing = log->backing };
+-    if (log->backing == ARM_PL0_DYNAMIC ||
+-        TARGET_PAGE_BITS != 12 || TARGET_VIRT_ADDR_SPACE_BITS != 32 ||
+-        PL0_TLB_BITS > CPU_TLB_DYN_MAX_BITS ||
+-        !arm_feature(env, ARM_FEATURE_V7) || arm_feature(env, ARM_FEATURE_M) ||
+-        arm_feature(env, ARM_FEATURE_PMSA)) {
+-        return false;
+-    }
+-
+-    if (log->backing == ARM_PL0_ADJACENT) {
+-        ARMPL0Owner *owner;
+-
+-        g_assert(OBJECT(cpu)->free == arm_pl0_owner_free);
+-        owner = container_of(env_archcpu(env), ARMPL0Owner, cpu);
+-        table = owner->table;
+-        full = owner->full;
+-        fill_log = owner->fill_log;
+-        fill_map = owner->fill_map;
+-        memset(fill_map, 0, sizeof(owner->fill_map));
+-        flat_init(owner);
+-    } else {
+-        table = qemu_try_memalign(2 * MiB, size);
+-        full = g_try_new(CPUTLBEntryFull, n);
+-        fill_log = g_try_new(uint32_t, PL0_LOG_SIZE);
+-        fill_map = g_try_new0(unsigned long, BITS_TO_LONGS(n));
+-        if (!table || !full || !fill_log || !fill_map ||
+-            qemu_madvise(table, size, QEMU_MADV_HUGEPAGE)) {
+-            qemu_vfree(table);
+-            g_free(full);
+-            g_free(fill_log);
+-            g_free(fill_map);
+-            warn_report("Cannot allocate ARM PL0 TLB; using the dynamic TLB");
+-            return false;
+-        }
+-    }
+-
+-    /* A zero comparator would incorrectly match virtual page zero. */
+-    memset(table, -1, size);
+-    fast->mask = (n - 1) << CPU_TLB_ENTRY_BITS;
+-    fast->table = table;
+-    desc->fulltlb = full;
+-    tlb_window_reset(desc, now, 0);
+-    desc->large_page_first = -1;
+-    desc->large_page_last = 0;
+-    desc->n_used_entries = 0;
+-    desc->vindex = 0;
+-    memset(desc->vtable, -1, sizeof(desc->vtable));
+-    log->fill_map = fill_map;
+-    log->fill_log = fill_log;
+-    return true;
+-}
+-
+-/* Overflow is an eviction, not a guest invalidation. Keep the large-page
+- * interval and full descriptors, including page zero of a split access. */
+-static void pl0_clear_locked(CPUState *cpu, ARMPL0TLB *log)
+-{
+-    CPUTLBDesc *desc = &cpu->neg.tlb.d[0];
+-    CPUTLBEntry *table = cpu->neg.tlb.f[TLB_FAST(0)].table;
+-
+-    desc->n_used_entries = 0;
+-    desc->vindex = 0;
+-    for (uint32_t i = 0; i < log->fill_n; i++) {
+-        uint32_t index = log->fill_log[i];
+-
+-        memset(&table[index], -1, sizeof(CPUTLBEntry));
+-        clear_bit(index, log->fill_map);
+-    }
+-    log->fill_n = 0;
+-    memset(desc->vtable, -1, sizeof(desc->vtable));
+-}
+ 
+-/*
+- * Both fills and victim restores must log a slot before making it live.
+- * A page invalidation may leave an empty slot logged until the next clear.
+- */
+-static bool pl0_record_locked(CPUState *cpu, ARMPL0TLB *log,
+-                              size_t index, bool clear)
+-{
+-    if (test_bit(index, log->fill_map)) {
+-        return true;
+-    }
+-    if (unlikely(log->fill_n == PL0_LOG_SIZE)) {
+-        if (!clear) {
+-            return false;
+-        }
+-        pl0_clear_locked(cpu, log);
+-    }
+-    set_bit(index, log->fill_map);
+-    log->fill_log[log->fill_n++] = index;
+-    return true;
++    return has_flat_owner(cpu) &&
++           TARGET_PAGE_BITS == 12 && TARGET_VIRT_ADDR_SPACE_BITS == 32 &&
++           arm_feature(env, ARM_FEATURE_V7) && !arm_feature(env, ARM_FEATURE_M) &&
++           !arm_feature(env, ARM_FEATURE_PMSA);
+ }
+ 
+ /*
+@@ -513,9 +367,9 @@ static struct {
+     ram_addr_t addr;
+ } flat_ram;
+ 
+-static inline ARMPL0Owner *flat_owner(CPUState *cpu)
++static inline ARMFlatOwner *flat_owner(CPUState *cpu)
+ {
+-    return container_of(env_archcpu(cpu_env(cpu)), ARMPL0Owner, cpu);
++    return container_of(env_archcpu(cpu_env(cpu)), ARMFlatOwner, cpu);
+ }
+ 
+ /* Return the index of the tables for @mmu_idx, or -1 if it has none. */
+@@ -551,7 +405,7 @@ static void flat_drop_store_locked(A32FlatLevel *flat, FlatLog *log,
+ 
+ static void flat_clear_locked(CPUState *cpu, int level)
+ {
+-    ARMPL0Owner *owner = flat_owner(cpu);
++    ARMFlatOwner *owner = flat_owner(cpu);
+     A32FlatLevel *flat = &owner->flat[level];
+     FlatLog *log = owner->flat_log[level];
+ 
+@@ -570,7 +424,7 @@ static void flat_clear_locked(CPUState *cpu, int level)
+ 
+ static void flat_clear_page_locked(CPUState *cpu, int level, vaddr addr)
+ {
+-    ARMPL0Owner *owner = flat_owner(cpu);
++    ARMFlatOwner *owner = flat_owner(cpu);
+     A32FlatLevel *flat = &owner->flat[level];
+     uint32_t page = (uint32_t)addr >> 12;
+ 
+@@ -585,7 +439,7 @@ static void flat_clear_page_locked(CPUState *cpu, int level, vaddr addr)
+ static void flat_reset_dirty_locked(CPUState *cpu, uintptr_t start,
+                                     uintptr_t length)
+ {
+-    ARMPL0Owner *owner = flat_owner(cpu);
++    ARMFlatOwner *owner = flat_owner(cpu);
+     uintptr_t ofs = start - (uintptr_t)flat_ram.host;
+     uint32_t first = ofs >> 12, n = DIV_ROUND_UP(length, 4096);
+ 
+@@ -625,7 +479,7 @@ static void flat_reset_dirty_locked(CPUState *cpu, uintptr_t start,
+ static void flat_set_locked(CPUState *cpu, int level, uint32_t page,
+                             uint32_t ofs, bool load, bool store)
+ {
+-    ARMPL0Owner *owner = flat_owner(cpu);
++    ARMFlatOwner *owner = flat_owner(cpu);
+     A32FlatLevel *flat = &owner->flat[level];
+     FlatLog *log = owner->flat_log[level];
+     uint32_t entry = ofs - (page << 12);
+@@ -683,8 +537,20 @@ static void flat_fill(CPUState *cpu, int level, int mmu_idx, vaddr addr)
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ }
+ 
+-static void flat_init(ARMPL0Owner *owner)
++bool arm_flat_ready(CPUState *cpu)
++{
++    return arm_owns_flat(cpu) && flat_owner(cpu)->flat_log[0] &&
++           flat_owner(cpu)->flat_log[1];
++}
++
++static void flat_init(CPUState *cpu)
+ {
++    ARMFlatOwner *owner;
++
++    if (!has_flat_owner(cpu)) {
++        return;
++    }
++    owner = flat_owner(cpu);
+     for (int level = 0; level < A32_FLAT_LEVELS; level++) {
+         A32FlatLevel *flat = &owner->flat[level];
+ 
+@@ -756,18 +622,10 @@ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
+     CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+     CPUTLBDescFast *fast = &cpu->neg.tlb.f[TLB_FAST(mmu_idx)];
+ 
+-#ifdef ARM_TCG_PL0_TLB
+-    ARMPL0TLB *log = pl0_log(cpu, mmu_idx);
+-
++#ifdef ARM_TCG_FLAT_TLB
+     if (flat_level(mmu_idx) >= 0) {
+         flat_clear_locked(cpu, flat_level(mmu_idx));
+     }
+-    if (log) {
+-        pl0_clear_locked(cpu, log);
+-        desc->large_page_first = -1;
+-        desc->large_page_last = 0;
+-        return;
+-    }
+     if (mmu_idx == 2) {
+         env_archcpu(cpu_env(cpu))->pl1_asid_pages.n = 0;
+     }
+@@ -809,13 +667,11 @@ void tlb_init(CPUState *cpu)
+     cpu->neg.tlb.c.dirty = 0;
+ 
+     for (i = 0; i < NB_MMU_MODES; i++) {
+-#ifdef ARM_TCG_PL0_TLB
+-        if (i == 0 && pl0_tlb_init(cpu, now)) {
+-            continue;
+-        }
+-#endif
+         tlb_mmu_init(&cpu->neg.tlb.d[i], &cpu->neg.tlb.f[TLB_FAST(i)], now);
+     }
++#ifdef ARM_TCG_FLAT_TLB
++    flat_init(cpu);
++#endif
+ }
+ 
+ void tlb_destroy(CPUState *cpu)
+@@ -827,28 +683,15 @@ void tlb_destroy(CPUState *cpu)
+         CPUTLBDesc *desc = &cpu->neg.tlb.d[i];
+         CPUTLBDescFast *fast = &cpu->neg.tlb.f[TLB_FAST(i)];
+ 
+-#ifdef ARM_TCG_PL0_TLB
+-        ARMPL0TLB *log = pl0_log(cpu, i);
+-
+-        if (log) {
+-            if (log->backing != ARM_PL0_ADJACENT) {
+-                qemu_vfree(fast->table);
+-                g_free(desc->fulltlb);
+-                g_free(log->fill_log);
+-                g_free(log->fill_map);
+-            } else {
+-                g_clear_pointer(&flat_owner(cpu)->flat_log[0], g_free);
+-                g_clear_pointer(&flat_owner(cpu)->flat_log[1], g_free);
+-            }
+-            fast->table = NULL;
+-            desc->fulltlb = NULL;
+-            *log = (ARMPL0TLB) { .backing = log->backing };
+-            continue;
+-        }
+-#endif
+         g_free(fast->table);
+         g_free(desc->fulltlb);
+     }
++#ifdef ARM_TCG_FLAT_TLB
++    if (has_flat_owner(cpu)) {
++        g_clear_pointer(&flat_owner(cpu)->flat_log[0], g_free);
++        g_clear_pointer(&flat_owner(cpu)->flat_log[1], g_free);
++    }
++#endif
+ }
+ 
+ /* flush_all_helper: run fn across all cpus
+@@ -1050,7 +893,7 @@ static bool tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+         return true;
+     }
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+     if (flat_level(midx) >= 0) {
+         flat_clear_page_locked(cpu, flat_level(midx), page);
+     }
+@@ -1219,7 +1062,7 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
+     tlb_flush_page_by_mmuidx_all_cpus_synced(src, addr, ALL_MMUIDX_BITS);
+ }
+ 
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+ /* The indexes for AArch32 virtual addresses, but not the one of PL1. */
+ #define A32_VA_BUT_PL1  (((1 << (ARMMMUIdx_Stage2_S & \
+                                  ARM_MMU_IDX_COREIDX_MASK)) - 1) & ~(1 << 2))
+@@ -1424,9 +1267,9 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
+      * If @len is larger than the tlb size, then it will take longer to
+      * test all of the entries in the TLB than it will to flush it all.
+      */
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+     /* f->mask is in table bytes, not VA bits. Clear all masked aliases. */
+-    if (bits < 32 && (pl0_log(cpu, midx) || flat_level(midx) >= 0)) {
++    if (bits < 32) {
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+         return true;
+     }
+@@ -1452,7 +1295,7 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
+         vaddr page = addr + i;
+         CPUTLBEntry *entry = tlb_entry(cpu, midx, page);
+ 
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+         if (flat_level(midx) >= 0) {
+             flat_clear_page_locked(cpu, flat_level(midx), page);
+         }
+@@ -1686,7 +1529,7 @@ void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length)
+     int mmu_idx;
+ 
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+     if (a32_flat_active) {
+         flat_reset_dirty_locked(cpu, start1, length);
+     }
+@@ -1695,19 +1538,6 @@ void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length)
+         unsigned int i;
+         unsigned int n = tlb_n_entries(&cpu->neg.tlb.f[TLB_FAST(mmu_idx)]);
+ 
+-#ifdef ARM_TCG_PL0_TLB
+-        ARMPL0TLB *log = pl0_log(cpu, mmu_idx);
+-
+-        if (log) {
+-            for (i = 0; i < log->fill_n; i++) {
+-                uint32_t slot = log->fill_log[i];
+-
+-                tlb_reset_dirty_range_locked(&cpu->neg.tlb.f[TLB_FAST(mmu_idx)].table[slot],
+-                                             start1, length);
+-            }
+-            n = 0;
+-        }
+-#endif
+         for (i = 0; i < n; i++) {
+             tlb_reset_dirty_range_locked(&cpu->neg.tlb.f[TLB_FAST(mmu_idx)].table[i],
+                                          start1, length);
+@@ -1949,12 +1779,8 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+         desc->vfulltlb[vidx] = desc->fulltlb[index];
+     }
+ 
+-#ifdef ARM_TCG_PL0_TLB
+-    ARMPL0TLB *log = pl0_log(cpu, mmu_idx);
+-
+-    if (log) {
+-        pl0_record_locked(cpu, log, index, true);
+-    } else if (mmu_idx == 2 && full->extra.arm.per_asid) {
++#ifdef ARM_TCG_FLAT_TLB
++    if (mmu_idx == 2 && full->extra.arm.per_asid) {
+         pl1_note_asid_page_locked(cpu, addr_page);
+     }
+ #endif
+@@ -2141,14 +1967,6 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
+             CPUTLBEntry tmptlb, *tlb = &cpu->neg.tlb.f[TLB_FAST(mmu_idx)].table[index];
+ 
+             qemu_spin_lock(&cpu->neg.tlb.c.lock);
+-#ifdef ARM_TCG_PL0_TLB
+-            ARMPL0TLB *log = pl0_log(cpu, mmu_idx);
+-
+-            if (log && !pl0_record_locked(cpu, log, index, false)) {
+-                qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+-                return false;
+-            }
+-#endif
+             if (tlb_entry_is_empty(tlb)) {
+                 tlb_n_used_entries_inc(cpu, mmu_idx);
+             }
+@@ -2557,7 +2375,7 @@ static void mmu_watch_or_dirty(CPUState *cpu, MMULookupPageData *data,
+     data->flags = flags;
+ }
+ 
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+ /*
+  * Return the host address of an access within one page that needs nothing
+  * from the TLB, or NULL. If there is no entry yet, a short walk through the
+@@ -2652,7 +2470,7 @@ static bool mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+     crosspage = (addr ^ l->page[1].addr) & TARGET_PAGE_MASK;
+ 
+     if (likely(!crosspage)) {
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+         l->page[0].haddr = flat_lookup(cpu, l->mmu_idx, addr, l->memop, type);
+         if (likely(l->page[0].haddr)) {
+             l->page[0].full = NULL;
+@@ -2669,7 +2487,7 @@ static bool mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+         if (unlikely(flags & TLB_BSWAP)) {
+             l->memop ^= MO_BSWAP;
+         }
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+         if (flat_level(l->mmu_idx) >= 0) {
+             flat_fill(cpu, flat_level(l->mmu_idx), l->mmu_idx, addr);
+         }
+@@ -2728,7 +2546,7 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+     /* Adjust the given return address.  */
+     retaddr -= GETPC_ADJ;
+ 
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+     /* An entry for stores means that loads are allowed, too. */
+     if (!(addr & (size - 1)) && QTAILQ_EMPTY(&cpu->watchpoints)) {
+         hostaddr = flat_lookup(cpu, mmu_idx, addr, mop, MMU_DATA_STORE);
+--- a/accel/tcg/tcg-all.c
++++ b/accel/tcg/tcg-all.c
+@@ -260,7 +260,7 @@ static int tcg_gdbstub_supported_sstep_flags(void)
+     }
+ }
+ 
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+ /*
+  * A rejected admission or an early translation permanently chooses the
+  * generic emitter. Even an in-flight CPU outside the list must participate
+@@ -268,7 +268,7 @@ static int tcg_gdbstub_supported_sstep_flags(void)
+  */
+ static bool cohort_realize(CPUState *cpu, Error **errp)
+ {
+-    bool eligible = arm_pl0_owns_table(cpu);
++    bool eligible = arm_owns_flat(cpu);
+ 
+     if (!eligible &&
+         qatomic_cmpxchg(&a32_cohort, A32_OPEN, A32_GENERIC) == A32_ACTIVE) {
+@@ -278,16 +278,16 @@ static bool cohort_realize(CPUState *cpu, Error **errp)
+     if (!tcg_exec_realizefn(cpu, errp)) {
+         return false;
+     }
+-    if (eligible && !arm_pl0_table_ready(cpu) &&
++    if (eligible && !arm_flat_ready(cpu) &&
+         qatomic_cmpxchg(&a32_cohort, A32_OPEN, A32_GENERIC) == A32_ACTIVE) {
+         tcg_exec_unrealizefn(cpu);
+-        error_setg(errp, "Invalid PL0 backing on virt CPU re-realization");
++        error_setg(errp, "No flat TLB for a virt CPU that is realized again");
+         return false;
+     }
+     return true;
+ }
+ 
+-void arm_pl0_cohort_seal(MemoryRegion *ram, unsigned cpus)
++void arm_flat_seal(MemoryRegion *ram, unsigned cpus)
+ {
+     CPUState *cpu;
+     unsigned seen = 0;
+@@ -303,7 +303,7 @@ void arm_pl0_cohort_seal(MemoryRegion *ram, unsigned cpus)
+     CPU_FOREACH(cpu) {
+         if ((unsigned)cpu->cpu_index >= cpus || (seen & (1u << cpu->cpu_index)) ||
+             !qdev_is_realized(DEVICE(cpu)) || !cpu->created || !cpu->stopped ||
+-            qatomic_read(&cpu->running) || !arm_pl0_table_ready(cpu)) {
++            qatomic_read(&cpu->running) || !arm_flat_ready(cpu)) {
+             ok = false;
+             break;
+         }
+@@ -311,7 +311,7 @@ void arm_pl0_cohort_seal(MemoryRegion *ram, unsigned cpus)
+     }
+     ok = ok && seen == (1u << cpus) - 1 &&
+          cpu_list_generation_id_get() == cpus &&
+-         qatomic_read(&arm_pl0_live_objects) == cpus;
++         qatomic_read(&arm_live_objects) == cpus;
+     qatomic_cmpxchg(&a32_cohort, A32_OPEN, ok ? A32_ACTIVE : A32_GENERIC);
+     if (qatomic_read(&a32_cohort) == A32_ACTIVE) {
+         arm_flat_begin(ram);
+@@ -325,7 +325,7 @@ static void tcg_accel_class_init(ObjectClass *oc, void *data)
+     AccelClass *ac = ACCEL_CLASS(oc);
+     ac->name = "tcg";
+     ac->init_machine = tcg_init_machine;
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+     ac->cpu_common_realize = cohort_realize;
+ #else
+     ac->cpu_common_realize = tcg_exec_realizefn;
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -340,7 +340,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+     int64_t ti;
+     void *host_pc, *end;
+ 
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+     /* A guest translation before the machine-done seal opts out forever. */
+     if (unlikely(qatomic_read(&a32_cohort) == A32_OPEN)) {
+         qatomic_cmpxchg(&a32_cohort, A32_OPEN, A32_GENERIC);
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -1739,7 +1739,7 @@ static void virt_build_smbios(VirtMachineState *vms)
+     }
+ }
+ 
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+ /* Only this version and full CPU set: no CPU hotplug or admitted
+  * peripheral constructing an ARM CPU after machine initialization. */
+ static bool cohort_candidate(MachineState *ms)
+@@ -1748,6 +1748,7 @@ static bool cohort_candidate(MachineState *ms)
+            !strcmp(object_get_typename(OBJECT(ms)), MACHINE_TYPE_NAME("virt-8.2")) &&
+            !MACHINE_GET_CLASS(ms)->has_hotpluggable_cpus &&
+            ms->smp.cpus == ms->smp.max_cpus && ms->smp.cpus <= 8 &&
++           ms->ram_size <= 2 * GiB &&
+            !strcmp(ms->cpu_type, ARM_CPU_TYPE_NAME("cortex-a15"));
+ }
+ #endif
+@@ -1784,9 +1785,9 @@ void virt_machine_done(Notifier *notifier, void *data)
+ 
+     virt_acpi_setup(vms);
+     virt_build_smbios(vms);
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+     if (cohort_candidate(ms) && !runstate_is_running()) {
+-        arm_pl0_cohort_seal(ms->ram, ms->smp.cpus);
++        arm_flat_seal(ms->ram, ms->smp.cpus);
+     }
+ #endif
+ }
+@@ -2266,7 +2267,7 @@ static void machvirt_init(MachineState *machine)
+             break;
+         }
+ 
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+         if (cohort_candidate(machine) &&
+             !strcmp(possible_cpus->cpus[n].type, ARM_CPU_TYPE_NAME("cortex-a15"))) {
+             cpuobj = arm_tcg_new_virt_a15();
+--- a/include/tcg/a32-flat.h
++++ b/include/tcg/a32-flat.h
+@@ -17,8 +17,8 @@
+  * that has no flags. The TLB need not have what is here, so whatever
+  * invalidates a page has to look at both.
+  *
+- * Translated code finds the tables at a fixed distance from env, and the RAM
+- * through GS.
++ * Translated code finds the tables at a fixed distance from env, because they
++ * end where the CPU object begins, and the RAM through GS.
+  */
+ #define A32_FLAT_PAGES  (1u << 20)
+ #define A32_FLAT_LEVELS 2
+@@ -28,6 +28,11 @@ typedef struct A32FlatLevel {
+     uint32_t store[A32_FLAT_PAGES];
+ } A32FlatLevel;
+ 
++/* Where the entries of @level for @kind begin, from the start of CPUState. */
++#define A32_FLAT_OFS(level, kind) \
++    ((intptr_t)offsetof(A32FlatLevel, kind) - \
++     (intptr_t)((A32_FLAT_LEVELS - (level)) * sizeof(A32FlatLevel)))
++
+ /* Decided once, before anything is translated. */
+ extern bool a32_flat_active;
+ 
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -1521,16 +1521,16 @@ uint64_t arm_cpu_mp_affinity(ARMCPU *cpu)
+     return cpu->mp_affinity;
+ }
+ 
+-#ifdef ARM_TCG_PL0_TLB
+-unsigned arm_pl0_live_objects;
++#ifdef ARM_TCG_FLAT_TLB
++unsigned arm_live_objects;
+ #endif
+ 
+ static void arm_cpu_initfn(Object *obj)
+ {
+     ARMCPU *cpu = ARM_CPU(obj);
+ 
+-#ifdef ARM_TCG_PL0_TLB
+-    qatomic_inc(&arm_pl0_live_objects);
++#ifdef ARM_TCG_FLAT_TLB
++    qatomic_inc(&arm_live_objects);
+ #endif
+     cpu->cp_regs = g_hash_table_new_full(g_direct_hash, g_direct_equal,
+                                          NULL, g_free);
+@@ -1941,8 +1941,8 @@ static void arm_cpu_finalizefn(Object *obj)
+     ARMCPU *cpu = ARM_CPU(obj);
+     ARMELChangeHook *hook, *next;
+ 
+-#ifdef ARM_TCG_PL0_TLB
+-    qatomic_dec(&arm_pl0_live_objects);
++#ifdef ARM_TCG_FLAT_TLB
++    qatomic_dec(&arm_live_objects);
+ #endif
+     g_hash_table_destroy(cpu->cp_regs);
+ 
+@@ -2730,7 +2730,7 @@ static const TCGCPUOps arm_tcg_ops = {
+     .record_sigsegv = arm_cpu_record_sigsegv,
+     .record_sigbus = arm_cpu_record_sigbus,
+ #else
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+     .cpu_exec_enter = arm_cpu_exec_enter,
+ #endif
+     .tlb_fill_align = arm_cpu_tlb_fill_align,
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -874,20 +874,12 @@ typedef struct {
+ 
+ #if defined(TCG_A32_EDGE) && defined(CONFIG_TCG) && \
+     !defined(TARGET_AARCH64) && !defined(CONFIG_PLUGIN)
+-#define ARM_TCG_PL0_TLB
+-/* Private TCG state, not architectural or migrated. Protected by tlb.c.lock. */
+-typedef struct ARMPL0TLB {
+-    uint32_t *fill_log;
+-    unsigned long *fill_map;
+-    uint32_t fill_n;
+-    enum { ARM_PL0_SEPARATE, ARM_PL0_ADJACENT, ARM_PL0_DYNAMIC } backing;
+-} ARMPL0TLB;
+-
+-extern unsigned arm_pl0_live_objects;
++#define ARM_TCG_FLAT_TLB
++extern unsigned arm_live_objects;
+ Object *arm_tcg_new_virt_a15(void);
+-bool arm_pl0_owns_table(CPUState *cpu);
+-bool arm_pl0_table_ready(CPUState *cpu);
+-void arm_pl0_cohort_seal(MemoryRegion *ram, unsigned cpus);
++bool arm_owns_flat(CPUState *cpu);
++bool arm_flat_ready(CPUState *cpu);
++void arm_flat_seal(MemoryRegion *ram, unsigned cpus);
+ void arm_flat_begin(MemoryRegion *ram);
+ void arm_cpu_exec_enter(CPUState *cpu);
+ 
+@@ -1206,8 +1198,7 @@ struct ArchCPU {
+     /* Generic timer counter frequency, in Hz */
+     uint64_t gt_cntfrq_hz;
+ 
+-#ifdef ARM_TCG_PL0_TLB
+-    ARMPL0TLB pl0_tlb;
++#ifdef ARM_TCG_FLAT_TLB
+     ARMPL1ASIDPages pl1_asid_pages;
+     ARMWalkRAM walk_ram;
+ #endif
+@@ -2957,7 +2948,7 @@ typedef enum ARMMMUIdx {
+     ARMMMUIdx_MSPrivNegPri = ARMMMUIdx_MPrivNegPri | ARM_MMU_IDX_M_S,
+ } ARMMMUIdx;
+ 
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+ /*
+  * As get_phys_addr(), but only for the most common case. Return false if this
+  * is something else or would fault: then nothing has been changed.
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -400,7 +400,7 @@ static void contextidr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+          * format) this register includes the ASID, so do a TLB flush.
+          * For PMSA it is purely a process ID and no action is needed.
+          */
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+         if ((raw_read(env, ri) ^ value) & 0xff) {
+             arm_tlb_drop_asid(CPU(cpu));
+         }
+--- a/target/arm/ptw.c
++++ b/target/arm/ptw.c
+@@ -3630,7 +3630,7 @@ bool get_phys_addr(CPUARMState *env, vaddr address,
+                              memop, result, fi);
+ }
+ 
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+ /* Read a descriptor. Return false if it is not in RAM. */
+ static bool short_walk_ldl(ARMCPU *cpu, hwaddr addr, uint32_t *desc)
+ {
+--- a/target/arm/tcg/tlb-insns.c
++++ b/target/arm/tcg/tlb-insns.c
+@@ -53,7 +53,7 @@ static CPAccessResult access_ttlbos(CPUARMState *env, const ARMCPRegInfo *ri,
+  */
+ static void tlbiasid_work(CPUState *cs, run_on_cpu_data data)
+ {
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+     CPUARMState *env = cpu_env(cs);
+ 
+     if (!extended_addresses_enabled(env) &&
+--- a/target/arm/tcg/tlb_helper.c
++++ b/target/arm/tcg/tlb_helper.c
+@@ -331,7 +331,7 @@ bool arm_cpu_tlb_fill_align(CPUState *cs, CPUTLBEntryFull *out, vaddr address,
+     GetPhysAddrResult res = {};
+     ARMMMUFaultInfo local_fi, *fi;
+ 
+-#ifdef ARM_TCG_PL0_TLB
++#ifdef ARM_TCG_FLAT_TLB
+     /* The checks for alignment are those below. */
+     if (!(address & ((1 << memop_alignment_bits(memop)) - 1)) &&
+         (access_type != MMU_INST_FETCH || cpu->env.thumb || !(address & 3)) &&
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -2129,10 +2129,9 @@ static void tcg_out_a32_flat(TCGContext *s, TCGLabelQemuLdst *l,
+                              bool pair, bool cross)
+ {
+     const int level = get_mmuidx(l->oi) == 0 ? 0 : 1;
+-    const intptr_t table = level * sizeof(A32FlatLevel) +
+-        (l->is_ld ? offsetof(A32FlatLevel, load)
+-                  : offsetof(A32FlatLevel, store)) -
+-        A32_FLAT_LEVELS * sizeof(A32FlatLevel) - 0x200000 - sizeof(CPUState);
++    const intptr_t table = (l->is_ld ? A32_FLAT_OFS(level, load)
++                                     : A32_FLAT_OFS(level, store)) -
++                           (intptr_t)sizeof(CPUState);
+     const unsigned low = (cross ? 0 : s_mask) | a_mask;
+     const TCGReg addr = l->addr_reg;
+     const TCGReg sum = s->a32.addr_dead ? addr : TCG_REG_L0;
+@@ -2466,28 +2465,10 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+         tcg_out_shifti(s, SHIFT_SHR + tlbrexw, TCG_REG_L0,
+                        s->page_bits - CPU_TLB_ENTRY_BITS);
+ 
+-#ifdef TCG_A32_LATE_IO
+-        if (s->a32.helper && !mem_index && s->page_bits == 12 &&
+-            ttype == TCG_TYPE_I32 && s_bits <= MO_64 &&
+-            qatomic_load_acquire(&a32_cohort) == A32_ACTIVE &&
+-            !s->reg_to_temp[TCG_REG_EAX] && addr != TCG_REG_EAX &&
+-            lo != TCG_REG_EAX && hi != TCG_REG_EAX &&
+-            !tcg_regset_test_reg(s->reserved_regs, TCG_REG_EAX) &&
+-            tcg_regset_test_reg(tcg_target_call_clobber_regs, TCG_REG_EAX)) {
+-            QEMU_BUILD_BUG_ON(CPU_TLB_ENTRY_BITS != 5);
+-            tgen_arithi(s, ARITH_AND, TCG_REG_L0, 0x1fffe0, 0);
+-            endpoint = TCG_REG_EAX;
+-            base = TCG_AREG0;
+-            index = TCG_REG_L0;
+-            disp = -(intptr_t)sizeof(CPUState) - 0x200000;
+-        } else
+-#endif
+-        {
+-            tcg_out_modrm_offset(s, OPC_AND_GvEv + trexw, TCG_REG_L0, TCG_AREG0,
+-                                 fast_ofs + offsetof(CPUTLBDescFast, mask));
+-            tcg_out_modrm_offset(s, OPC_ADD_GvEv + hrexw, TCG_REG_L0, TCG_AREG0,
+-                                 fast_ofs + offsetof(CPUTLBDescFast, table));
+-        }
++        tcg_out_modrm_offset(s, OPC_AND_GvEv + trexw, TCG_REG_L0, TCG_AREG0,
++                             fast_ofs + offsetof(CPUTLBDescFast, mask));
++        tcg_out_modrm_offset(s, OPC_ADD_GvEv + hrexw, TCG_REG_L0, TCG_AREG0,
++                             fast_ofs + offsetof(CPUTLBDescFast, table));
+ 
+         /*
+          * If the required alignment is at least as large as the access,

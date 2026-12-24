@@ -1,0 +1,610 @@
+tcg: look for the target of a computed branch in the block itself
+
+A computed branch, such as BX LR, calls shared code that looks for the
+target among the recent ones. That succeeds nearly always, so most of
+the time goes into the call and into preparing it.
+
+Do this check in the block and jump to the target from there. For that,
+the entry of a recent target has the full address of its code. This
+doubles the table to 64 KiB for each privilege level. Clearing all of
+it at every change of the address space would take too long, so the
+shared code, which only handles misses now, notes the entries it fills.
+
+When a block is invalidated, another thread may have to remove it from
+the table. It replaces the address of the code by that of a routine
+which finds the target in the general way. It leaves the tag alone,
+because the vCPU may be about to change it.
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -912,13 +912,19 @@ static void a32_store_loglevel(int log_flags)
+ 
+ static bool a32_init_links(Error **errp)
+ {
+-    CPUFetchLevel *empty = mmap(NULL, sizeof(*empty), PROT_READ,
++    CPUFetchLevel *empty = mmap(NULL, sizeof(*empty), PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+ 
+     if (empty == MAP_FAILED) {
+         error_setg_errno(errp, errno, "cannot map the empty fetch records");
+         return false;
+     }
++    recent_jumps_init(empty);
++    if (mprotect(empty, sizeof(*empty), PROT_READ)) {
++        error_setg_errno(errp, errno, "cannot protect the fetch records");
++        munmap(empty, sizeof(*empty));
++        return false;
++    }
+     no_fetch_records = empty->page;
+     qemu_store_loglevel = a32_store_loglevel;
+     return true;
+@@ -1079,13 +1085,33 @@ static void jump_table_set(CPUState *cpu, unsigned i, uint32_t tag,
+     }
+ }
+ 
++/* Only stands for code in the TB itself: see tcg_out_a32_jump(). */
++const void *HELPER(lookup_a32_jump)(uint32_t to)
++{
++    g_assert_not_reached();
++}
++
++/*
++ * The target of a computed branch was among the recent jumps, but the block
++ * has been invalidated. Free the entry, so that the next branch looks further.
++ */
++const void *a32_no_jump(CPUArchState *env)
++{
++    CPUState *cpu = env_cpu(env);
++    unsigned level = cpu_mmu_index(cpu, true) >> 1;
++
++    if (level < 2) {
++        recent_jump_free(&cpu->fetch_map->level[level],
++                         (env->regs[15] >> 2) % RECENT_JUMPS);
++    }
++    return HELPER(lookup_tb_ptr)(env);
++}
++
+ /*
+  * The target of a computed branch was not in the table, or nothing is known
+- * about its page. The native probe tail-calls this with only @env and @state,
+- * an exit state in its position within a tag, still in place.
++ * about its page. @state is an exit state in its position within a tag.
+  */
+-const void *HELPER(lookup_a32_jump)(CPUArchState *env, uint32_t state,
+-                                    uint32_t clobbered_pc, void *clobbered_map)
++const void *a32_lookup_jump(CPUArchState *env, uint32_t state)
+ {
+     CPUState *cpu = env_cpu(env);
+     CPUARMTBFlags flags = arm_a32_tb_flags(env);
+@@ -1596,6 +1622,8 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+ #endif
+ #ifdef TCG_A32_LINKS
+     cpu->fetch_map = g_new0(CPUFetchMap, 1);
++    recent_jumps_init(&cpu->fetch_map->level[0]);
++    recent_jumps_init(&cpu->fetch_map->level[1]);
+     a32_use_fetch_records(cpu,
+         a32_settings_allow_links(qatomic_read(&one_insn_per_tb),
+                                  qatomic_read(&qemu_loglevel)));
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -77,21 +77,32 @@ typedef struct CPUPhysTBHint {
+  * that most branches need neither @page nor CPUJumpTable. It lies in front of
+  * @page to be found through the same pointer, and thus is as empty as @page
+  * while links must not be used. Bits 13:2 of the PC select an entry. Its tag is
+- *     (PC & JUMP_TAG_PC) | exit state | Thumb
+- * or 0 if it is free: an exit state is not 0. @code is as in CPUJumpSet.
++ *     (PC | Thumb) ^ (exit state << RECENT_KEY_SHIFT)
++ * and translated code goes to the host address @code if the tag matches. In a
++ * free entry @code is tcg_a32_no_jump, which finds the block in the general
++ * way, and the tag has an exit state of 0, so that no branch matches.
+  *
+  * Translated code copies an entry from CPUJumpTable, for which it needs the
+  * record of the page. Whatever removes that record removes the entry as well.
+- * Only the owning vCPU's thread fills an entry; any thread may zero a tag,
+- * when the block is invalidated: see tb_jump_table_inval_tb().
++ * Only the owning vCPU's thread fills an entry. When a block is invalidated,
++ * any thread may set @code alone to tcg_a32_no_jump: see
++ * tb_jump_table_inval_tb().
+  */
++#define RECENT_KEY_SHIFT 2
++
+ typedef struct CPURecentJump {
+     uint32_t tag;
+-    uint32_t code;
++    const void *code;
+ } CPURecentJump;
+ 
+ typedef struct CPUFetchLevel {
+     CPURecentJump recent[RECENT_JUMPS];
++    /*
++     * How many recent jumps have been entered since the last clear, and four
++     * times the index of each. If there were too many, the first are missing.
++     */
++    uint64_t n_recent;
++    uint16_t recent_log[RECENT_JUMPS];
+     uint32_t page[FETCH_MAP_SIZE];
+ } CPUFetchLevel;
+ 
+@@ -102,6 +113,38 @@ typedef struct CPUFetchMap {
+     uint32_t log[2][FETCH_LOG_SIZE];
+ } CPUFetchMap;
+ 
++extern const void *tcg_a32_no_jump;
++
++/* Called only from translated code, by computed branches. */
++const void *a32_lookup_jump(CPUArchState *env, uint32_t state);
++const void *a32_no_jump(CPUArchState *env);
++
++static inline void recent_jump_free(CPUFetchLevel *l, unsigned i)
++{
++    qatomic_set(&l->recent[i].tag, i << 2);
++    qatomic_set(&l->recent[i].code, tcg_a32_no_jump);
++}
++
++static inline void recent_jumps_init(CPUFetchLevel *l)
++{
++    for (unsigned i = 0; i < RECENT_JUMPS; i++) {
++        recent_jump_free(l, i);
++    }
++    l->n_recent = 0;
++}
++
++static inline void recent_jumps_clear(CPUFetchLevel *l)
++{
++    if (l->n_recent > RECENT_JUMPS) {
++        recent_jumps_init(l);
++        return;
++    }
++    for (unsigned i = 0; i < l->n_recent; i++) {
++        recent_jump_free(l, l->recent_log[i] >> 2);
++    }
++    l->n_recent = 0;
++}
++
+ static inline void fetch_map_clear(CPUState *cpu, unsigned level)
+ {
+     CPUFetchMap *map = cpu->fetch_map;
+@@ -114,7 +157,7 @@ static inline void fetch_map_clear(CPUState *cpu, unsigned level)
+             l->page[map->log[level][i]] = 0;
+         }
+         map->n[level] = 0;
+-        memset(l->recent, 0, sizeof(l->recent));
++        recent_jumps_clear(l);
+     }
+ }
+ 
+@@ -122,14 +165,14 @@ static inline void fetch_map_clear_page(CPUState *cpu, unsigned level,
+                                         uint32_t page)
+ {
+     CPUFetchLevel *l = &cpu->fetch_map->level[level];
+-    CPURecentJump *jump = &l->recent[(page << 10) % RECENT_JUMPS];
++    unsigned first = (page << 10) % RECENT_JUMPS;
+ 
+     QEMU_BUILD_BUG_ON(RECENT_JUMPS % (1 << 10));
+     if (l->page[page]) {
+         l->page[page] = 0;
+-        for (unsigned i = 0; i < 1 << 10; i++) {
+-            if (qatomic_read(&jump[i].tag) >> 12 == page) {
+-                qatomic_set(&jump[i].tag, 0);
++        for (unsigned i = first; i < first + (1 << 10); i++) {
++            if (qatomic_read(&l->recent[i].tag) >> 12 == page) {
++                recent_jump_free(l, i);
+             }
+         }
+     }
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -789,7 +789,7 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
+         for (unsigned i = 0; i < 2; i++) {
+             CPUFetchLevel *l = &cpu->fetch_map->level[i];
+ 
+-            memset(l->recent, 0, sizeof(l->recent));
++            recent_jumps_clear(l);
+         }
+ #endif
+     }
+@@ -959,8 +959,9 @@ static void tb_jump_table_inval_tb(TranslationBlock *tb)
+             CPURecentJump *jump = cpu->fetch_map->level[level].recent;
+ 
+             for (unsigned n = i % (1 << 10); n < RECENT_JUMPS; n += 1 << 10) {
+-                if (qatomic_read(&jump[n].code) == code) {
+-                    qatomic_set(&jump[n].tag, 0);
++                if (qatomic_read(&jump[n].code) == tb->tc.ptr) {
++                    /* Leave the tag, which the vCPU may be changing. */
++                    qatomic_set(&jump[n].code, tcg_a32_no_jump);
+                 }
+             }
+         }
+--- a/accel/tcg/tcg-all.c
++++ b/accel/tcg/tcg-all.c
+@@ -147,6 +147,8 @@ static int tcg_init_machine(MachineState *ms)
+     QEMU_BUILD_BUG_ON((ARMMMUIdx_E10_1 & ARM_MMU_IDX_COREIDX_MASK) != 2);
+     tcg_ctx->a32.link = a32_link_page;
+     tcg_ctx->a32.jump = HELPER(lookup_a32_jump);
++    tcg_ctx->a32.jump_slow = a32_lookup_jump;
++    tcg_ctx->a32.no_jump = a32_no_jump;
+     tcg_ctx->a32.pc = offsetof(CPUARMState, regs[15]);
+ #endif
+     /*
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -384,8 +384,13 @@ struct TCGContext {
+         int hflags, thumb, condexec;
+         /* Guarded cross-page links: C handler and shared stub. */
+         const void *link, *link_entry;
+-        /* Computed branches: C helper and native probe. */
+-        const void *jump, *jump_entry;
++        /*
++         * Computed branches: the helper that stands for the code in the TB,
++         * the shared code that a miss leads to, and C functions for that and
++         * for a free entry. Last, which fetch records and exit state apply.
++         */
++        const void *jump, *jump_entry, *jump_slow, *no_jump;
++        unsigned jump_level, jump_state;
+         int pc;
+         /* Nothing needs the address of this access after it. */
+         bool addr_dead;
+--- a/target/arm/helper.h
++++ b/target/arm/helper.h
+@@ -98,7 +98,7 @@ DEF_HELPER_4(msr_banked, void, env, i32, i32, i32)
+ 
+ #if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
+ DEF_HELPER_FLAGS_3(lookup_a32_edge, TCG_CALL_NO_WG_SE, cptr, env, i32, i32)
+-DEF_HELPER_FLAGS_4(lookup_a32_jump, TCG_CALL_NO_WG_SE, cptr, env, i32, i32, ptr)
++DEF_HELPER_FLAGS_1(lookup_a32_jump, TCG_CALL_NO_WG_SE, cptr, i32)
+ DEF_HELPER_2(a32_svc, cptr, env, i32)
+ #endif
+ 
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -316,6 +316,8 @@ void store_reg(DisasContext *s, int reg, TCGv_i32 var)
+          */
+         tcg_gen_andi_i32(var, var, s->thumb ? ~1 : ~3);
+         s->base.is_jmp = DISAS_JUMP;
++        s->jump_to = tcg_temp_new_i32();
++        tcg_gen_ori_i32(s->jump_to, var, s->thumb);
+         s->pc_save = -1;
+     } else if (reg == 13 && arm_dc_feature(s, ARM_FEATURE_M)) {
+         /* For M-profile SP bits [1:0] are always zero */
+@@ -856,6 +858,8 @@ void gen_update_pc(DisasContext *s, target_long diff)
+ static inline void gen_bx(DisasContext *s, TCGv_i32 var)
+ {
+     s->base.is_jmp = DISAS_JUMP;
++    s->jump_to = tcg_temp_new_i32();
++    tcg_gen_mov_i32(s->jump_to, var);
+     tcg_gen_andi_i32(cpu_R[15], var, ~1);
+     tcg_gen_andi_i32(var, var, 1);
+     store_cpu_field(var, thumb);
+@@ -2676,7 +2680,8 @@ bool arm_a32_exit_state_is(unsigned state, CPUARMTBFlags flags)
+ }
+ #endif
+ 
+-static void gen_branch_lookup(DisasContext *s)
++/* Go to the PC in env. If @to is not NULL, it has that PC and Thumb. */
++static void gen_branch_lookup(DisasContext *s, TCGv_i32 to)
+ {
+ #if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
+     if (use_a32_exits(s)) {
+@@ -2692,19 +2697,13 @@ static void gen_branch_lookup(DisasContext *s)
+         unsigned state = 0;
+ 
+         plugin_gen_disable_mem_helpers();
+-        if (use_fetch_records(s)) {
++        if (to && use_fetch_records(s)) {
+             state = arm_a32_exit_state(arm_tbflags_from_tb(s->base.tb));
+         }
+         if (state) {
+-            TCGv_ptr map = tcg_temp_new_ptr();
+-
+-            tcg_gen_ld_ptr(map, tcg_env,
+-                           offsetof(ARMCPU, parent_obj.neg.fetch_page) +
+-                           (get_mem_index(s) >> 1) * sizeof(uint32_t *) -
+-                           offsetof(ARMCPU, env));
+-            gen_helper_lookup_a32_jump(next, tcg_env,
+-                                       tcg_constant_i32(state << 3),
+-                                       cpu_R[15], map);
++            tcg_ctx->a32.jump_level = get_mem_index(s) >> 1;
++            tcg_ctx->a32.jump_state = state;
++            gen_helper_lookup_a32_jump(next, to);
+         } else {
+             gen_helper_lookup_a32_edge(next, tcg_env,
+                                        tcg_constant_i32(stable), cpu_R[15]);
+@@ -2788,7 +2787,7 @@ static void gen_goto_tb(DisasContext *s, int n, target_long diff)
+             return;
+         }
+ #endif
+-        gen_branch_lookup(s);
++        gen_branch_lookup(s, NULL);
+     }
+     s->base.is_jmp = DISAS_NORETURN;
+ }
+@@ -2855,6 +2854,7 @@ static void gen_jmp_tb(DisasContext *s, target_long diff, int tbno)
+         /* An indirect jump so that we still trigger the debug exception.  */
+         gen_update_pc(s, diff);
+         s->base.is_jmp = DISAS_JUMP;
++        s->jump_to = NULL;
+         return;
+     }
+     switch (s->base.is_jmp) {
+@@ -8766,7 +8766,7 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+             tcg_gen_lookup_and_goto_ptr();
+             break;
+         case DISAS_JUMP:
+-            gen_branch_lookup(dc);
++            gen_branch_lookup(dc, dc->jump_to);
+             break;
+         case DISAS_UPDATE_EXIT:
+             gen_update_pc(dc, curr_insn_len(dc));
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -35,6 +35,9 @@ typedef struct DisasContext {
+     DisasContextBase base;
+     const ARMISARegisters *isar;
+ 
++    /* With DISAS_JUMP: the new PC, with the new Thumb state in bit 0. */
++    TCGv_i32 jump_to;
++
+     /* The address of the current instruction being translated. */
+     target_ulong pc_curr;
+     /*
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -1968,6 +1968,55 @@ static void tcg_out_branch(TCGContext *s, int call, const tcg_insn_unit *dest)
+     }
+ }
+ 
++#ifdef TCG_A32_EDGE
++const void *tcg_a32_no_jump;
++
++/* From neg.fetch_page, which points to the records behind the recent jumps. */
++#define LEVEL_OFS(m)  ((int)offsetof(CPUFetchLevel, m) - \
++                       (int)offsetof(CPUFetchLevel, page))
++#define RECENT_OFS(m) LEVEL_OFS(recent[0].m)
++
++/* The distance of the key from the return address: see tcg_out_a32_jump(). */
++#define A32_JUMP_KEY 25
++
++/*
++ * A computed branch, the only user of a32.jump, ends the TB. Its argument is
++ * the PC with Thumb in bit 0. If that is among the recent jumps, go there. If
++ * not, shared code returns where to go, for the goto_ptr that follows.
++ *
++ * Nothing here tests the conditions in a32_links_allowed(): while one is in
++ * force, neg.fetch_page leads to an empty table. So load it in every pass.
++ */
++static void tcg_out_a32_jump(TCGContext *s)
++{
++    const TCGReg to = TCG_REG_EDI, map = TCG_REG_EDX, jump = TCG_REG_ECX;
++    const tcg_insn_unit *key;
++    tcg_insn_unit *miss;
++
++    QEMU_BUILD_BUG_ON(sizeof(CPURecentJump) != 16);
++    QEMU_BUILD_BUG_ON(RECENT_JUMPS & (RECENT_JUMPS - 1));
++
++    tcg_out_ld(s, TCG_TYPE_PTR, map, TCG_AREG0,
++               (int)offsetof(CPUState, neg.fetch_page[s->a32.jump_level]) -
++               (int)sizeof(CPUState));
++    /* Four times the index. */
++    tcg_out_mov(s, TCG_TYPE_I32, jump, to);
++    tgen_arithi(s, ARITH_AND, jump, (RECENT_JUMPS - 1) << 2, 0);
++    tcg_out_modrm(s, OPC_ARITH_EvIz, ARITH_XOR, to);
++    key = s->code_ptr;
++    tcg_out32(s, s->a32.jump_state << RECENT_KEY_SHIFT);
++    tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv, to, map, jump, 2,
++                             RECENT_OFS(tag));
++    tcg_out8(s, OPC_JCC_short + JCC_JNE);
++    miss = s->code_ptr++;
++    tcg_out_modrm_sib_offset(s, OPC_GRP5, EXT5_JMPN_Ev, map, jump, 2,
++                             RECENT_OFS(code));
++    tcg_patch8(miss, s->code_ptr - miss - 1);
++    tcg_out_branch(s, 1, s->a32.jump_entry);
++    g_assert(s->code_ptr - key == A32_JUMP_KEY);
++}
++#endif
++
+ static void tcg_out_call(TCGContext *s, const tcg_insn_unit *dest,
+                          const TCGHelperInfo *info)
+ {
+@@ -1975,7 +2024,8 @@ static void tcg_out_call(TCGContext *s, const tcg_insn_unit *dest,
+     if (s->a32.entry && dest == s->a32.helper) {
+         dest = s->a32.entry;
+     } else if (s->a32.jump_entry && dest == s->a32.jump) {
+-        dest = s->a32.jump_entry;
++        tcg_out_a32_jump(s);
++        return;
+     }
+ #endif
+     tcg_out_branch(s, 1, dest);
+@@ -4957,80 +5007,88 @@ static void tcg_out_a32_link(TCGContext *s)
+ 
+ #define CPU_OFS(m) ((int)offsetof(CPUState, m) - (int)sizeof(CPUState))
+ 
+-/* Return the block whose offset from the prologue is in RAX. */
+-static void tcg_out_a32_jump_found(TCGContext *s)
++/* Where a recent jump leads whose block has been invalidated. */
++static void tcg_out_a32_no_jump(TCGContext *s)
+ {
+-    tcg_out_modrm_offset(s, OPC_MOVB_EvIz, 0, TCG_REG_RDI,
+-                         CPU_OFS(neg.can_do_io));
+-    tcg_out8(s, 1);
+-    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_ECX,
+-                 (uintptr_t)tcg_splitwx_to_rx(s->code_buf));
+-    tgen_arithr(s, ARITH_ADD + P_REXW, TCG_REG_RAX, TCG_REG_ECX);
+-    tcg_out_opc(s, OPC_RET, 0, 0, 0);
++    tcg_a32_no_jump = tcg_splitwx_to_rx(s->code_ptr);
++    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_EDI, TCG_AREG0);
++    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R8, (uintptr_t)s->a32.no_jump);
++    tcg_out_modrm(s, OPC_GRP5, EXT5_CALLN_Ev, TCG_REG_R8);
++    tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, TCG_REG_EAX);
+ }
+ 
+ /*
+- * Shared by all computed branches: find the block among the recent jumps, or
+- * else in CPUJumpTable. The arguments are those of helper_lookup_a32_jump(),
+- * which gets the first two intact if there is no match. Every register that a
+- * call may clobber is free.
+- *
+- * Nothing here tests the conditions in a32_links_allowed(): while one is in
+- * force the caller, which loads @map for each branch, gets no fetch records
+- * and no recent jumps.
++ * Shared by all computed branches whose target is not among the recent jumps:
++ * look in CPUJumpTable. If the target is there, make it a recent jump and
++ * return its address. Otherwise a32_lookup_jump() does. The registers are as
++ * tcg_out_a32_jump() leaves them; all others that a call may clobber are free.
+  */
+-static void tcg_out_a32_jump(TCGContext *s)
++static void tcg_out_a32_jump_miss(TCGContext *s)
+ {
+-    TCGLabel slow = {}, undo = {}, table = {};
+-    const TCGReg env = TCG_REG_RDI, state = TCG_REG_ESI, pc = TCG_REG_EDX;
+-    const TCGReg map = TCG_REG_ECX, thumb = TCG_REG_R8;
+-    const TCGReg vtag = TCG_REG_R10, jump = TCG_REG_R11;
+-    const TCGReg tag = TCG_REG_EAX, seen = TCG_REG_R9, set = TCG_REG_EDX;
+-    const TCGReg mask = TCG_REG_EAX, way = TCG_REG_R8, code = TCG_REG_EAX;
++    TCGLabel slow = {}, undo = {};
++    const TCGReg pc = TCG_REG_EDI, set = TCG_REG_EDI, key = TCG_REG_ESI;
++    const TCGReg map = TCG_REG_EDX, jump = TCG_REG_ECX;
++    const TCGReg vtag = TCG_REG_R10, seen = TCG_REG_R9;
++    const TCGReg state = TCG_REG_R8, way = TCG_REG_R8, base = TCG_REG_R11;
++    const TCGReg tag = TCG_REG_EAX, mask = TCG_REG_EAX, code = TCG_REG_EAX;
+     const TCGReg tags = TCG_REG_XMM0, tags2 = TCG_REG_XMM1;
+     const int tag0 = offsetof(CPUJumpTable, set[0].tag[0]);
+     const int code0 = offsetof(CPUJumpTable, set[0].code[0]);
+-    /* From @map, which points to the records behind the recent jumps. */
+-    const int recent = (int)offsetof(CPUFetchLevel, recent) -
+-                       (int)offsetof(CPUFetchLevel, page);
+-    const int recent_tag = recent + (int)offsetof(CPURecentJump, tag);
+-    const int recent_code = recent + (int)offsetof(CPURecentJump, code);
+ 
+     QEMU_BUILD_BUG_ON(sizeof(CPUJumpSet) != 64 || JUMP_TABLE_WAYS != 8);
+     QEMU_BUILD_BUG_ON(JUMP_TABLE_SETS * 4 != 1 << 14);
+     QEMU_BUILD_BUG_ON(offsetof(CPUJumpTable, set) % 16);
+-    QEMU_BUILD_BUG_ON(sizeof(CPURecentJump) != 8);
+-    QEMU_BUILD_BUG_ON(RECENT_JUMPS & (RECENT_JUMPS - 1));
++    QEMU_BUILD_BUG_ON(RECENT_JUMPS * 4 > 1 << 16);
++    QEMU_BUILD_BUG_ON(JUMP_TAG_THUMB_SHIFT != RECENT_KEY_SHIFT ||
++                      JUMP_TAG_STATE_SHIFT != RECENT_KEY_SHIFT + 1);
+ 
+     /* Labels in the prologue can only be used after their definition. */
+     tcg_out_label(s, &slow);
+-    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R8, (uintptr_t)s->a32.jump);
++    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_EDI, TCG_AREG0);
++    tgen_arithr(s, ARITH_ADD, key, key);
++    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R8, (uintptr_t)s->a32.jump_slow);
+     tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, TCG_REG_R8);
+ 
+     /* The block has been invalidated while it was copied. */
+     tcg_out_label(s, &undo);
+-    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvIz, 0, map, jump, 1, recent_tag);
+-    tcg_out32(s, 0);
++    tcg_out_movi(s, TCG_TYPE_PTR, code, (uintptr_t)tcg_a32_no_jump);
++    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_REXW, code, map, jump, 2,
++                             RECENT_OFS(code));
++    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv, jump, map, jump, 2,
++                             RECENT_OFS(tag));
+     tcg_out_jxx(s, -1, &slow, false);
+ 
+     while (!QEMU_PTR_IS_ALIGNED(s->code_ptr, 64)) {
+         tcg_out8(s, 0xcc);
+     }
+-    tcg_out_label(s, &table);
++    s->a32.jump_entry = tcg_splitwx_to_rx(s->code_ptr);
++
++    /* The key is in the code of the caller. */
++    tcg_out_ld(s, TCG_TYPE_PTR, key, TCG_REG_ESP, 0);
++    tcg_out_ld(s, TCG_TYPE_I32, key, key, -A32_JUMP_KEY);
++    tcg_out_mov(s, TCG_TYPE_I32, vtag, pc);
++    tgen_arithr(s, ARITH_XOR, pc, key);
++    /* Thumb and the exit state, in their positions within a tag. */
++    tcg_out_mov(s, TCG_TYPE_I32, state, pc);
++    tgen_arithi(s, ARITH_AND, state, 1, 0);
++    tgen_arithr(s, ARITH_XOR, pc, state);
++    tcg_out_modrm_sib_offset(s, OPC_LEA, state, key, state, 1, 0);
++    tgen_arithr(s, ARITH_ADD, state, state);
+     /*
+-     * The record of the page turns a virtual tag into a physical one, and
+-     * sets bit 0. An unknown page has a record of 0, and no tag matches.
++     * The record of the page turns the PC into the physical one, and sets
++     * bit 0. An unknown page has a record of 0, and no tag matches.
+      */
+     tcg_out_mov(s, TCG_TYPE_I32, tag, pc);
+     tcg_out_shifti(s, SHIFT_SHR, tag, 12);
+-    tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv, tag, map, tag, 2, 0);
+-    tgen_arithr(s, ARITH_ADD, set, tag);
+-    tgen_arithr(s, ARITH_ADD, tag, vtag);
++    tcg_out_modrm_sib_offset(s, OPC_ADD_GvEv, pc, map, tag, 2, 0);
++    tcg_out_mov(s, TCG_TYPE_I32, tag, pc);
++    tgen_arithi(s, ARITH_AND, tag, JUMP_TAG_PC, 0);
++    tgen_arithr(s, ARITH_OR, tag, state);
+     tcg_out_mov(s, TCG_TYPE_I32, seen, tag);
+     /* The set. */
+     tgen_arithi(s, ARITH_AND, set, (JUMP_TABLE_SETS - 1) << 2, 0);
+     tcg_out_shifti(s, SHIFT_SHL, set, 4);
+-    tcg_out_modrm_offset(s, OPC_ADD_GvEv + P_REXW, set, env,
++    tcg_out_modrm_offset(s, OPC_ADD_GvEv + P_REXW, set, TCG_AREG0,
+                          CPU_OFS(neg.jump_table));
+     /* Compare all of its tags, giving two mask bits per way. */
+     tcg_out_modrm(s, OPC_MOVD_VyEy, tags, tag);
+@@ -5052,37 +5110,26 @@ static void tcg_out_a32_jump(TCGContext *s)
+      * this thread fills ways, so the same tag still means the same block.
+      */
+     tcg_out_modrm_offset(s, OPC_MOVL_GvEv, code, way, code0);
+-    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv, code, map, jump, 1,
+-                             recent_code);
+-    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv, vtag, map, jump, 1,
+-                             recent_tag);
++    tcg_out_movi(s, TCG_TYPE_PTR, base,
++                 (uintptr_t)tcg_splitwx_to_rx(s->code_buf));
++    tgen_arithr(s, ARITH_ADD + P_REXW, code, base);
++    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_REXW, code, map, jump, 2,
++                             RECENT_OFS(code));
++    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv, vtag, map, jump, 2,
++                             RECENT_OFS(tag));
++    /* Note the entry for recent_jumps_clear(). */
++    tcg_out_ld(s, TCG_TYPE_I32, base, map, LEVEL_OFS(n_recent));
++    tcg_out_modrm_offset(s, OPC_GRP5 + P_REXW, EXT5_INC_Ev, map,
++                         LEVEL_OFS(n_recent));
++    tgen_arithi(s, ARITH_AND, base, RECENT_JUMPS - 1, 0);
++    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_DATA16, jump, map, base, 1,
++                             LEVEL_OFS(recent_log));
+     tcg_out_mb(s, TCG_MO_ST_LD);
+     tcg_out_modrm_offset(s, OPC_CMP_GvEv, seen, way, tag0);
+     tcg_out_jxx(s, JCC_JNE, &undo, false);
+-    tcg_out_a32_jump_found(s);
+-
+-    while (!QEMU_PTR_IS_ALIGNED(s->code_ptr, 64)) {
+-        tcg_out8(s, 0xcc);
+-    }
+-    s->a32.jump_entry = tcg_splitwx_to_rx(s->code_ptr);
+-
+-    /* The tag, and four times the index of the recent jump. */
+-    tcg_out_mov(s, TCG_TYPE_I32, vtag, pc);
+-    tcg_out_modrm_offset(s, OPC_MOVZBL, thumb, env, s->a32.thumb);
+-    tgen_arithi(s, ARITH_AND, vtag, JUMP_TAG_PC, 0);
+-    tgen_arithr(s, ARITH_OR, vtag, state);
+-    tcg_out_modrm_sib_offset(s, OPC_LEA, vtag, vtag, thumb,
+-                             JUMP_TAG_THUMB_SHIFT, 0);
+-    tcg_out_mov(s, TCG_TYPE_I32, jump, pc);
+-    tgen_arithi(s, ARITH_AND, jump, (RECENT_JUMPS - 1) << 2, 0);
+-    tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv, vtag, map, jump, 1, recent_tag);
+-    tcg_out_jxx(s, JCC_JNE, &table, false);
+-    tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv, code, map, jump, 1,
+-                             recent_code);
+-    tcg_out_a32_jump_found(s);
++    tcg_out_opc(s, OPC_RET, 0, 0, 0);
+     g_assert(!s->pool_first && !s->pool_first_large);
+ }
+-
+ #undef CPU_OFS
+ #endif
+ 
+@@ -5156,7 +5203,8 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+     if (s->a32.helper) {
+         tcg_out_a32_probe(s);
+         tcg_out_a32_link(s);
+-        tcg_out_a32_jump(s);
++        tcg_out_a32_no_jump(s);
++        tcg_out_a32_jump_miss(s);
+     }
+ #endif
+ }
