@@ -165,17 +165,30 @@
     bne     fail
     .endm
 
-    @ Write a function at r6 that returns \value, and call it.
-    .macro returns value
+    @ Write a function at r6 that returns \value, and call it at \run. Its
+    @ second instruction has to be there. The first one is written with STR,
+    @ with STRT, which is a store from PL0, or with STREX.
+    .macro returns value, how=str, run=r6
     ldr     r0, =0xe3a00000+\value   @ mov r0, #value
+    .ifc \how, strt
+    strt    r0, [r6], #0
+    .else
+    .ifc \how, strex
+1:  ldrex   r1, [r6]
+    strex   r1, r0, [r6]
+    cmp     r1, #0
+    bne     1b
+    .else
     str     r0, [r6]
+    .endif
+    .endif
     mcr     p15, 0, r6, c7, c11, 1   @ DCCMVAU
     dsb     ish
     mov     r0, #0
     mcr     p15, 0, r0, c7, c5, 0    @ ICIALLU
     dsb     ish
     isb
-    blx     r6
+    blx     \run
     cmp     r0, #\value
     bne     fail
     .endm
@@ -250,6 +263,22 @@
     bne     fail
     .endm
 
+    @ Wait for an interrupt while they are masked, and end it. \iar is its
+    @ number, with the CPU that has sent it from bit 10 on. r7 has the
+    @ address of the CPU interface of the GIC.
+    .macro wait_for_sgi iar
+    dsb     sy                       @ send what the other CPU waits for
+1:  wfi
+    ldr     r0, [r7, #0xc]           @ GICC_IAR
+    movw    r1, #1023                @ nothing pending
+    cmp     r0, r1
+    beq     1b
+    movw    r1, #\iar
+    cmp     r0, r1
+    bne     fail
+    str     r0, [r7, #0x10]          @ GICC_EOIR
+    .endm
+
     @ Check that \routine lets a pending interrupt in at once.
     .macro unmasks routine
     ldr     r9, =\routine
@@ -257,8 +286,15 @@
     .endm
 
 _start:
-    @ Identity map RAM through the section containing BOUNDARY and the UART.
+    @ Let 256 MiB from VA 0x50000000 on lead to the same megabyte.
     ldr     r4, =l1
+    add     r0, r4, #0x50000000 >> 18
+    ldr     r1, =0x42e00000+SECTION
+    mov     r2, #256
+1:  str     r1, [r0], #4
+    subs    r2, r2, #1
+    bne     1b
+    @ Identity map RAM through the section containing BOUNDARY and the UART.
     add     r0, r4, #0x1000
     ldr     r1, =0x40000000+SECTION
     ldr     r2, =BOUNDARY+SECTION
@@ -271,7 +307,7 @@ _start:
     ldr     r0, =GIC+0x10416
     str     r0, [r4, #(GIC >> 18)]
 
-    @ These VAs collide in the PL0 table, but start on distinct pages.
+    @ These VAs share a slot in the ordinary TLB, but start on distinct pages.
     ldr     r0, =low_pt+1
     str     r0, [r4]
     ldr     r0, =alias_pt+1
@@ -291,22 +327,39 @@ _start:
     beq     hyp
     bl      enable_mmu
 
-    @ Fill 8192 different slots. The second half of the unaligned load
-    @ needs slot 8193: eviction must not lose the first translation.
+    @ Read 65,536 different pages at each privilege level, as many as QEMU
+    @ notes. They lead to 256 pages of RAM, each with a number of its own.
+    @ The unaligned load after that needs two more.
+    mov     r2, #0x44
+    mov     r3, #4096
+    ldr     r6, =0x42e00000
+1:  str     r2, [r6], r3
+    add     r2, r2, #1
+    cmp     r2, #0x144
+    bne     1b
+    mov     r6, #0x50000000
+1:  ubfx    r2, r6, #12, #8
+    add     r2, r2, #0x44
+    ldr     r0, [r6]
+    ldrt    r1, [r6], r3
+    cmp     r0, r2
+    cmpeq   r1, r2
+    bne     fail
+    cmp     r6, #0x60000000
+    bne     1b
     ldr     r7, =BOUNDARY
     mov     r0, #0x11
     strh    r0, [r7, #-2]
     mov     r0, #0x22
-    strh    r0, [r7]
-    ldr     r6, =BOUNDARY-0x2000000
-    mov     r1, #4096
-1:  ldrt    r0, [r6], r1
-    cmp     r6, r7
-    blo     1b
+    str     r0, [r7]
     sub     r6, r7, #2
     ldrt    r0, [r6], #0
     ldr     r1, =0x00220011
     cmp     r0, r1
+    bne     fail
+
+    ldrt    r0, [r7], #0
+    cmp     r0, #0x22
     bne     fail
 
     @ A TLBI anywhere in the same 1 MiB section must cover the cached
@@ -318,6 +371,21 @@ _start:
     remap   l1+(BOUNDARY>>18), r6, 0x42f00000+SECTION, c7
     ldrt    r0, [r7], #0
     cmp     r0, #0x33
+    bne     fail
+
+    @ And it must cover a page that was read long before, and once more now.
+    mov     r6, #0x50000000
+    ldr     r0, [r6]
+    ldrt    r1, [r6], #0
+    cmp     r0, #0x44
+    cmpeq   r1, #0x44
+    bne     fail
+    add     r8, r6, #4096
+    remap   l1+(0x50000000>>18), r8, 0x42f00000+SECTION, c7
+    ldr     r0, [r6]
+    ldrt    r1, [r6], #0
+    cmp     r0, #0x33
+    cmpeq   r1, #0x33
     bne     fail
 
     @ After remapping, the halves of a split store must reach two
@@ -644,6 +712,47 @@ _start:
     cmpeq   r3, #6
     bne     fail
 
+    @ A load that replaces its own base has to leave it as it was, too.
+    ldr     r2, =frame
+    ldr     r1, =0x4124
+    str     r1, [r2]
+    adr     r9, 1f
+    ldr     r6, [r2]
+    ldr     r6, [r6]
+    b       fail
+1:  ldr     r1, =0x4124
+    cmp     r0, r1
+    cmpeq   r6, r1
+    bne     fail
+
+    @ Words at any address: around the end of a page that the next one does
+    @ not follow in memory, and then 16 bytes further back. Store each of
+    @ them once, and read it byte by byte and as a word.
+    ldr     r7, =BOUNDARY-4
+    ldr     r8, =0x87654321
+    mov     r3, #2
+2:  mov     r6, #4
+1:  str     r8, [r7, r6]
+    ldr     r0, [r7, r6]
+    cmp     r0, r8
+    add     r2, r7, r6
+    mov     r0, #0
+    ldrb    r0, [r2]
+    ldrb    r1, [r2, #1]
+    orr     r0, r0, r1, lsl #8
+    ldrb    r1, [r2, #2]
+    orr     r0, r0, r1, lsl #16
+    ldrb    r1, [r2, #3]
+    orr     r0, r0, r1, lsl #24
+    cmpeq   r0, r8
+    bne     fail
+    ror     r8, r8, #4
+    subs    r6, r6, #1
+    bpl     1b
+    sub     r7, r7, #16
+    subs    r3, r3, #1
+    bne     2b
+
     @ A fault behind an untaken branch reports its own address. VA 0x4000
     @ is not mapped either.
     mov     r2, #0x4000
@@ -707,6 +816,64 @@ _start:
     .ltorg
 1:
 
+    @ Read a page and then try to write to it, at both privilege levels. The
+    @ page is read-only and has no code, so only its mapping prevents this.
+    mov     r6, #0x5000
+    remap   low_pt+5*4, r6, WALKED+0x2000+SMALL+0x200, c7
+    ldr     r7, [r6]
+    mvn     r3, r7
+    adr     r9, 1f
+    str     r3, [r6]
+    b       fail
+1:  cmp     r0, r6
+    ldrteq  r1, [r6], #0
+    cmpeq   r1, r7
+    bne     fail
+    adr     r9, 1f
+    strt    r3, [r6], #0
+    b       fail
+1:  cmp     r0, r6
+    ldreq   r1, [r6]
+    cmpeq   r1, r7
+    bne     fail
+
+    @ Write to one page of RAM through three addresses and at both privilege
+    @ levels, and only then run code there. Now QEMU has to notice every
+    @ write to it again, no matter how.
+    mov     r6, #0x5000
+    remap   low_pt+5*4, r6, WALKED+0x1000+SMALL, c7
+    mov     r6, #0x6000
+    remap   low_pt+6*4, r6, WALKED+0x1000+SMALL, c7
+    ldr     r8, =WALKED+0x1000
+    ldr     r1, =0xe12fff1e          @ bx lr
+    mov     r2, #0x5000
+    mov     r3, #2
+1:  strt    r1, [r2], #4
+    str     r1, [r2], #0xffc
+    subs    r3, r3, #1
+    bne     1b
+    mov     r2, r8
+    strt    r1, [r2], #4
+    str     r1, [r2]
+    mov     r6, #0x5000
+    returns 10, str, r8              @ the code that the next one replaces
+    returns 1, str, r8
+    mov     r6, #0x6000
+    returns 2, str, r8
+    mov     r6, r8
+    returns 3, str, r8
+    mov     r6, #0x5000
+    returns 4, strt, r8
+    mov     r6, #0x6000
+    returns 5, strt, r8
+    mov     r6, r8
+    returns 6, strt, r8
+    returns 7, strex, r8
+    mov     r6, #0x5000
+    returns 8, strex, r8
+    mov     r6, #0x6000
+    returns 9, strex, r8
+
     @ FIQ mode has its own r8 to r14, and Supervisor mode its own r13 and
     @ r14. STM and LDM with ^ use those of User mode instead.
     msr     cpsr_c, #0xd1            @ FIQ mode
@@ -721,6 +888,32 @@ _start:
     .endr
     user_registers 0xd3
     msr     cpsr_c, #0xd3            @ Supervisor mode
+
+    @ Take the second byte of all 14 general registers while they are in
+    @ use. If one of them is in the host's ECX then, that byte is CH. In an
+    @ instruction, CH has the same number as RBP, which QEMU uses for the
+    @ CPU state.
+    .set    n, 1
+    .irp    reg, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, lr
+    movw    \reg, #n*256+7
+    .set    n, n+1
+    .endr
+    b       1f                       @ the next block has to load them
+    nop
+1:  .irp    reg, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, lr
+    add     \reg, \reg, #1
+    .endr
+    .irp    reg, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, lr
+    ubfx    \reg, \reg, #8, #8
+    .endr
+    cmp     r0, #1
+    .set    n, 2
+    .irp    reg, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, lr
+    cmpeq   \reg, #n
+    .set    n, n+1
+    .endr
+    bne     fail
+    mov     r4, #0
     ldr     r10, =phase
     mov     r11, #UART
 
@@ -872,6 +1065,19 @@ _start:
     mov     r0, #4
     mov     r1, #16
     bl      wait_irq
+
+    @ Let the two CPUs wait for an interrupt from each other 200 times. If
+    @ one were lost, both would wait forever.
+    cpsid   i
+    ldr     r5, =GIC+0xf00           @ GICD_SGIR
+    mov     r0, #2
+    str     r0, [r5, #-0xe00]        @ GICD_ISENABLER0
+    mov     r6, #200
+2:  ldr     r0, =0x20001             @ SGI 1 to CPU 1
+    str     r0, [r5]
+    wait_for_sgi 0x401              @ from CPU 1
+    subs    r6, r6, #1
+    bne     2b
 
     @ MSR CPSR_c also changes the mode, and SVC saves the mask.
     mov     lr, #1
@@ -1039,7 +1245,7 @@ secondary:
     dsb     ish
     isb
     @ Both functions hash to the same jump-cache slot. Leave VA 4 hot
-    @ here while the primary keeps VA 0 in its victim TLB.
+    @ here while the primary may keep VA 0 in its victim TLB.
     probe   r5, 2, 2
     probe   r4, 1, 1
     signal  1
@@ -1052,8 +1258,19 @@ secondary:
     ldr     r8, =GIC+0xf00           @ GICD_SGIR
     mov     r0, #0x10000             @ SGI 0 to CPU 0
     str     r0, [r8]
-1:  wfi
-    b       1b
+    @ Answer each SGI 1 with another one.
+    ldr     r7, =GIC
+    mov     r0, #2
+    str     r0, [r7, #0x100]         @ GICD_ISENABLER0
+    add     r7, r7, #0x10000         @ CPU interface
+    mov     r0, #0xff
+    str     r0, [r7, #4]             @ GICC_PMR
+    mov     r0, #1
+    str     r0, [r7]                 @ GICC_CTLR
+2:  wait_for_sgi 1                   @ from CPU 0
+    ldr     r0, =0x10001             @ SGI 1 to CPU 0
+    str     r0, [r8]
+    b       2b
 
 enable_mmu:
     dsb     sy
@@ -1456,19 +1673,26 @@ svc:
     tst     r0, #0xf                 @ zero for User mode
     bxeq    r9
     movs    pc, lr
+    @ Go on at r9 after an abort. That counts only once: the next abort
+    @ fails, unless r9 has been set again. Only PL1 can use the UART.
 pabt:
     mrc     p15, 0, r0, c6, c0, 2    @ IFAR
-    movs    pc, r9
+    b       1f
 dabt:
     mov     r12, lr
     mrc     p15, 0, r0, c6, c0, 0    @ DFAR
-    movs    pc, r9
+1:  mov     lr, r9
+    ldr     r9, =fail
+    cmp     lr, r9
+    beq     fail
+    movs    pc, lr
 irq:                                 @ uses SP_irq, which is free
     mov     r6, r3
     ldr     sp, [r7, #0xc]           @ GICC_IAR
     str     r4, [r11, #0x38]         @ UARTIMSC = 0
     str     sp, [r7, #0x10]          @ GICC_EOIR
     subs    pc, lr, #4
+    .ltorg
 
     .balign 4096
 page_a:

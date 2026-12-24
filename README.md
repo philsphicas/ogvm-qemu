@@ -315,8 +315,9 @@ packages:
   with single-threaded `icount`. Each run must shut down within 20 seconds
   and write exactly `PASS` to the PL011 UART. The four bytes mark split
   loads and stores, remapped data and code, self-modifying code, and a
-  last stage with several special cases. The first stage fills the PL0 log
-  and checks a split load during eviction and a split store after remapping.
+  last stage with several special cases. The first stage uses 65,536 pages at
+  each privilege level, as many as QEMU notes, and checks a split load after
+  that and a split store after remapping.
   A load and a store also wrap around from the last address to 0.
   The remap stage covers 4 KiB aliases and executable 1 MiB sections
   on both CPUs, including invalidation two pages away from cached code
@@ -342,7 +343,10 @@ packages:
   executed from both privilege levels. The guest also accesses the registers
   of user mode from FIQ and supervisor mode, makes a system call in an IT
   block, and moves pairs of words that are not at a multiple of 8. A load
-  faults far into a long block. A fourth
+  faults far into a long block. The guest also stores
+  words at any address around the end of a page, writes to a page with code
+  through three addresses, also with `STREX`, and lets the two CPUs wait for
+  an interrupt from each other 200 times. A fourth
   run, with `virtualization=on`, starts in Hyp mode and has a single stage. It
   checks that overwritten code is noticed there, although the same address
   leads to another page in supervisor mode, and that the write of an MMU
