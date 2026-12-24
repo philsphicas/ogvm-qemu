@@ -1,0 +1,119 @@
+accel/tcg: leave masked interrupts pending without the BQL
+
+While an interrupt is pending that the vCPU masks, each pass through the
+main loop takes the BQL in cpu_handle_interrupt(), finds that the
+interrupt cannot be taken, and goes on.
+
+Add an optional hook, cpu_interrupts_masked, that tells without the lock
+whether all pending requests are interrupts that the CPU masks now. Arm
+implements it for IRQ and FIQ. Without EL2 and EL3, these depend only on
+PSTATE.I and PSTATE.F. With EL2 or EL3, and for any other request, such
+as debug, halt or reset, the lock is taken as before. The same holds
+while single-stepping and with record/replay. Going on without the lock
+does not skip the check of exit_request that follows.
+
+This does not delay an interrupt. Only the vCPU's own thread changes its
+masks, and it returns to the main loop when it lets a pending interrupt
+in. A request that another thread adds after the check is not missed
+either: icount_decr.u16.high has been cleared before the check, with a
+barrier in between, and the kick that follows the request sets it again.
+---
+--- a/include/accel/tcg/cpu-ops.h
++++ b/include/accel/tcg/cpu-ops.h
+@@ -129,6 +129,16 @@ struct TCGCPUOps {
+     void (*do_interrupt)(CPUState *cpu);
+     /** @cpu_exec_interrupt: Callback for processing interrupts in cpu_exec */
+     bool (*cpu_exec_interrupt)(CPUState *cpu, int interrupt_request);
++    /**
++     * @cpu_interrupts_masked: Whether @cpu_exec_interrupt would do nothing.
++     *
++     * Optional. Return true only if every request in @interrupt_request is an
++     * interrupt that the CPU masks now, so that all of them can stay pending.
++     * This is called by the vCPU's own thread without the BQL. As for
++     * @cpu_exec_interrupt, the target has to leave the translated code when
++     * the guest unmasks a pending interrupt.
++     */
++    bool (*cpu_interrupts_masked)(CPUState *cpu, int interrupt_request);
+     /**
+      * @cpu_exec_halt: Callback for handling halt in cpu_exec.
+      *
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -1216,6 +1216,29 @@ static inline bool icount_exit_request(CPUState *cpu)
+     return cpu->neg.icount_decr.u16.low + cpu->icount_extra == 0;
+ }
+ 
++/*
++ * Whether cpu_handle_interrupt() has something to do for the requests that
++ * are pending now, and so needs the BQL. A request that another thread adds
++ * after this is not missed: icount_decr.u16.high has been cleared before, and
++ * the kick that follows the request sets it again.
++ */
++static inline bool cpu_must_handle_interrupt(CPUState *cpu)
++{
++    int interrupt_request = qatomic_read(&cpu->interrupt_request);
++
++    if (likely(!interrupt_request)) {
++        return false;
++    }
++#ifndef CONFIG_USER_ONLY
++    if (cpu->cc->tcg_ops->cpu_interrupts_masked &&
++        replay_mode == REPLAY_MODE_NONE && !cpu->singlestep_enabled) {
++        return !cpu->cc->tcg_ops->cpu_interrupts_masked(cpu,
++                                                        interrupt_request);
++    }
++#endif
++    return true;
++}
++
+ static inline bool cpu_handle_interrupt(CPUState *cpu,
+                                         TranslationBlock **last_tb)
+ {
+@@ -1235,7 +1258,7 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
+      */
+     qatomic_set_mb(&cpu->neg.icount_decr.u16.high, 0);
+ 
+-    if (unlikely(qatomic_read(&cpu->interrupt_request))) {
++    if (unlikely(cpu_must_handle_interrupt(cpu))) {
+         int interrupt_request;
+         bql_lock();
+         interrupt_request = cpu->interrupt_request;
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -935,6 +935,28 @@ static bool arm_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+     return true;
+ }
+ 
++static bool arm_cpu_interrupts_masked(CPUState *cs, int interrupt_request)
++{
++    CPUARMState *env = cpu_env(cs);
++    int masked = 0;
++
++    /*
++     * With EL2 or EL3, more than PSTATE decides about routing and masking.
++     * Leave that, and all other kinds of request, to arm_cpu_exec_interrupt().
++     */
++    if (arm_feature(env, ARM_FEATURE_EL2) ||
++        arm_feature(env, ARM_FEATURE_EL3)) {
++        return false;
++    }
++    if (env->daif & PSTATE_I) {
++        masked |= CPU_INTERRUPT_HARD;
++    }
++    if (env->daif & PSTATE_F) {
++        masked |= CPU_INTERRUPT_FIQ;
++    }
++    return !(interrupt_request & ~masked);
++}
++
+ #endif /* CONFIG_TCG && !CONFIG_USER_ONLY */
+ 
+ void arm_cpu_update_virq(ARMCPU *cpu)
+@@ -2681,6 +2703,7 @@ static const TCGCPUOps arm_tcg_ops = {
+ #else
+     .tlb_fill_align = arm_cpu_tlb_fill_align,
+     .cpu_exec_interrupt = arm_cpu_exec_interrupt,
++    .cpu_interrupts_masked = arm_cpu_interrupts_masked,
+     .cpu_exec_halt = arm_cpu_exec_halt,
+     .do_interrupt = arm_cpu_do_interrupt,
+     .do_transaction_failed = arm_cpu_do_transaction_failed,

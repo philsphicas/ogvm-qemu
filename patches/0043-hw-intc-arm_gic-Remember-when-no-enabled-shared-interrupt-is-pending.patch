@@ -1,0 +1,102 @@
+hw/intc/arm_gic: remember when no enabled shared interrupt is pending
+
+Whenever the state of the GIC changes, gic_get_best_irq() scans all of
+its interrupts, 288 on the virt machine, for each CPU that accepts
+interrupts from it. Most of them are shared interrupts (SPIs) that are
+idle.
+
+When a scan finds no SPI that is enabled, pending and targeted at the
+CPU, remember that for this CPU, and scan only its 32 SGIs and PPIs from
+then on. Such an SPI counts even while it is active, because its end can
+make it eligible again. Only a change of its input or a write to the
+distributor can add one, so both clear what was remembered for all CPUs.
+A reset and loading a saved state do so too. It is not part of the saved
+state.
+
+Only GICv2 uses this. In the GIC of the 11MPCore, the end of an
+interrupt can make it pending again, and a GICv1 is left as it was.
+---
+--- a/include/hw/intc/arm_gic_common.h
++++ b/include/hw/intc/arm_gic_common.h
+@@ -144,6 +144,7 @@ struct GICState {
+     bool security_extn;
+     bool virt_extn;
+     bool irq_reset_nonsecure; /* configure IRQs as group 1 (NS) on reset? */
++    uint8_t no_pending_spi; /* Derived per-CPU scan result, not migrated */
+     int dev_fd; /* kvm device fd if backed by kvm vgic support */
+     Error *migration_blocker;
+ };
+--- a/hw/intc/arm_gic.c
++++ b/hw/intc/arm_gic.c
+@@ -87,21 +87,30 @@ static inline void gic_get_best_irq(GICState *s, int cpu,
+ {
+     int irq;
+     int cm = 1 << cpu;
++    int limit = (s->no_pending_spi & cm) ? GIC_INTERNAL : s->num_irq;
++    bool pending_spi = false;
+ 
+     *best_irq = 1023;
+     *best_prio = 0x100;
+ 
+-    for (irq = 0; irq < s->num_irq; irq++) {
++    for (irq = 0; irq < limit; irq++) {
+         if (GIC_DIST_TEST_ENABLED(irq, cm) && gic_test_pending(s, irq, cm) &&
+-            (!GIC_DIST_TEST_ACTIVE(irq, cm)) &&
+             (irq < GIC_INTERNAL || GIC_DIST_TARGET(irq) & cm)) {
+-            if (GIC_DIST_GET_PRIORITY(irq, cpu) < *best_prio) {
++            /* Include active SPIs: EOI can make them eligible again. */
++            pending_spi |= irq >= GIC_INTERNAL;
++            if (!GIC_DIST_TEST_ACTIVE(irq, cm) &&
++                GIC_DIST_GET_PRIORITY(irq, cpu) < *best_prio) {
+                 *best_prio = GIC_DIST_GET_PRIORITY(irq, cpu);
+                 *best_irq = irq;
+             }
+         }
+     }
+ 
++    /* On v2, only input changes and distributor writes can add an
++     * enabled, targeted pending SPI. SGIs and PPIs are always rescanned. */
++    if (limit > GIC_INTERNAL && !pending_spi && s->revision == 2) {
++        s->no_pending_spi |= cm;
++    }
+     if (*best_irq < 1023) {
+         *group = GIC_DIST_TEST_GROUP(*best_irq, cm);
+     }
+@@ -409,6 +418,9 @@ static void gic_set_irq(void *opaque, int irq, int level)
+         return;
+     }
+ 
++    if (irq >= GIC_INTERNAL) {
++        s->no_pending_spi = 0;
++    }
+     if (s->revision == REV_11MPCORE) {
+         gic_set_irq_11mpcore(s, irq, level, cm, target);
+     } else {
+@@ -1196,6 +1208,9 @@ static void gic_dist_writeb(void *opaque, hwaddr offset,
+     int i;
+     int cpu;
+ 
++    /* Includes enable, pending, target and trigger writes. GICD_SGIR
++     * word writes take their own path and cannot affect SPIs. */
++    s->no_pending_spi = 0;
+     cpu = gic_get_current_cpu(s);
+     if (offset < 0x100) {
+         if (offset == 0) {
+--- a/hw/intc/arm_gic_common.c
++++ b/hw/intc/arm_gic_common.c
+@@ -45,6 +45,7 @@ static int gic_post_load(void *opaque, int version_id)
+     GICState *s = (GICState *)opaque;
+     ARMGICCommonClass *c = ARM_GIC_COMMON_GET_CLASS(s);
+ 
++    s->no_pending_spi = 0;
+     if (c->post_load) {
+         c->post_load(s);
+     }
+@@ -292,6 +293,7 @@ static void arm_gic_common_reset_hold(Object *obj, ResetType type)
+         resetprio = 0;
+     }
+ 
++    s->no_pending_spi = 0;
+     memset(s->irq_state, 0, GIC_MAXIRQ * sizeof(gic_irq_state));
+     arm_gic_common_reset_irq_state(s, 0, resetprio);
+ 

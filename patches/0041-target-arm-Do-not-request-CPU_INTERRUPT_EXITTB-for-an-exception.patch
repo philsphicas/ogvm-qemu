@@ -1,0 +1,42 @@
+target/arm: do not request CPU_INTERRUPT_EXITTB for an exception
+
+arm_cpu_do_interrupt() requests CPU_INTERRUPT_EXITTB after each
+exception and interrupt that it takes. The main loop then clears the
+request and forgets the last block, so that no direct jump is linked
+across the exception. After an exception, it has to take the BQL for
+this in its next pass.
+
+No jump is linked there without the request either. After an exception,
+cpu_exec_loop() starts again without a last block. After an interrupt,
+cpu_handle_interrupt() forgets the last block itself. Drop the request.
+The timer of WFIT still uses it to wake a vCPU.
+---
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -11001,11 +11001,7 @@ void arm_cpu_do_interrupt(CPUState *cs)
+     }
+ #endif
+ 
+-    /*
+-     * Hooks may change global state so BQL should be held, also the
+-     * BQL needs to be held for any modification of
+-     * cs->interrupt_request.
+-     */
++    /* Hooks may change global state so BQL should be held. */
+     g_assert(bql_locked());
+ 
+     arm_call_pre_el_change_hook(cpu);
+@@ -11019,9 +11015,10 @@ void arm_cpu_do_interrupt(CPUState *cs)
+ 
+     arm_call_el_change_hook(cpu);
+ 
+-    if (!kvm_enabled()) {
+-        cs->interrupt_request |= CPU_INTERRUPT_EXITTB;
+-    }
++    /*
++     * There is no need for CPU_INTERRUPT_EXITTB: both callers in cpu_exec
++     * already make sure that no jump is linked across the exception.
++     */
+ }
+ #endif /* !CONFIG_USER_ONLY */
+ 

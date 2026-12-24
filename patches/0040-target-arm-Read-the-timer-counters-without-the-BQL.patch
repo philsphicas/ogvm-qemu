@@ -1,0 +1,75 @@
+target/arm: read the timer counters without the BQL
+
+Reads of CNTPCT and CNTVCT take the BQL, because the two registers are
+marked with ARM_CP_IO. Guests read these counters to tell the time, so
+this happens often.
+
+Without icount, the two reads need nothing that the BQL protects. The
+offset comes from this vCPU's own registers. The virtual clock is
+protected by a seqlock, and the helper for WFIT already reads it without
+the BQL. Mark the two AArch32 registers with a new flag,
+ARM_CP_READ_NO_BQL, and skip the lock for it in the helper for 64-bit
+reads.
+
+With icount, the virtual clock comes from the accelerator instead, and
+the lock stays. The registers keep ARM_CP_IO, so a read still ends its
+block. The AArch64 names of the counters are not marked, because this
+build cannot run AArch64 code.
+---
+--- a/target/arm/cpregs.h
++++ b/target/arm/cpregs.h
+@@ -134,6 +134,12 @@ enum {
+      * identically to the normal one, other than FGT trapping handling.)
+      */
+     ARM_CP_ADD_TLBI_NXS          = 1 << 21,
++    /*
++     * Flag: The read hook of this ARM_CP_IO register needs the BQL only with
++     * icount. Otherwise it uses nothing but this vCPU's own state and clocks
++     * that any thread may read.
++     */
++    ARM_CP_READ_NO_BQL           = 1 << 22,
+ };
+ 
+ /*
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -3281,7 +3281,8 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
+     },
+     /* The counter itself */
+     { .name = "CNTPCT", .cp = 15, .crm = 14, .opc1 = 0,
+-      .access = PL0_R, .type = ARM_CP_64BIT | ARM_CP_NO_RAW | ARM_CP_IO,
++      .access = PL0_R, .type = ARM_CP_64BIT | ARM_CP_NO_RAW | ARM_CP_IO |
++                              ARM_CP_READ_NO_BQL,
+       .accessfn = gt_pct_access,
+       .readfn = gt_cnt_read, .resetfn = arm_cp_reset_ignore,
+     },
+@@ -3291,7 +3292,8 @@ static const ARMCPRegInfo generic_timer_cp_reginfo[] = {
+       .accessfn = gt_pct_access, .readfn = gt_cnt_read,
+     },
+     { .name = "CNTVCT", .cp = 15, .crm = 14, .opc1 = 1,
+-      .access = PL0_R, .type = ARM_CP_64BIT | ARM_CP_NO_RAW | ARM_CP_IO,
++      .access = PL0_R, .type = ARM_CP_64BIT | ARM_CP_NO_RAW | ARM_CP_IO |
++                              ARM_CP_READ_NO_BQL,
+       .accessfn = gt_vct_access,
+       .readfn = gt_virt_cnt_read, .resetfn = arm_cp_reset_ignore,
+     },
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -24,6 +24,7 @@
+ #include "cpu-features.h"
+ #include "exec/exec-all.h"
+ #include "exec/cpu_ldst.h"
++#include "system/cpu-timers.h"
+ #include "cpregs.h"
+ 
+ #define SIGNBIT (uint32_t)0x80000000
+@@ -1030,7 +1031,8 @@ uint64_t HELPER(get_cp_reg64)(CPUARMState *env, const void *rip)
+     const ARMCPRegInfo *ri = rip;
+     uint64_t res;
+ 
+-    if (ri->type & ARM_CP_IO) {
++    if ((ri->type & ARM_CP_IO) &&
++        (!(ri->type & ARM_CP_READ_NO_BQL) || icount_enabled())) {
+         bql_lock();
+         res = ri->readfn(env, ri);
+         bql_unlock();

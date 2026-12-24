@@ -1,0 +1,44 @@
+accel/tcg: skip empty MMU indexes when flushing a page
+
+To flush one page, QEMU searches the main entry and the eight victim
+entries of every requested MMU index. An ordinary AArch32 TLBI by
+address requests all 16 indexes, and a guest uses only a few of them.
+
+QEMU already keeps a bit for each index. Adding an entry sets it, and a
+request to flush the whole index clears it. Such requests use it to skip
+indexes that are clean. Do the same here. A clean index has been flushed
+since it was last filled, so it holds no entry, victim entry or large
+page for any address. An index that page flushes have emptied keeps its
+bit and is still searched.
+
+The jump cache and the fetch records of 0034 are still cleared for all
+requested indexes. qemu-system-x86_64 uses the same code and changes
+too.
+---
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -709,17 +709,19 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+                                              uint16_t idxmap)
+ {
+     bool full = false;
+-    int mmu_idx;
++    uint16_t work;
+ 
+     assert_cpu_is_self(cpu);
+ 
+     tlb_debug("page addr: %016" VADDR_PRIx " mmu_map:0x%x\n", addr, idxmap);
+ 
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+-        if ((idxmap >> mmu_idx) & 1) {
+-            full |= tlb_flush_page_locked(cpu, mmu_idx, addr);
+-        }
++    /*
++     * A clean mmu_idx has been fully flushed since it was last filled,
++     * so it holds no entry, victim entry or large page to discard.
++     */
++    for (work = idxmap & cpu->neg.tlb.c.dirty; work != 0; work &= work - 1) {
++        full |= tlb_flush_page_locked(cpu, ctz32(work), addr);
+     }
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ 

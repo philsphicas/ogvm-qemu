@@ -1,0 +1,156 @@
+target/arm: skip exception-level hooks that have nothing to do
+
+Each AArch32 exception return takes the big QEMU lock (BQL) twice, for
+the hooks that run before and after a change of the exception level. A
+Cortex-A15 on a machine with a GICv2 only has the hooks of the PMU. They
+bring the counters up to date, because a counter may be limited to some
+exception levels. When no counter can count at any level, they only move
+the starting points of counters that are stopped.
+
+Check first whether any hook has work to do, and otherwise skip the
+hooks and the lock. The PMU hooks have none if PMCNTEN enables no
+counter, or if PMCR.E is clear and, with EL2, MDCR_EL2.HPME is clear as
+well. An exception return changes none of these, so the answer is the
+same before and after it. Everything that uses a counter later moves its
+starting point first: register accesses, migration and the overflow
+timer. The shortcut applies to TCG only. A machine with other hooks,
+such as those of a GICv3, takes the lock as before.
+
+Also drop rebuilds of the TB flags that repeat work. cpsr_write() has
+already rebuilt them if M, E or IL is written, which is so for every
+exception return. NZCV, Q, GE, A, I and F do not affect the flags.
+---
+--- a/target/arm/internals.h
++++ b/target/arm/internals.h
+@@ -1021,6 +1021,15 @@ static inline void arm_call_el_change_hook(ARMCPU *cpu)
+     }
+ }
+ 
++/*
++ * Return false if calling the registered pre and post EL change hooks
++ * now would have no effect. Hooks are only registered at realize time,
++ * and the PMU state consulted is only written by this vCPU's own thread
++ * (or while it is stopped), so the vCPU thread may call this without
++ * the BQL.
++ */
++bool arm_el_change_hooks_needed(ARMCPU *cpu);
++
+ /*
+  * Return true if this address translation regime has two ranges.
+  * Note that this will not return the correct answer for AArch32
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -1258,14 +1258,57 @@ void pmu_op_finish(CPUARMState *env)
+     }
+ }
+ 
++/*
++ * Return false only if pmu_counter_enabled() is false for every counter
++ * whatever the current EL and security state. None of the state read here
++ * is changed by an exception entry or return, so the pre and post EL change
++ * hooks below always agree. While no counter can count, pmu_op_start() only
++ * refreshes deltas that every later consumer refreshes again first (each
++ * register access, migration and the overflow timer start with an op_start),
++ * and pmu_op_finish() does nothing, so skipping the pair is not observable.
++ * The shortcut applies to TCG only.
++ */
++static bool pmu_counters_may_count(CPUARMState *env)
++{
++    if (!env->cp15.c9_pmcnten) {
++        return false;
++    }
++    return (env->cp15.c9_pmcr & PMCRE) ||
++           (arm_feature(env, ARM_FEATURE_EL2) &&
++            (env->cp15.mdcr_el2 & MDCR_HPME));
++}
++
+ void pmu_pre_el_change(ARMCPU *cpu, void *ignored)
+ {
+-    pmu_op_start(&cpu->env);
++    if (!tcg_enabled() || pmu_counters_may_count(&cpu->env)) {
++        pmu_op_start(&cpu->env);
++    }
+ }
+ 
+ void pmu_post_el_change(ARMCPU *cpu, void *ignored)
+ {
+-    pmu_op_finish(&cpu->env);
++    if (!tcg_enabled() || pmu_counters_may_count(&cpu->env)) {
++        pmu_op_finish(&cpu->env);
++    }
++}
++
++bool arm_el_change_hooks_needed(ARMCPU *cpu)
++{
++    ARMELChangeHook *hook;
++
++    QLIST_FOREACH(hook, &cpu->pre_el_change_hooks, node) {
++        if (hook->hook != pmu_pre_el_change ||
++            pmu_counters_may_count(&cpu->env)) {
++            return true;
++        }
++    }
++    QLIST_FOREACH(hook, &cpu->el_change_hooks, node) {
++        if (hook->hook != pmu_post_el_change ||
++            pmu_counters_may_count(&cpu->env)) {
++            return true;
++        }
++    }
++    return false;
+ }
+ 
+ void arm_pmu_timer_cb(void *opaque)
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -533,18 +533,28 @@ uint32_t HELPER(cpsr_read)(CPUARMState *env)
+ void HELPER(cpsr_write)(CPUARMState *env, uint32_t val, uint32_t mask)
+ {
+     cpsr_write(env, val, mask, CPSRWriteByInstr);
+-    /* TODO: Not all cpsr bits are relevant to hflags.  */
+-    arm_rebuild_hflags(env);
++    /*
++     * cpsr_write() has already rebuilt hflags if M, E or IL is in the
++     * mask, and the NZCV, Q, GE and A, I, F bits do not affect hflags.
++     */
++    if (!(mask & (CPSR_M | CPSR_E | CPSR_IL)) &&
++        (mask & ~(CPSR_NZCV | CPSR_Q | CPSR_GE | CPSR_AIF))) {
++        arm_rebuild_hflags(env);
++    }
+ }
+ 
+ /* Write the CPSR for a 32-bit exception return */
+ void HELPER(cpsr_write_eret)(CPUARMState *env, uint32_t val)
+ {
++    /* Hooks need the BQL; skip both when they would do nothing. */
++    bool hooks = arm_el_change_hooks_needed(env_archcpu(env));
+     uint32_t mask;
+ 
+-    bql_lock();
+-    arm_call_pre_el_change_hook(env_archcpu(env));
+-    bql_unlock();
++    if (hooks) {
++        bql_lock();
++        arm_call_pre_el_change_hook(env_archcpu(env));
++        bql_unlock();
++    }
+ 
+     mask = aarch32_cpsr_valid_mask(env->features, &env_archcpu(env)->isar);
+     cpsr_write(env, val, mask, CPSRWriteExceptionReturn);
+@@ -559,11 +569,13 @@ void HELPER(cpsr_write_eret)(CPUARMState *env, uint32_t val)
+      * state. Do the masking now.
+      */
+     env->regs[15] &= (env->thumb ? ~1 : ~3);
+-    arm_rebuild_hflags(env);
++    /* cpsr_write() has rebuilt hflags: the mask always includes CPSR_M. */
+ 
+-    bql_lock();
+-    arm_call_el_change_hook(env_archcpu(env));
+-    bql_unlock();
++    if (hooks) {
++        bql_lock();
++        arm_call_el_change_hook(env_archcpu(env));
++        bql_unlock();
++    }
+ }
+ 
+ /* Access to user mode registers from privileged modes.  */
