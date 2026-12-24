@@ -10,7 +10,8 @@
 #   - boots SeaBIOS from the archive's share/qemu (relocated data files) with
 #     a virtio NIC on user networking (option ROM and libslirp) and a TCP
 #     chardev that resolves localhost (glibc's NSS);
-#   - runs the ARM test on virt-8.2 with MTTCG and two fallback modes;
+#   - runs the ARM test on virt-8.2 with MTTCG and two fallback modes, and its
+#     Hyp mode stage;
 #   - runs qemu-img and qemu-io as ogvm does: convert a raw image to qcow2,
 #     check it, read its info, copy it back out with dd and write to it.
 # With /dev/kvm available it also boots under KVM.
@@ -87,6 +88,7 @@ check_arm() {
 check_arm -accel tcg,thread=multi
 check_arm -accel tcg,thread=multi,one-insn-per-tb=on
 check_arm -accel tcg,thread=single -icount shift=0
+check_arm -accel tcg -machine virtualization=on
 '
 cpuset=()
 [ -z "${OGVM_QEMU_CPUSET:-}" ] || cpuset=(--cpuset-cpus "$OGVM_QEMU_CPUSET")

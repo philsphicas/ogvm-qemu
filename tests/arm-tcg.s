@@ -1,6 +1,7 @@
 @ SPDX-License-Identifier: GPL-2.0-only
 @ Two Cortex-A15s on virt-8.2. Each completed stage writes one byte to
 @ PL011, including stores in the middle of a block. Expect exactly PASS.
+@ With virtualization=on, only the stage at hyp runs and writes all four.
     .syntax unified
     .arm
     .global _start
@@ -77,6 +78,35 @@
     bne     fail
     .endm
 
+    @ Call a Thumb function so that it runs a conditional system register
+    @ access, and then so that it skips it. It must return 1 both times.
+    .macro both_paths fn
+    ldr     r2, =\fn
+    mov     r0, #0
+    blx     r2
+    cmp     r0, #1
+    bne     fail
+    mov     r0, #1
+    blx     r2
+    cmp     r0, #1
+    bne     fail
+    .endm
+
+    @ Write a function at r6 that returns \value, and call it.
+    .macro returns value
+    ldr     r0, =0xe3a00000+\value   @ mov r0, #value
+    str     r0, [r6]
+    mcr     p15, 0, r6, c7, c11, 1   @ DCCMVAU
+    dsb     ish
+    mov     r0, #0
+    mcr     p15, 0, r0, c7, c5, 0    @ ICIALLU
+    dsb     ish
+    isb
+    blx     r6
+    cmp     r0, #\value
+    bne     fail
+    .endm
+
 _start:
     @ Identity map RAM through the section containing BOUNDARY and the UART.
     ldr     r4, =l1
@@ -101,9 +131,14 @@ _start:
     ldr     r0, =alias_pt
     ldr     r1, =page_b+SMALL
     str     r1, [r0]
-    bl      enable_mmu
+    mov     r11, #UART
     movw    r0, #0x101                @ UARTEN | TXE
     str     r0, [r11, #0x30]
+    mrs     r0, cpsr
+    and     r0, r0, #0x1f
+    cmp     r0, #0x1a                 @ Hyp mode
+    beq     hyp
+    bl      enable_mmu
 
     @ Fill 8192 different slots. The second half of the unaligned load
     @ needs slot 8193: eviction must not lose the first translation.
@@ -252,17 +287,10 @@ _start:
     cmp     r1, #4
     bne     fail
 
-    @ Run a conditional system register read, then skip it. The path that
-    @ skips it must not get the IT state that the other one left behind.
-    ldr     r2, =it_fn
-    mov     r0, #0
-    blx     r2
-    cmp     r0, #1
-    bne     fail
-    mov     r0, #1
-    blx     r2
-    cmp     r0, #1
-    bne     fail
+    @ An access that may raise an exception must not leave its IT state to
+    @ the code after the IT block, whether it was run or skipped.
+    both_paths it_read
+    both_paths it_write
 
     @ Branch to offset 6 of page_a in both of its mappings. Each fault has
     @ to report the address that the branch used.
@@ -326,9 +354,60 @@ fail:
     mov     r0, #'!'
 finish:
     str     r0, [r11]
+off:
     dsb     sy
     ldr     r0, =0x84000008           @ PSCI SYSTEM_OFF
     hvc     #0
+    b       .
+    .ltorg
+
+    @ EXEC_A is one address for two pages: for itself in Hyp mode, where
+    @ the MMU is off, and for EXEC_B in supervisor mode. Overwriting the
+    @ only translated code on EXEC_B must not keep QEMU from noticing that
+    @ the code on EXEC_A is overwritten next.
+hyp:
+    ldr     r0, =l1+(EXEC_A>>18)
+    ldr     r1, =EXEC_B+SECTION
+    str     r1, [r0]
+    bl      enable_mmu               @ for supervisor mode; flushes the TLB
+    ldr     r0, =hyp_vectors
+    mcr     p15, 4, r0, c12, c0, 0   @ HVBAR
+    ldr     r6, =EXEC_A
+    ldr     r7, =EXEC_B
+    ldr     r1, =0xe12fff1e          @ bx lr
+    str     r1, [r6, #4]
+    str     r1, [r7, #4]
+    returns 1
+    adr     r0, 1f
+    msr     elr_hyp, r0
+    mov     r0, #0xd3                @ supervisor mode, IRQ and FIQ masked
+    msr     spsr_cxsf, r0
+    eret
+1:  returns 2
+    returns 3
+    hvc     #0
+
+    .balign 32
+hyp_vectors:
+    b       .
+    b       .
+    b       hyp_off                  @ HVC from Hyp mode
+    b       .
+    b       .
+    b       hyp_call                 @ HVC from supervisor mode
+    b       .
+    b       .
+hyp_call:
+    cmp     r0, #3                   @ the last call above came back
+    bne     hyp_off
+    returns 4
+    ldr     r1, =0x53534150          @ PASS
+1:  str     r1, [r11]
+    lsrs    r1, r1, #8
+    bne     1b
+    b       off
+hyp_off:
+    smc     #0                       @ the PSCI call at off; SMC is needed here
     b       .
     .ltorg
 
@@ -388,17 +467,34 @@ thumb_fn:
     movne   r1, #4
     bx      lr
 
-    @ Return 1. The read has an access check, which leaves its IT state in
-    @ the CPU; the branch ends the block.
+    @ The access has a check that may raise an exception. After it, movs
+    @ has to set NE, which it would not do in an IT block, and the code
+    @ that the branch leads to must not depend on EQ.
     .thumb_func
-it_fn:
+it_read:
     movs    r3, #0
     cmp     r0, #0
     it      eq
     mrceq   p15, 0, r1, c14, c0, 0   @ CNTFRQ
-    b       1f
+    movs    r1, #1
+    bne     1f
+    movs    r0, #0
+    bx      lr
 1:  add.w   r3, r3, #1
     mov     r0, r3
+    bx      lr
+
+    @ The same for a write, which ends the translated block by itself.
+    .thumb_func
+it_write:
+    movs    r1, #0
+    cmp     r0, #0
+    it      eq
+    mcreq   p15, 0, r1, c14, c3, 1   @ CNTV_CTL
+    movs    r1, #1
+    ite     ne
+    movne   r0, #1
+    moveq   r0, #0
     bx      lr
 
     .bss
