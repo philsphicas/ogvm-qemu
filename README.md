@@ -431,8 +431,12 @@ packages:
   words at any address around the end of a page, writes to a page with code
   through three addresses, also with `STREX`, and lets the two CPUs wait for
   an interrupt from each other 200 times. After that, both add to the same
-  number at the same time. Then CPU 0 waits for CPU 1 with all forms of `WFE`
-  and `YIELD`. Long waits must not keep the host CPU busy, and an interrupt has
+  number at the same time. CPU 0 overwrites an instruction 1,152 times while
+  CPU 1 runs it. Each time, once the cache maintenance is complete, CPU 1 has
+  to run the new one. At first, a function returns to this instruction. Later,
+  its page has no other code but the return after it, and every other write
+  takes two stores. Then CPU 0 waits for CPU 1 with all forms of `WFE` and
+  `YIELD`. Long waits must not keep the host CPU busy, and an interrupt has
   to end them soon. Short waits, and loops that do something useful between
   these instructions, must not become slow. An instruction behind a branch
   ahead changes, and another such branch is at the end of a page. The guest

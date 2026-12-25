@@ -15,8 +15,10 @@
     .equ BOUNDARY, 0x43000000
     .equ WALKED,   0x42f13000        @ the page that all of walks lead to
     .equ PAGE_END, 0x42401000        @ random programs: code below, data around it
+    .equ REWRITTEN, 0x42600000       @ CPU 0 overwrites code while CPU 1 runs it
     .equ ON,       0x40000000        @ FPEXC with VFP switched on
     .equ COUNT,    20000             @ how often each CPU adds to counter
+    .equ VERSIONS, 1024+128          @ how often CPU 0 overwrites it
     .equ MS,       62500             @ ticks of the virtual counter
     @ ARMv7 short descriptors: shareable normal memory, RW at both PLs.
     .equ SECTION,  0x11c0e
@@ -1521,6 +1523,62 @@ program_done:
     ldr     r1, =2*COUNT
     cmp     r0, r1
     bne     fail
+
+    @ Overwrite an instruction while CPU 1 runs it. ARMv7 allows that only for
+    @ a few others, but QEMU makes no difference. It has to discard the old
+    @ code even if CPU 1 is just translating it. MOVW returns the number of
+    @ the version. At first, a function returns to it, and the page has other
+    @ code as well. The last 128 times, the page only has this instruction and
+    @ the return after it, and every other time that takes two stores. Both
+    @ halves of it differ from the version before.
+    ldr     r5, =frame
+    ldr     r6, =REWRITTEN
+    ldr     r0, =0xe12fff1e          @ bx lr
+    str     r0, [r6]                 @ CPU 1 may get here before version 127
+    str     r0, [r6, #4]
+    str     r0, [r5, #8]             @ CPU 1 has not seen any version yet
+    add     r6, r6, #0x2000
+    str     r0, [r6]                 @ a function, and a call of it before:
+    ldr     r0, =0xe1a0c00e          @ mov r12, lr
+    ldr     r1, =0xeb000001          @ bl, which returns to the instruction
+    ldr     r2, =0xe12fff1c          @ bx r12
+    str     r0, [r6, #-16]
+    str     r1, [r6, #-12]
+    str     r2, [r6, #-4]
+    ldr     r8, =(VERSIONS-1)*0x1001
+1:  str     r8, [r5]                 @ the version that comes now
+    dmb     ish
+    cmp     r8, #0x80000             @ between versions 127 and 128
+    ldrhs   r6, =REWRITTEN+0x1ff0
+    ldrlo   r6, =REWRITTEN
+    str     r6, [r5, #12]            @ what CPU 1 has to call
+    addhs   r6, r6, #8
+    ubfx    r0, r8, #12, #4
+    ubfx    r1, r8, #0, #12
+    orr     r0, r1, r0, lsl #16
+    orr     r0, r0, #0xe3000000      @ movw r0, #(r8 & 0xffff)
+    tstlo   r8, #1
+    strne   r0, [r6]
+    bne     3f
+    strh    r0, [r6]
+    lsr     r0, r0, #16
+    lsl     r1, r1, #7               @ wait, each time a little shorter
+2:  subs    r1, r1, #1
+    bpl     2b
+    strh    r0, [r6, #2]
+3:  mcr     p15, 0, r6, c7, c11, 1   @ DCCMVAU
+    dsb     ish
+    mcr     p15, 0, r0, c7, c1, 0    @ ICIALLUIS
+    dsb     ish
+    str     r8, [r5, #4]             @ it is complete
+    signal  10                       @ hints begins with an even phase
+2:  yield
+    ldr     r0, [r5, #8]             @ the last one that CPU 1 has seen
+    cmp     r0, r8
+    bne     2b
+    sub     r8, r8, #0x1000
+    subs    r8, r8, #1
+    bpl     1b
     b       hints
 hints_done:
 
@@ -1769,6 +1827,27 @@ secondary:
     wait_for 7
     count
     signal  8
+    @ Run the instruction that CPU 0 overwrites. It has to be the version
+    @ that was complete before, unless CPU 0 has begun with the next one.
+    ldr     r2, =frame
+    wait_for 10
+4:  yield
+    ldr     r3, [r2, #4]
+    dmb     ish
+    ldr     r6, [r2, #12]
+    dsb     ish
+    isb
+    blx     r6
+    dmb     ish
+    ldr     r1, [r2]
+    cmp     r1, r3
+    bne     4b
+    uxth    r1, r3
+    cmp     r0, r1
+    bne     fail
+    str     r3, [r2, #8]
+    cmp     r3, #0
+    bne     4b
     @ Each time that CPU 0 sets another odd phase, be busy for 5 ms and note
     @ the time. Then interrupt CPU 0 if the phase has bit 8, or else set the
     @ next phase.
@@ -2420,10 +2499,11 @@ hints:
     @ Before that, do the same with wait_counting. It changes a register in
     @ each round, so QEMU never sleeps there. If it did not sleep in the other
     @ one either, both would have about as many rounds. Allow 5/8 as many, and
-    @ 20,480 more in case the host had little time for the first one. For the
-    @ same reason, try each one up to three times.
+    @ 20,480 more in case the host had little time for the first one. If the
+    @ host is busy, QEMU may not get to sleep for several tries in a row. So
+    @ go on until more than a fifth of them are good, or many are bad.
     ldr     r6, =waits
-1:  mov     r5, #3
+1:  mov     r5, #0                   @ bad tries, minus four for a good one
 2:  ldr     r1, =wait_counting
     bl      rounds
     mov     r9, r0
@@ -2433,11 +2513,13 @@ hints:
     add     r9, r9, r9, lsl #2
     add     r9, r9, #20480
     cmp     r0, r9
-    bls     3f
-    subs    r5, r5, #1
-    bne     2b
-    b       fail
-3:  add     r6, r6, #4
+    addhi   r5, r5, #1
+    subls   r5, r5, #4
+    cmp     r5, #40
+    beq     fail
+    cmp     r5, #0
+    bge     2b
+    add     r6, r6, #4
     ldr     r0, =waits_end
     cmp     r6, r0
     bne     1b
@@ -2534,6 +2616,7 @@ rounds:
     mov     r0, #0
     str     r0, [r2]
     ldr     r3, [r10]
+    and     r3, r3, #0x7e            @ stay below 0x100 with many tries
     add     r3, r3, #1               @ odd: CPU 1 begins
     str     r3, [r10]
     add     r3, r3, #1               @ CPU 1 is done
