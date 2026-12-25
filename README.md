@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus seventy-three patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus seventy-four patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the builds it
 pins, checks them against the SHA256 sums pinned in ogvm and installs them
 at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
@@ -101,6 +101,7 @@ name. Keep the previous build for instances that require that board.
 | 0093 | Test with one host instruction less whether the vCPU has to leave translated code, at the start of an ARM block. |
 | 0094 | Go on with an ARM block at the target of an unconditional branch that leads ahead on the same page. |
 | 0095 | Let ARM calls note where they return to, so that returns usually find their translated block without a lookup. |
+| 0096 | Let an ARM vCPU that waits for another one in a loop with `WFE` or `YIELD` sleep in short steps, once that has taken 100 microseconds. |
 
 ### ARM translation tradeoffs
 
@@ -288,6 +289,20 @@ name. Keep the previous build for instances that require that board.
   took, so an idle guest hardly needs any CPU time for it. This applies to
   multi-threaded TCG, also in `qemu-system-x86_64`, but not to KVM. If the VM
   has a CPU quota, it counts against that.
+- **Waiting vCPUs.** A CPU that waits for another one often does not halt, but
+  looks again and again. Linux does so for a spinlock with `WFE`. Many of its
+  other loops that wait for a CPU call `cpu_relax()`, which a patch for ogvm's
+  kernel makes a `YIELD`. If each vCPU has a thread of its own, upstream QEMU
+  ignores both. So if the host has more to run than CPUs, a vCPU that waits can
+  use up the time that the other one needs. With 0096, once a wait has taken
+  100 microseconds, the vCPU sleeps for another 100 at each of these
+  instructions. It then notices the end of the wait, or an interrupt, about
+  that much later than before. Another vCPU that flushes the TLBs of all vCPUs
+  may have to wait for the end of such a sleep, too. QEMU takes these
+  instructions for one wait if they follow each other, or the last sleep,
+  within 2 microseconds and `r0` to `r14` stay the same. So a loop that changes
+  one of these registers each time, for example because it counts or reads the
+  clock, keeps its host CPU busy, as before.
 - **Neon.** 0062 to 0065 are for the code in which the OpenSSL of a CM8148
   spends most of its time when it generates an RSA key. It does that three
   times during the first setup. 0063 needs a host with AVX. Without it, the
@@ -308,7 +323,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-de5c5b9f4b03`. The archive's full SHA256 is in
+`10.0.16-335cd93a3786`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -403,9 +418,13 @@ packages:
   words at any address around the end of a page, writes to a page with code
   through three addresses, also with `STREX`, and lets the two CPUs wait for
   an interrupt from each other 200 times. After that, both add to the same
-  number at the same time. An instruction behind a branch ahead changes, and
-  another such branch is at the end of a page. The guest runs 2,048 random
-  programs, and each of them again in such a way that an instruction only
+  number at the same time. Then CPU 0 waits for CPU 1 with all forms of `WFE`
+  and `YIELD`. Long waits must not keep the host CPU busy, and an interrupt has
+  to end them soon. Short waits, and loops that do something useful between
+  these instructions, must not become slow. An instruction behind a branch
+  ahead changes, and another such branch is at the end of a page. The guest
+  runs 2,048 random programs, and each of them again in such a way that an
+  instruction only
   shares a block with up to two branches before it. Registers, flags, memory
   and the fault at the end have to be the same. Finally, it runs the same
   code with VFP switched on and off, in ARM and Thumb state. A fourth
