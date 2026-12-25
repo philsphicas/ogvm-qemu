@@ -297,10 +297,12 @@ name. Keep the previous build for instances that require that board.
   use up the time that the other one needs. With 0096, once a wait has taken
   100 microseconds, the vCPU sleeps for another 100 at each of these
   instructions. It then notices the end of the wait, or an interrupt, about
-  that much later than before. QEMU takes them for one wait if they follow each
-  other, or the last sleep, within 2 microseconds and `r0` to `r14` stay the
-  same. So a loop that changes one of these registers each time, for example
-  because it counts or reads the clock, keeps its host CPU busy, as before.
+  that much later than before. Another vCPU that flushes the TLBs of all vCPUs
+  may have to wait for the end of such a sleep, too. QEMU takes these
+  instructions for one wait if they follow each other, or the last sleep,
+  within 2 microseconds and `r0` to `r14` stay the same. So a loop that changes
+  one of these registers each time, for example because it counts or reads the
+  clock, keeps its host CPU busy, as before.
 - **Neon.** 0062 to 0065 are for the code in which the OpenSSL of a CM8148
   spends most of its time when it generates an RSA key. It does that three
   times during the first setup. 0063 needs a host with AVX. Without it, the
@@ -321,7 +323,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-c17c74524c36`. The archive's full SHA256 is in
+`10.0.16-335cd93a3786`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):

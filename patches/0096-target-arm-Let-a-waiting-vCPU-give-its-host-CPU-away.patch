@@ -27,7 +27,9 @@ Nobody has to wake the vCPU: a timer ends each step, and then the guest
 goes on and looks again. If it looks after each hint, it sees a condition
 that stays true after one step at most. If the vCPU has been asked to
 leave its code, for example for an interrupt, it does not begin another
-step. How long a step takes in the end depends on the host.
+step, but it finishes the current one first. So another vCPU that flushes
+the TLBs of all vCPUs may have to wait for that. How long a step takes in
+the end depends on the host.
 
 A guest that only waits usually comes back to the hint with the same
 values in r0 to r14. If one has changed, or if more than 2 us have passed
