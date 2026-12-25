@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus seventy-two patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus seventy-three patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the builds it
 pins, checks them against the SHA256 sums pinned in ogvm and installs them
 at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
@@ -100,6 +100,7 @@ name. Keep the previous build for instances that require that board.
 | 0092 | Run the ARM instructions `UADD8` and `SEL`, which string functions use, without calling a C function. |
 | 0093 | Test with one host instruction less whether the vCPU has to leave translated code, at the start of an ARM block. |
 | 0094 | Go on with an ARM block at the target of an unconditional branch that leads ahead on the same page. |
+| 0095 | Let ARM calls note where they return to, so that returns usually find their translated block without a lookup. |
 
 ### ARM translation tradeoffs
 
@@ -208,6 +209,22 @@ name. Keep the previous build for instances that require that board.
   page, and it no longer leads to a block that QEMU has discarded. A new ASID
   clears all entries for user mode. Since 0082, blocks usually do this check
   themselves, and call shared code only if they do not find the target.
+- **Returns.** On a CM8148, 44% of the computed branches in programs and 77%
+  in the kernel are returns from functions. With 0095, `BL` and `BLX` put the
+  return address on a small stack in the CPU state. Once QEMU has linked the
+  call to the translated code there, they also note the address of that code,
+  and a return that finds its address on top goes straight to it. A return to
+  another address looks among the recent targets, now in shared code. Each
+  vCPU has eight such stacks of 16 entries, which take 2 KiB. Each one is for
+  one combination of flags that code is translated for. Calls under any
+  further one are not noted. All translated code of a CM8148 takes about 6%
+  more memory, because each call has more to do. A flush of a page removes the
+  entries for it from the stacks. A flush of the whole TLB, a new ASID, a reset
+  and a breakpoint remove all. When QEMU discards a block that a call has been
+  linked to, it also asks all other vCPUs to leave translated code for a moment
+  and to forget their calls. When the first of `one-insn-per-tb` and the logs
+  `exec`, `cpu` and `nochain` is switched on while the VM runs, or the last of
+  them off, QEMU discards all blocks.
 - **Cost of jumps between pages.** Each ARM vCPU needs about 260 KiB for the
   table since 0055, 144 KiB for the recent targets since 0082 and 32 KiB to
   list its records. The records themselves need 8 MiB of address space, but
@@ -291,7 +308,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-1440634c9e90`. The archive's full SHA256 is in
+`10.0.16-de5c5b9f4b03`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
