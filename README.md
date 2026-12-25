@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus seventy-four patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus seventy-five patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the builds it
 pins, checks them against the SHA256 sums pinned in ogvm and installs them
 at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
@@ -13,7 +13,7 @@ the CM8148, and still QEMU 9.2.4 for the OM22xx.
 | Appliance | Machine | Execution |
 |-----------|---------|-----------|
 | CM8148 | `virt-8.2`, `cortex-a15` | ARMv7 system emulation under TCG, with a kernel built for `virt` |
-| OM22xx | `pc-q35-8.2` | x86_64, with KVM where available |
+| OM22xx | `pc-q35-8.2` | x86_64 under KVM, which ogvm requires |
 
 This build **does not provide `armada388`**. Its board model, interrupt
 controller, timers, Ethernet and PCIe devices, SPI/TPM transport, SD card
@@ -102,6 +102,7 @@ name. Keep the previous build for instances that require that board.
 | 0094 | Go on with an ARM block at the target of an unconditional branch that leads ahead on the same page. |
 | 0095 | Let ARM calls note where they return to, so that returns usually find their translated block without a lookup. |
 | 0096 | Let an ARM vCPU that waits for another one in a loop with `WFE` or `YIELD` sleep in short steps, once that has taken 100 microseconds. |
+| 0097 | Fix an upstream bug: a write to code could go unnoticed if another vCPU was just translating it, and the old code kept running. |
 
 ### ARM translation tradeoffs
 
@@ -311,19 +312,31 @@ name. Keep the previous build for instances that require that board.
 - **Code shared with x86.** `qemu-system-x86_64` also shares parts of 0049
   (the count of used TLB entries), 0051 (the flush for a watchpoint),
   0052 (the order of the TLB descriptors, and additions to a value in the
-  CPU state) and 0084 (which one of several equal values the optimizer
-  takes), and all of 0074, 0076, 0077 and 0083. It uses them only under TCG.
+  CPU state), 0084 (which one of several equal values the optimizer takes)
+  and 0097 (all but the flat TLB), and all of 0074, 0076, 0077 and 0083. It
+  uses them only under TCG, except for one barrier of 0097: that also runs
+  under KVM when a device or a debugger writes to memory whose writes are
+  logged.
 - **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037,
-  0038, 0067, 0074 and 0085 fix. The fixes in 0031, 0037 and 0038 are compiled only
-  into `qemu-system-arm`. `qemu-system-x86_64` still has these three faults,
-  but only under TCG, not under KVM. As in upstream QEMU, a write to code can
-  still be missed if another vCPU translates the same code at that moment;
-  0038 describes both cases.
+  0038, 0067, 0074, 0085 and 0097 fix. The fixes in 0031 and 0037 are
+  compiled only into `qemu-system-arm`. `qemu-system-x86_64` still has these
+  two faults, but only under TCG, not under KVM. Since 0097, it has the fix in
+  0038 as well.
+- **Writes to code.** With 0097, a write to code can still be missed if
+  another vCPU translates that code after the store has looked at the TLB, but
+  before it writes. These are only a few host instructions, so that hardly
+  happens unless the host stops the thread right there. x86 guests under TCG
+  have one more case: a few instructions such as `FXSAVE`, for which QEMU
+  writes to the memory directly.
+- **Code and page tables in one page.** An x86 guest under TCG can hang if it
+  has both in the same page. The header of 0097 describes when. Upstream QEMU
+  has this fault, too, but only if the page already has another block. Since
+  0097, the first one is enough.
 
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-335cd93a3786`. The archive's full SHA256 is in
+`10.0.16-c7a83a8a9b1a`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -418,8 +431,12 @@ packages:
   words at any address around the end of a page, writes to a page with code
   through three addresses, also with `STREX`, and lets the two CPUs wait for
   an interrupt from each other 200 times. After that, both add to the same
-  number at the same time. Then CPU 0 waits for CPU 1 with all forms of `WFE`
-  and `YIELD`. Long waits must not keep the host CPU busy, and an interrupt has
+  number at the same time. CPU 0 overwrites an instruction 1,152 times while
+  CPU 1 runs it. Each time, once the cache maintenance is complete, CPU 1 has
+  to run the new one. At first, a function returns to this instruction. Later,
+  its page has no other code but the return after it, and every other write
+  takes two stores. Then CPU 0 waits for CPU 1 with all forms of `WFE` and
+  `YIELD`. Long waits must not keep the host CPU busy, and an interrupt has
   to end them soon. Short waits, and loops that do something useful between
   these instructions, must not become slow. An instruction behind a branch
   ahead changes, and another such branch is at the end of a page. The guest
