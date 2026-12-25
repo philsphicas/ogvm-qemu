@@ -17,6 +17,7 @@
     .equ PAGE_END, 0x42401000        @ random programs: code below, data around it
     .equ ON,       0x40000000        @ FPEXC with VFP switched on
     .equ COUNT,    20000             @ how often each CPU adds to counter
+    .equ MS,       62500             @ ticks of the virtual counter
     @ ARMv7 short descriptors: shareable normal memory, RW at both PLs.
     .equ SECTION,  0x11c0e
     .equ SMALL,    0x47e
@@ -320,6 +321,39 @@
     bne     1b
     subs    r3, r3, #1
     bne     1b
+    .endm
+
+    @ Set r0 to the ticks since the time at stamp.
+    .macro since_stamp
+    dmb     ish
+    isb
+    mrrc    p15, 1, r0, r1, c14      @ CNTVCT
+    ldr     r1, =stamp
+    ldr     r1, [r1]
+    sub     r0, r0, r1
+    .endm
+
+    @ Count a wait in r8 if it has ended more than 4 ms after that time.
+    .macro count_late
+    since_stamp
+    ldr     r1, =4*MS
+    cmp     r0, r1
+    addhi   r8, r8, #1
+    .endm
+
+    @ Wait with \hint until the phase is r3, and count the rounds at r2. The
+    @ registers have the same values at each hint, unless it changes one.
+    .macro wait_with hint
+    b       2f
+1:  \hint
+2:  ldr     r0, [r2]
+    add     r0, r0, #1
+    str     r0, [r2]
+    ldr     r0, [r10]
+    cmp     r0, r3
+    mov     r0, #0
+    bne     1b
+    bx      lr
     .endm
 
     @ Check that \routine lets a pending interrupt in at once.
@@ -1494,6 +1528,8 @@ program_done:
     ldr     r1, =2*COUNT
     cmp     r0, r1
     bne     fail
+    b       hints
+hints_done:
 
     @ MSR CPSR_c also changes the mode, and SVC saves the mask.
     mov     lr, #1
@@ -1740,7 +1776,36 @@ secondary:
     wait_for 7
     count
     signal  8
-    b       2b
+    @ Each time that CPU 0 sets another odd phase, be busy for 5 ms and note
+    @ the time. Then interrupt CPU 0 if the phase has bit 8, or else set the
+    @ next phase.
+    ldr     r9, =stamp
+    mov     r6, #0
+4:  yield
+    ldr     r0, [r10]
+    cmp     r0, #0x200
+    beq     2b
+    tst     r0, #1
+    cmpne   r0, r6
+    beq     4b
+    mov     r6, r0
+    mrrc    p15, 1, r2, r3, c14      @ CNTVCT
+    ldr     r3, =5*MS
+5:  mov     r1, #1000
+6:  subs    r1, r1, #1
+    bne     6b
+    mrrc    p15, 1, r0, r1, c14
+    sub     r1, r0, r2
+    cmp     r1, r3
+    blo     5b
+    str     r0, [r9]
+    dsb     ish
+    tst     r6, #0x100
+    addeq   r0, r6, #1
+    streq   r0, [r10]
+    movne   r0, #0x10000             @ SGI 0 to CPU 0
+    strne   r0, [r8]
+    b       4b
 
 enable_mmu:
     dsb     sy
@@ -2330,6 +2395,176 @@ wait_irq:
     beq     wait_irq
     bx      lr
 
+    @ Guests run WFE and YIELD in loops that wait for another CPU. When such
+    @ a wait has taken 0.1 ms, QEMU sleeps for another 0.1 ms at each hint.
+hints:
+    @ Registers and flags survive all ARM forms, also those that are skipped.
+    mov     r12, #0
+1:  msr     apsr_nzcvq, r12
+    .irp    n, 0, 1, 2, 3, 4, 5, 6, 8, 9
+    add     r\n, r12, #\n
+    .endr
+    wfe
+    yieldeq
+    wfene
+    yieldcs
+    wfemi
+    yieldvc
+    mrs     lr, apsr
+    .irp    n, 0, 1, 2, 3, 4, 5, 6, 8, 9
+    sub     r\n, r\n, r12
+    cmp     r\n, #\n
+    bne     fail
+    .endr
+    and     lr, lr, #0xf0000000
+    cmp     lr, r12
+    bne     fail
+    adds    r12, r12, #0x10000000
+    bcc     1b
+    mov     r4, #0                   @ for irq
+
+    @ Wait for CPU 1 with each routine at waits, while it is busy for 5 ms.
+    @ The first one changes a register in each round, so QEMU never sleeps
+    @ there. The next six use WFE and the last six YIELD. If QEMU did not
+    @ sleep there either, six of them would need about six times as many
+    @ rounds as the first one. Allow four times as many.
+    mov     r8, #0
+    mov     r9, #0
+    ldr     r2, =counter
+    str     r9, [r2]
+    ldr     r6, =waits
+1:  ldr     r1, [r6], #4
+    ldr     r3, [r10]
+    add     r3, r3, #1               @ odd: CPU 1 begins
+    str     r3, [r10]
+    add     r3, r3, #1               @ CPU 1 is done
+    blx     r1
+    count_late
+    ldr     r0, [r2]
+    cmp     r9, #0
+    bne     2f
+    mov     r9, #0xc000              @ in case there are very few rounds
+    add     r9, r9, r0, lsl #2       @ that was the first one
+    b       3f
+2:  cmp     r0, r9
+    bhi     fail
+    ldr     r0, =waits_yield
+    cmp     r6, r0
+    bne     4f
+3:  mov     r0, #0
+    str     r0, [r2]
+4:  ldr     r0, =waits_end
+    cmp     r6, r0
+    bne     1b
+
+    @ Let CPU 1 interrupt 16 such waits. They have 256 hints in a row, which
+    @ usually are in one block, and QEMU takes an interrupt only between
+    @ blocks. If it slept at the hints that are left then, most of these waits
+    @ would end more than 4 ms late. A few may, because of the host.
+    mov     r9, #16
+    ldr     r5, [r10]
+    add     r5, r5, #0x100
+    add     r5, r5, #1
+1:  mov     r3, #0
+    mov     r6, #0xff
+    str     r5, [r10]
+    cpsie   i
+    bl      many_hints
+    cpsid   i
+    count_late
+    add     r5, r5, #2
+    subs    r9, r9, #1
+    bne     1b
+    cmp     r8, #8
+    bhs     fail
+
+    @ QEMU must not take short waits, or a loop that does something useful,
+    @ for one long wait. The first 15 loops have two hints in each round, and
+    @ change one of r0 to r14 after them. In the last loop, the hints are at
+    @ least 5 us apart. If QEMU slept in one of them, that would take about
+    @ 0.4 s or more. Try up to three times, because the host may stop QEMU
+    @ for a while.
+    ldr     r2, =scratch
+    mov     r0, #3
+    str     r0, [r2]
+4:  ldr     r2, =stamp
+    mrrc    p15, 1, r0, r1, c14
+    str     r0, [r2]
+    .irp    n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14
+    mov     r\n, #8000
+1:  subs    r\n, r\n, #1
+    wfe
+    yield
+    bne     1b
+    .endr
+    ldr     r2, =counter
+    mov     r0, #4000
+    str     r0, [r2]
+1:  mrrc    p15, 1, r0, r1, c14
+    add     r3, r0, #MS/200
+2:  mov     r1, #100
+3:  subs    r1, r1, #1
+    bne     3b
+    mrrc    p15, 1, r0, r1, c14
+    cmp     r0, r3
+    bmi     2b
+    ldr     r0, [r2]
+    subs    r0, r0, #1
+    str     r0, [r2]
+    mov     r0, #0
+    mov     r1, #0
+    mov     r3, #0
+    wfe
+    bne     1b
+    since_stamp
+    ldr     r1, =300*MS
+    cmp     r0, r1
+    blo     5f
+    ldr     r2, =scratch
+    ldr     r0, [r2]
+    subs    r0, r0, #1
+    str     r0, [r2]
+    bne     4b
+    b       fail
+
+    @ CPU 1 has nothing left to do.
+5:  ldr     r7, =GIC+0x10000
+    ldr     r10, =phase
+    mov     r11, #UART
+    mov     r0, #0x200
+    str     r0, [r10]
+    b       hints_done
+    .ltorg
+
+wait_counting:
+    wait_with "wfe; add r1, r1, #1"
+wait_wfe:
+    wait_with wfe
+wait_wfene:
+    wait_with wfene
+wait_yield:
+    wait_with yield
+wait_yieldne:
+    wait_with yieldne
+waits:
+    .word   wait_counting
+    .word   wait_wfe, wait_wfene
+    .word   thumb_wfe, thumb_wfene, thumb_wfe_w, thumb_wfene_w
+waits_yield:
+    .word   wait_yield, wait_yieldne
+    .word   thumb_yield, thumb_yieldne, thumb_yield_w, thumb_yieldne_w
+waits_end:
+
+    @ Loop until the handler changes r6.
+    .balign 2048
+many_hints:
+    .rept   256
+    wfe
+    .endr
+    cmp     r6, #0xff
+    beq     many_hints
+    bx      lr
+
     @ An undefined instruction: count it in r12 and note r1 in r9. Switch
     @ VFP on, clear FPSCR, and run the instruction again.
 undef:                               @ uses SP_und, which is free
@@ -2528,6 +2763,33 @@ add_eight_thumb:
     adds    r1, r1, #8
     bx      lr
 
+    @ See hints. Each instruction has 16 or 32 bits.
+    .balign 4
+    .thumb_func
+thumb_wfe:
+    wait_with wfe.n
+    .thumb_func
+thumb_wfene:
+    wait_with "it ne; wfene.n"
+    .thumb_func
+thumb_wfe_w:
+    wait_with wfe.w
+    .thumb_func
+thumb_wfene_w:
+    wait_with "it ne; wfene.w"
+    .thumb_func
+thumb_yield:
+    wait_with yield.n
+    .thumb_func
+thumb_yieldne:
+    wait_with "it ne; yieldne.n"
+    .thumb_func
+thumb_yield_w:
+    wait_with yield.w
+    .thumb_func
+thumb_yieldne_w:
+    wait_with "it ne; yieldne.w"
+
     @ If r0 is 0, make a system call. Return 2 in r1 after that, or else 5.
     @ Both would be 7 if the state of the IT block were lost.
     .thumb_func
@@ -2592,4 +2854,5 @@ alias_pt: .space 1024
 phase:    .space 4
 scratch:  .space 4
 counter:  .space 4
+stamp:    .space 4
 frame:    .space 32
