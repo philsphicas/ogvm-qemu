@@ -1,0 +1,724 @@
+accel/tcg: notice stores to code that another vCPU is translating
+
+When a guest overwrites code, QEMU discards the blocks that were made
+from the old bytes. QEMU 10.0.16 can miss some if another vCPU
+translates the same code at that moment. They then keep running the old
+code, even after the guest's cache maintenance. There are two cases,
+which 0038 left open. The first one happens more often since 0095.
+
+- A store discards the blocks first and changes the memory after that.
+  In between, another vCPU may translate the old bytes again.
+
+- A page is protected only when its first block is complete. While that
+  block is being translated, a store to its code goes unnoticed.
+
+Reverse the order on both sides. The translator now protects a page
+before it reads the first insn from it, as user mode already does. As
+before, it keeps the page locked until other vCPUs can find the block.
+A store changes the memory first and looks at its TLB entry after that.
+If the entry allows the store without further work, the page was not
+protected yet, so whoever translates code from it later reads the new
+bytes. If not, the store waits for the lock and discards the blocks that
+it finds then. Each side has a full barrier between its two steps, so
+they cannot miss each other.
+
+That is only true with the checks of 0038. Without them, a vCPU can
+remove TLB_NOTDIRTY, or add an entry without it, right after another one
+has protected the page. So all builds have these checks now, not only
+those with direct links.
+
+If a store of an x86 or s390x guest changes the block that is running,
+the insn has to be restarted before the memory changes. So if that block
+is on the page that is written, the store also discards blocks before it
+writes.
+
+Some helpers write to the memory of the host directly, for example those
+for DC ZVA on AArch64, FXSAVE on x86 and MVC on s390x. They keep the old
+order, so the first case remains for them.
+
+A store does not always look at its entry again, because the barrier
+takes time. It does so if it found TLB_NOTDIRTY the first time, after a
+miss in the TLB or in the flat TLB of 0078, and if it goes to two pages.
+In the last case, each page is done as soon as its bytes are stored.
+Atomic operations in C functions always look again, because on an x86
+host they are barriers anyway.
+
+A guest may change one insn with two stores, and another vCPU may
+translate the code again right after the first one. So a store that
+discards blocks after its write leaves TLB_NOTDIRTY set, and no entry
+for stores in the flat TLB. Then the next store through that TLB entry
+looks again, too.
+
+One window stays open. Except for atomic operations in C functions, a
+store that found a valid entry does not look again. If another vCPU
+protects the page and reads the old bytes between that look and the
+store, the store goes unnoticed. These are only a few host insns, or a
+few dozen for an STM or VSTM, which looks once for all its registers. So
+that is unlikely unless the host interrupts the thread right there.
+Without the flat TLB, it takes longer if the page has a watchpoint for
+writes, because the store checks that in between. To close this window,
+too, the translator would have to wait until all other vCPUs have left
+translated code whenever it protects a page. For dirty logging, which
+starts far less often, tcg_log_global_after_sync() does that.
+
+An x86 guest can hang if a page has both code and a page table, and an
+insn goes on from there to a page that this table maps. The page walk
+asks for write access to the table, and waits for the lock that the
+translator holds. QEMU already had this fault, but only if an earlier
+block had protected the page. Now the first block is enough.
+
+The bits for the display and for migration are now set after the store,
+too. That is safe, since both clear them before they read the page.
+Devices and debuggers that finish a write with
+invalidate_and_set_dirty() already write first. They only get the
+barrier.
+---
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1560,12 +1560,10 @@ static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
+                                          vaddr addr, ram_addr_t ram_page)
+ {
+     if (tlb_entry->addr_write == (addr | TLB_NOTDIRTY)) {
+-#ifdef TCG_A32_LINKS
+         /* Another MMU index may map the same address to a different page. */
+         if (addr + full->xlat_section != ram_page) {
+             return;
+         }
+-#endif
+         tlb_entry->addr_write = addr;
+     }
+ }
+@@ -1580,7 +1578,6 @@ static void tlb_set_dirty(CPUState *cpu, vaddr addr, ram_addr_t ram_addr)
+ 
+     addr &= TARGET_PAGE_MASK;
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+-#ifdef TCG_A32_LINKS
+     /*
+      * Another vCPU may have protected the page since the caller looked. It
+      * clears the dirty bit before it takes this lock to set TLB_NOTDIRTY. So
+@@ -1590,7 +1587,6 @@ static void tlb_set_dirty(CPUState *cpu, vaddr addr, ram_addr_t ram_addr)
+         qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+         return;
+     }
+-#endif
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+         CPUTLBDesc *d = &cpu->neg.tlb.d[mmu_idx];
+ 
+@@ -1712,18 +1708,8 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+     if (is_ram) {
+         iotlb = memory_region_get_ram_addr(section->mr) + xlat;
+         assert(!(iotlb & ~TARGET_PAGE_MASK));
+-        /*
+-         * Computing is_clean is expensive; avoid all that unless
+-         * the page is actually writable.
+-         */
+-        if (prot & PAGE_WRITE) {
+-            if (section->readonly) {
+-                write_flags |= TLB_DISCARD_WRITE;
+-#ifndef TCG_A32_LINKS
+-            } else if (cpu_physical_memory_is_clean(iotlb)) {
+-                write_flags |= TLB_NOTDIRTY;
+-#endif
+-            }
++        if ((prot & PAGE_WRITE) && section->readonly) {
++            write_flags |= TLB_DISCARD_WRITE;
+         }
+     } else {
+         /* I/O or ROMD */
+@@ -1754,13 +1740,15 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+      */
+     qemu_spin_lock(&tlb->c.lock);
+ 
+-#ifdef TCG_A32_LINKS
+-    /* Under the lock, for the same reason as in tlb_set_dirty(). */
++    /*
++     * Look at the dirty bits under the lock, for the same reason as in
++     * tlb_set_dirty(). Computing is_clean is expensive; avoid all that
++     * unless the page is actually writable.
++     */
+     if (is_ram && (prot & PAGE_WRITE) && !section->readonly &&
+         cpu_physical_memory_is_clean(iotlb)) {
+         write_flags |= TLB_NOTDIRTY;
+     }
+-#endif
+ 
+     /* Note that the tlb is no longer clean.  */
+     tlb->c.dirty |= 1 << mmu_idx;
+@@ -1988,14 +1976,15 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
+     return false;
+ }
+ 
+-static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+-                           CPUTLBEntryFull *full, uintptr_t retaddr)
++static void notdirty_write_ram(CPUState *cpu, vaddr mem_vaddr, unsigned size,
++                               ram_addr_t ram_addr, uintptr_t retaddr)
+ {
+-    ram_addr_t ram_addr = mem_vaddr + full->xlat_section;
++    bool code = !cpu_physical_memory_get_dirty_flag(ram_addr,
++                                                    DIRTY_MEMORY_CODE);
+ 
+     trace_memory_notdirty_write_access(mem_vaddr, ram_addr, size);
+ 
+-    if (!cpu_physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
++    if (code) {
+         tb_invalidate_phys_range_fast(ram_addr, size, retaddr);
+     }
+ 
+@@ -2005,6 +1994,14 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+      */
+     cpu_physical_memory_set_dirty_range(ram_addr, size, DIRTY_CLIENTS_NOCODE);
+ 
++    if (code) {
++        /*
++         * Keep the notdirty callback for the next write, too: another vCPU
++         * may be about to translate the code again.
++         */
++        return;
++    }
++
+     /* We remove the notdirty callback only if the code has been flushed. */
+     if (!cpu_physical_memory_is_clean(ram_addr)) {
+         trace_memory_notdirty_set_dirty(mem_vaddr);
+@@ -2012,6 +2009,38 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+     }
+ }
+ 
++static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
++                           CPUTLBEntryFull *full, uintptr_t retaddr)
++{
++    notdirty_write_ram(cpu, mem_vaddr, size, mem_vaddr + full->xlat_section,
++                       retaddr);
++}
++
++#ifdef TARGET_HAS_PRECISE_SMC
++/*
++ * If a store is about to change the TB that is running, restart the insn in a
++ * TB of its own. That has to come before the store. Everything else is up to
++ * mmu_stored() or atomic_mmu_stored() after it.
++ */
++static void precise_smc_write(vaddr addr, unsigned size,
++                              CPUTLBEntryFull *full, uintptr_t ra)
++{
++    ram_addr_t ram_addr = addr + full->xlat_section;
++    TranslationBlock *tb;
++
++    if (cpu_physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
++        return;
++    }
++
++    /* Do not go through all TBs of the page if this one is not among them. */
++    tb = ra ? tcg_tb_lookup(ra) : NULL;
++    if (tb && (!((tb_page_addr0(tb) ^ ram_addr) & TARGET_PAGE_MASK) ||
++               !((tb_page_addr1(tb) ^ ram_addr) & TARGET_PAGE_MASK))) {
++        tb_invalidate_phys_range_fast(ram_addr, size, ra);
++    }
++}
++#endif
++
+ static int probe_access_internal(CPUState *cpu, vaddr addr,
+                                  int fault_size, MMUAccessType access_type,
+                                  int mmu_idx, bool nonfault,
+@@ -2266,6 +2295,10 @@ typedef struct MMULookupPageData {
+     CPUTLBEntryFull *full;
+     void *haddr;
+     vaddr addr;
++    /*
++     * For a store, TLB_NOTDIRTY tells mmu_stored() to look at the TLB again.
++     * So it is also set if the flags of the entry may be too old by then.
++     */
+     int flags;
+     int size;
+ } MMULookupPageData;
+@@ -2312,6 +2345,10 @@ static bool mmu_lookup1(CPUState *cpu, MMULookupPageData *data, MemOp memop,
+             entry = tlb_entry(cpu, mmu_idx, addr);
+         }
+         tlb_addr = tlb_read_idx(entry, access_type) & ~TLB_INVALID_MASK;
++        if (access_type == MMU_DATA_STORE) {
++            /* This took a while, so mmu_stored() has to look again. */
++            tlb_addr |= TLB_NOTDIRTY;
++        }
+     }
+ 
+     full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
+@@ -2353,7 +2390,7 @@ static bool mmu_lookup1(CPUState *cpu, MMULookupPageData *data, MemOp memop,
+  * @ra: return address into tcg generated code, or 0
+  *
+  * Trigger watchpoints for @data.addr:@data.size;
+- * record writes to protected clean pages.
++ * restart the insn if it is about to change the TB that is running.
+  */
+ static void mmu_watch_or_dirty(CPUState *cpu, MMULookupPageData *data,
+                                MMUAccessType access_type, uintptr_t ra)
+@@ -2370,11 +2407,15 @@ static void mmu_watch_or_dirty(CPUState *cpu, MMULookupPageData *data,
+         flags &= ~TLB_WATCHPOINT;
+     }
+ 
+-    /* Note that notdirty is only set for writes. */
+-    if (flags & TLB_NOTDIRTY) {
+-        notdirty_write(cpu, addr, size, full, ra);
+-        flags &= ~TLB_NOTDIRTY;
++#ifdef TARGET_HAS_PRECISE_SMC
++    /*
++     * Note that notdirty is only set for writes. After a miss in the TLB, it
++     * is set for pages without RAM, too: see mmu_lookup1().
++     */
++    if ((flags & TLB_NOTDIRTY) && !(flags & (TLB_MMIO | TLB_DISCARD_WRITE))) {
++        precise_smc_write(addr, size, full, ra);
+     }
++#endif
+     data->flags = flags;
+ }
+ 
+@@ -2382,10 +2423,11 @@ static void mmu_watch_or_dirty(CPUState *cpu, MMULookupPageData *data,
+ /*
+  * Return the host address of an access within one page that needs nothing
+  * from the TLB, or NULL. If there is no entry yet, a short walk through the
+- * guest's page tables makes one, without filling the TLB.
++ * guest's page tables makes one, without filling the TLB. The caller gets
++ * @flags as from mmu_lookup1().
+  */
+ static void *flat_lookup(CPUState *cpu, int mmu_idx, vaddr addr, MemOp memop,
+-                         MMUAccessType type)
++                         MMUAccessType type, int *flags)
+ {
+     const int level = flat_level(mmu_idx);
+     const ARMWalkRAM *ram = &env_archcpu(cpu_env(cpu))->walk_ram;
+@@ -2405,6 +2447,7 @@ static void *flat_lookup(CPUState *cpu, int mmu_idx, vaddr addr, MemOp memop,
+                             qatomic_read(&flat->store[page]) :
+                             qatomic_read(&flat->load[page]));
+     if (!(sum >> 31)) {
++        *flags = 0;
+         return flat_ram.host + sum;
+     }
+ 
+@@ -2439,9 +2482,95 @@ static void *flat_lookup(CPUState *cpu, int mmu_idx, vaddr addr, MemOp memop,
+     flat_set_locked(cpu, level, page, ofs & TARGET_PAGE_MASK,
+                     full.prot & PAGE_READ, store);
+     qemu_spin_unlock(&tlb->c.lock);
++    *flags = type == MMU_DATA_STORE ? TLB_NOTDIRTY : 0;
+     return flat_ram.host + ofs;
+ }
++
++/* Return true if the flat TLB has an entry for stores from @addr to @haddr. */
++static inline bool flat_stores_to(CPUState *cpu, int mmu_idx, vaddr addr,
++                                  const void *haddr)
++{
++    const int level = flat_level(mmu_idx);
++    uint32_t page = (uint32_t)addr >> 12, sum;
++
++    if (level < 0) {
++        return false;
++    }
++    sum = (uint32_t)addr +
++          qatomic_read(&flat_owner(cpu)->flat[level].store[page]);
++    return !(sum >> 31) && flat_ram.host + sum == haddr;
++}
++#else
++static inline bool flat_stores_to(CPUState *cpu, int mmu_idx, vaddr addr,
++                                  const void *haddr)
++{
++    return false;
++}
++#endif
++
++/*
++ * Return true if the TLB has an entry for stores from @addr to @haddr without
++ * TLB_NOTDIRTY.
++ */
++static inline bool tlb_stores_to(CPUState *cpu, int mmu_idx, vaddr addr,
++                                 const void *haddr)
++{
++    const CPUTLBEntry *te = tlb_entry(cpu, mmu_idx, addr);
++    uint64_t tlb_addr = tlb_addr_write(te);
++
++    return tlb_hit_page(tlb_addr, addr & TARGET_PAGE_MASK) &&
++           !(tlb_addr & TLB_NOTDIRTY) &&
++           (uintptr_t)addr + te->addend == (uintptr_t)haddr;
++}
++
++/* The part of mmu_stored() for pages that may have code. */
++static void mmu_stored_slow(CPUState *cpu, MMULookupPageData *data,
++                            int mmu_idx)
++{
++    /* Pairs with the barrier in page_protect_code(). */
++    smp_mb();
++
++    /* One entry that still allows the store is enough: see mmu_stored(). */
++    if (flat_stores_to(cpu, mmu_idx, data->addr, data->haddr)) {
++        return;
++    }
++    if (!tlb_stores_to(cpu, mmu_idx, data->addr, data->haddr)) {
++        /* No return address: the insn must not be restarted any more. */
++        notdirty_write_ram(cpu, data->addr, data->size,
++                           qemu_ram_addr_from_host_nofail(data->haddr), 0);
++    }
++#ifdef ARM_TCG_FLAT_TLB
++    if (flat_level(mmu_idx) >= 0) {
++        flat_fill(cpu, flat_level(mmu_idx), mmu_idx, data->addr);
++    }
+ #endif
++}
++
++/**
++ * mmu_stored: complete a store to one page
++ * @cpu: generic cpu state
++ * @data: the result of the lookup
++ * @mmu_idx: virtual address context
++ *
++ * If the page has code, invalidate what was translated from the old bytes.
++ * Do that only now that the new ones are in memory. Otherwise, another vCPU
++ * could translate the old ones again in between, and nothing would invalidate
++ * that block.
++ *
++ * Before a vCPU reads code, it removes the entries for stores to that page
++ * from the TLBs of all vCPUs, or sets TLB_NOTDIRTY there. So if there is still
++ * an entry without that flag after the store, whoever translates code of this
++ * page reads the new bytes. What remains are the few host insns from reading a
++ * valid entry to the store, here and in translated code: another vCPU would
++ * have to protect the page and read its code within them.
++ */
++static inline void mmu_stored(CPUState *cpu, MMULookupPageData *data,
++                              int mmu_idx)
++{
++    if (unlikely(data->flags & TLB_NOTDIRTY)) {
++        mmu_stored_slow(cpu, data, mmu_idx);
++    }
++}
+ 
+ /**
+  * mmu_lookup: translate page(s)
+@@ -2474,10 +2603,10 @@ static bool mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+ 
+     if (likely(!crosspage)) {
+ #ifdef ARM_TCG_FLAT_TLB
+-        l->page[0].haddr = flat_lookup(cpu, l->mmu_idx, addr, l->memop, type);
++        l->page[0].haddr = flat_lookup(cpu, l->mmu_idx, addr, l->memop, type,
++                                       &l->page[0].flags);
+         if (likely(l->page[0].haddr)) {
+             l->page[0].full = NULL;
+-            l->page[0].flags = 0;
+             return false;
+         }
+ #endif
+@@ -2492,7 +2621,12 @@ static bool mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+         }
+ #ifdef ARM_TCG_FLAT_TLB
+         if (flat_level(l->mmu_idx) >= 0) {
+-            flat_fill(cpu, flat_level(l->mmu_idx), l->mmu_idx, addr);
++            if (type == MMU_DATA_STORE) {
++                /* mmu_stored() fills the flat TLB. */
++                l->page[0].flags |= TLB_NOTDIRTY;
++            } else {
++                flat_fill(cpu, flat_level(l->mmu_idx), l->mmu_idx, addr);
++            }
+         }
+ #endif
+     } else {
+@@ -2516,6 +2650,14 @@ static bool mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+             mmu_watch_or_dirty(cpu, &l->page[0], type, ra);
+             mmu_watch_or_dirty(cpu, &l->page[1], type, ra);
+         }
++        if (type == MMU_DATA_STORE) {
++            /*
++             * Before the store gets to the second page, it may have filled the
++             * TLB, invalidated code or written to a device.
++             */
++            l->page[0].flags |= TLB_NOTDIRTY;
++            l->page[1].flags |= TLB_NOTDIRTY;
++        }
+ 
+         /*
+          * Since target/sparc is the only user of TLB_BSWAP, and all
+@@ -2552,7 +2694,11 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+ #ifdef ARM_TCG_FLAT_TLB
+     /* An entry for stores means that loads are allowed, too. */
+     if (!(addr & (size - 1)) && QTAILQ_EMPTY(&cpu->watchpoints)) {
+-        hostaddr = flat_lookup(cpu, mmu_idx, addr, mop, MMU_DATA_STORE);
++        int flags;
++
++        /* Whatever the flags are, atomic_mmu_stored() looks again. */
++        hostaddr = flat_lookup(cpu, mmu_idx, addr, mop, MMU_DATA_STORE,
++                               &flags);
+         if (hostaddr) {
+             return hostaddr;
+         }
+@@ -2621,9 +2767,11 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+     hostaddr = (void *)((uintptr_t)addr + tlbe->addend);
+     full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
+ 
++#ifdef TARGET_HAS_PRECISE_SMC
+     if (unlikely(tlb_addr & TLB_NOTDIRTY)) {
+-        notdirty_write(cpu, addr, size, full, retaddr);
++        precise_smc_write(addr, size, full, retaddr);
+     }
++#endif
+ 
+     if (unlikely(tlb_addr & TLB_FORCE_SLOW)) {
+         int wp_flags = 0;
+@@ -2646,6 +2794,21 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+     cpu_loop_exit_atomic(cpu, retaddr);
+ }
+ 
++/* Complete an atomic operation on @haddr, as mmu_stored() does for a store. */
++static inline void atomic_mmu_stored(CPUState *cpu, vaddr addr, MemOpIdx oi,
++                                     void *haddr, int size)
++{
++    int mmu_idx = get_mmuidx(oi);
++
++    /* Pairs with the barrier in page_protect_code(). */
++    smp_mb__after_rmw();
++    if (unlikely(!flat_stores_to(cpu, mmu_idx, addr, haddr) &&
++                 !tlb_stores_to(cpu, mmu_idx, addr, haddr))) {
++        notdirty_write_ram(cpu, addr, size,
++                           qemu_ram_addr_from_host_nofail(haddr), 0);
++    }
++}
++
+ /*
+  * Load Helpers
+  *
+@@ -3318,7 +3481,8 @@ static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p,
+     atom = mop & MO_ATOM_MASK;
+     switch (atom) {
+     case MO_ATOM_SUBALIGN:
+-        return store_parts_leN(p->haddr, p->size, val_le);
++        val_le = store_parts_leN(p->haddr, p->size, val_le);
++        break;
+ 
+     case MO_ATOM_IFALIGN_PAIR:
+     case MO_ATOM_WITHIN16_PAIR:
+@@ -3329,9 +3493,11 @@ static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p,
+             ? p->size == half_size
+             : p->size >= half_size) {
+             if (!HAVE_al8_fast && p->size <= 4) {
+-                return store_whole_le4(p->haddr, p->size, val_le);
++                val_le = store_whole_le4(p->haddr, p->size, val_le);
++                break;
+             } else if (HAVE_al8) {
+-                return store_whole_le8(p->haddr, p->size, val_le);
++                val_le = store_whole_le8(p->haddr, p->size, val_le);
++                break;
+             } else {
+                 cpu_loop_exit_atomic(cpu, ra);
+             }
+@@ -3341,11 +3507,15 @@ static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p,
+     case MO_ATOM_IFALIGN:
+     case MO_ATOM_WITHIN16:
+     case MO_ATOM_NONE:
+-        return store_bytes_leN(p->haddr, p->size, val_le);
++        val_le = store_bytes_leN(p->haddr, p->size, val_le);
++        break;
+ 
+     default:
+         g_assert_not_reached();
+     }
++
++    mmu_stored(cpu, p, mmu_idx);
++    return val_le;
+ }
+ 
+ /*
+@@ -3356,6 +3526,7 @@ static uint64_t do_st16_leN(CPUState *cpu, MMULookupPageData *p,
+                             MemOp mop, uintptr_t ra)
+ {
+     int size = p->size;
++    uint64_t rest;
+     MemOp atom;
+ 
+     if (unlikely(p->flags & TLB_MMIO)) {
+@@ -3373,15 +3544,17 @@ static uint64_t do_st16_leN(CPUState *cpu, MMULookupPageData *p,
+     switch (atom) {
+     case MO_ATOM_SUBALIGN:
+         store_parts_leN(p->haddr, 8, int128_getlo(val_le));
+-        return store_parts_leN(p->haddr + 8, p->size - 8,
++        rest = store_parts_leN(p->haddr + 8, p->size - 8,
+                                int128_gethi(val_le));
++        break;
+ 
+     case MO_ATOM_WITHIN16_PAIR:
+         /* Since size > 8, this is the half that must be atomic. */
+         if (!HAVE_CMPXCHG128) {
+             cpu_loop_exit_atomic(cpu, ra);
+         }
+-        return store_whole_le16(p->haddr, p->size, val_le);
++        rest = store_whole_le16(p->haddr, p->size, val_le);
++        break;
+ 
+     case MO_ATOM_IFALIGN_PAIR:
+         /*
+@@ -3392,12 +3565,16 @@ static uint64_t do_st16_leN(CPUState *cpu, MMULookupPageData *p,
+     case MO_ATOM_WITHIN16:
+     case MO_ATOM_NONE:
+         stq_le_p(p->haddr, int128_getlo(val_le));
+-        return store_bytes_leN(p->haddr + 8, p->size - 8,
++        rest = store_bytes_leN(p->haddr + 8, p->size - 8,
+                                int128_gethi(val_le));
++        break;
+ 
+     default:
+         g_assert_not_reached();
+     }
++
++    mmu_stored(cpu, p, mmu_idx);
++    return rest;
+ }
+ 
+ static void do_st_1(CPUState *cpu, MMULookupPageData *p, uint8_t val,
+@@ -3409,6 +3586,7 @@ static void do_st_1(CPUState *cpu, MMULookupPageData *p, uint8_t val,
+         /* nothing */
+     } else {
+         *(uint8_t *)p->haddr = val;
++        mmu_stored(cpu, p, mmu_idx);
+     }
+ }
+ 
+@@ -3428,6 +3606,7 @@ static void do_st_2(CPUState *cpu, MMULookupPageData *p, uint16_t val,
+             val = bswap16(val);
+         }
+         store_atom_2(cpu, ra, p->haddr, memop, val);
++        mmu_stored(cpu, p, mmu_idx);
+     }
+ }
+ 
+@@ -3447,6 +3626,7 @@ static void do_st_4(CPUState *cpu, MMULookupPageData *p, uint32_t val,
+             val = bswap32(val);
+         }
+         store_atom_4(cpu, ra, p->haddr, memop, val);
++        mmu_stored(cpu, p, mmu_idx);
+     }
+ }
+ 
+@@ -3466,6 +3646,7 @@ static void do_st_8(CPUState *cpu, MMULookupPageData *p, uint64_t val,
+             val = bswap64(val);
+         }
+         store_atom_8(cpu, ra, p->haddr, memop, val);
++        mmu_stored(cpu, p, mmu_idx);
+     }
+ }
+ 
+@@ -3571,6 +3752,7 @@ static void do_st16_mmu(CPUState *cpu, vaddr addr, Int128 val,
+                 val = bswap128(val);
+             }
+             store_atom_16(cpu, ra, l.page[0].haddr, l.memop, val);
++            mmu_stored(cpu, &l.page[0], l.mmu_idx);
+         }
+         return;
+     }
+@@ -3615,7 +3797,8 @@ static void do_st16_mmu(CPUState *cpu, vaddr addr, Int128 val,
+ #define ATOMIC_NAME(X) \
+     glue(glue(glue(cpu_atomic_ ## X, SUFFIX), END), _mmu)
+ 
+-#define ATOMIC_MMU_CLEANUP
++#define ATOMIC_MMU_CLEANUP \
++    atomic_mmu_stored(env_cpu(env), addr, oi, haddr, DATA_SIZE)
+ 
+ #include "atomic_common.c.inc"
+ 
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -410,9 +410,31 @@ static void page_unlock(PageDesc *pd)
+     page_unlock__debug(pd);
+ }
+ 
++/*
++ * Have writes to the page noticed before any insn is read from it. From then
++ * on, each write either comes before the read, or its vCPU waits for the lock
++ * and finds the TB that was made from the old bytes.
++ * Called with the lock held. It is kept until the TB can be found.
++ */
++static void page_protect_code(PageDesc *pd, tb_page_addr_t pindex)
++{
++    assert_page_locked(pd);
++
++    /* If some code is already present, then the page is already protected. */
++    if (!pd->first_tb) {
++        tlb_protect_code(pindex << TARGET_PAGE_BITS);
++    }
++    /* Pairs with the barriers between storing and reading the dirty flag. */
++    smp_mb();
++}
++
+ void tb_lock_page0(tb_page_addr_t paddr)
+ {
+-    page_lock(page_find_alloc(paddr >> TARGET_PAGE_BITS, true));
++    tb_page_addr_t pindex = paddr >> TARGET_PAGE_BITS;
++    PageDesc *pd = page_find_alloc(pindex, true);
++
++    page_lock(pd);
++    page_protect_code(pd, pindex);
+ }
+ 
+ void tb_lock_page1(tb_page_addr_t paddr0, tb_page_addr_t paddr1)
+@@ -430,22 +452,27 @@ void tb_lock_page1(tb_page_addr_t paddr0, tb_page_addr_t paddr1)
+     if (pindex0 < pindex1) {
+         /* Correct locking order, we may block. */
+         page_lock(pd1);
++        page_protect_code(pd1, pindex1);
+         return;
+     }
+ 
+     /* Incorrect locking order, we cannot block lest we deadlock. */
+     if (!page_trylock(pd1)) {
++        page_protect_code(pd1, pindex1);
+         return;
+     }
+ 
+     /*
+      * Drop the lock on page0 and get both page locks in the right order.
+-     * Restart translation via longjmp.
++     * Restart translation via longjmp. Meanwhile, a write may have removed
++     * the protection of page0.
+      */
+     pd0 = page_find_alloc(pindex0, false);
+     page_unlock(pd0);
+     page_lock(pd1);
+     page_lock(pd0);
++    page_protect_code(pd1, pindex1);
++    page_protect_code(pd0, pindex0);
+     siglongjmp(tcg_ctx->jmp_trans, -3);
+ }
+ 
+@@ -697,27 +724,16 @@ static void tb_remove_all(void)
+ }
+ 
+ /*
+- * Add the tb in the target page and protect it if necessary.
++ * Add the tb in the target page. The page is protected already, since before
++ * the insns of the tb were read.
+  * Called with @p->lock held.
+  */
+ static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
+ {
+-    bool page_already_protected;
+-
+     assert_page_locked(p);
+ 
+     tb->page_next[n] = p->first_tb;
+-    page_already_protected = p->first_tb != 0;
+     p->first_tb = (uintptr_t)tb | n;
+-
+-    /*
+-     * If some code is already present, then the pages are already
+-     * protected. So we handle the case where only the first TB is
+-     * allocated in a physical page.
+-     */
+-    if (!page_already_protected) {
+-        tlb_protect_code(tb->page_addr[n] & TARGET_PAGE_MASK);
+-    }
+ }
+ 
+ static void tb_record(TranslationBlock *tb)
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -2808,6 +2808,11 @@ static void invalidate_and_set_dirty(MemoryRegion *mr, hwaddr addr,
+      * xen_modified_memory.
+      */
+     if (dirty_log_mask) {
++        /*
++         * The new bytes must be visible first, in case a vCPU is about to
++         * translate code there. Pairs with the barrier in page_protect_code().
++         */
++        smp_mb();
+         dirty_log_mask =
+             cpu_physical_memory_range_includes_clean(addr, length, dirty_log_mask);
+     }
