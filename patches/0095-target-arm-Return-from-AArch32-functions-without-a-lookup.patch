@@ -1,0 +1,1052 @@
+target/arm: return from AArch32 functions without a lookup
+
+Many computed branches are returns from functions: 44% of them in
+programs and 77% in the kernel, counted on a CM8148. Each one looked for
+the block at its target, mostly in a table of recent targets.
+
+A call knows where its function normally returns to. So let BL and BLX
+put the return address on a small stack in env, together with the address
+of the host code there. A return compares its target with the top of the
+stack. If they are equal, it removes the entry and jumps to that code.
+Otherwise it looks for its target as before, but in shared code, so that
+the code for a return gets shorter.
+
+The call gets the address of the host code with an LEA, whose
+displacement is treated like that of a direct jump. At first it leads to
+a call insn behind the block. The C function that this reaches looks for
+the block at the return address. If there is one, it goes there. It can
+also link the call to that block. For that, the block with the call must
+still be valid, and the other one must be for the same CPU state apart
+from the IT bits, lie on the same physical page and not span two pages.
+Once the call is linked, it puts the address of the other block on the
+stack. It is unlinked when either block is invalidated.
+
+An entry of the stack may be used as long as three things hold:
+
+- The page of the return address has not been flushed from the TLB since
+  the call. Only calls that return to their own page are noted, so its
+  mapping was in use then. A flush of the page frees the entries for it.
+  A flush of a whole MMU index and a new ASID free all entries of the
+  vCPU.
+
+- The block at the return address is valid. When a block is invalidated
+  to which a call was ever linked, its address is removed from the
+  entries of all vCPUs. Another vCPU may have read the address just
+  before that and store it later. So all others are also asked to leave
+  translated code and forget their entries.
+
+- The CPU is in the same state, because the code depends on it. So each
+  such state has a stack of its own. PL0 and PL1 never share one. Whether
+  the CPU returns to Thumb code is not part of that state, but is noted
+  in bit 0 of the return address.
+
+A flush of all blocks and a reset of the vCPU free all entries as well.
+The main loop also does so before a breakpoint or a single step can
+matter.
+
+There are eight stacks of 16 entries, which take 2 KiB for each vCPU. If
+calls go deeper than that, each one replaces the oldest entry, and the
+return for that may need a lookup. Which state a stack is for is the same
+on all vCPUs, and never changes. The first one is only for PL0. Calls in
+a state that gets no stack are not noted. Nor is a conditional call, or
+one after which the block goes on, if the block has no side jump left for
+it.
+
+A return that goes straight to a block does not load neg.fetch_page. By
+that, other computed branches and jumps to other pages notice that
+one-insn-per-tb or one of the logs exec, cpu and nochain has been
+switched on. So flush all blocks when the first of these is switched on
+and when the last one is switched off. Blocks that are translated in
+between note no calls. Such a return heeds the change when the flush
+stops its vCPU, which may be a little later than for those branches.
+
+BX LR, LDM and POP with the PC, and LDR of the PC from the stack count
+as returns from a function, unless they return from an exception. If one
+is something else, that only costs time, because the target is always
+compared.
+
+This only applies to qemu-system-arm on x86-64 Linux hosts: not with
+icount or while a plugin watches the translation, not in Hyp mode, not
+with pages smaller than 4 KiB, and not for M-profile and XScale CPUs.
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -28,6 +28,7 @@
+ #include "exec/cpu-common.h"
+ #include "exec/page-protection.h"
+ #include "exec/translation-block.h"
++#include "exec/tb-flush.h"
+ #include "tcg/tcg.h"
+ #include "qemu/atomic.h"
+ #include "qemu/rcu.h"
+@@ -862,6 +863,11 @@ static void a32_use_fetch_records(CPUState *cpu, bool use)
+     }
+ }
+ 
++static void a32_flush_blocks(CPUState *cpu, run_on_cpu_data unused)
++{
++    tb_flush(cpu);
++}
++
+ /*
+  * The other two may change at any time, and from then on every exit from a
+  * block must heed the new value, as a lookup does. Links and computed
+@@ -876,6 +882,8 @@ static void a32_use_fetch_records(CPUState *cpu, bool use)
+ static void a32_change_settings(bool one_insn, int loglevel)
+ {
+     bool allow = a32_settings_allow_links(one_insn, loglevel);
++    bool allowed = a32_settings_allow_links(qatomic_read(&one_insn_per_tb),
++                                            qatomic_read(&qemu_loglevel));
+     CPUState *cpu;
+ 
+     g_assert(bql_locked());
+@@ -898,6 +906,14 @@ static void a32_change_settings(bool one_insn, int loglevel)
+             a32_use_fetch_records(cpu, true);
+         }
+     }
++    /*
++     * A return whose call was noted does not load that pointer. So start again
++     * with new blocks, which note no calls as long as links are forbidden. This
++     * is the one exit that only heeds a change when the flush stops the vCPU.
++     */
++    if (allow != allowed && first_cpu) {
++        async_safe_run_on_cpu(first_cpu, a32_flush_blocks, RUN_ON_CPU_NULL);
++    }
+ }
+ 
+ void a32_set_one_insn_per_tb(bool value)
+@@ -1156,6 +1172,148 @@ const void *a32_lookup_jump(CPUArchState *env, uint32_t state)
+     }
+     return a32_enter(env, tb->tc.ptr);
+ }
++
++/*
++ * The exit state that each stack of returns is for, or 0 if it is still free.
++ * The first one is for PL0, because translated code reaches it with shorter
++ * insns.
++ */
++static unsigned a32_return_states[A32_RETURN_STACKS];
++
++int a32_return_stack(unsigned state, bool user)
++{
++    for (int i = user ? 0 : 1; i < A32_RETURN_STACKS; i++) {
++        unsigned have = qatomic_read(&a32_return_states[i]);
++
++        if (!have) {
++            have = qatomic_cmpxchg(&a32_return_states[i], 0, state);
++        }
++        if (!have || have == state) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++static inline void a32_return_free(A32Return *r)
++{
++    qatomic_set(&r->pc, A32_RETURN_FREE);
++    qatomic_set(&r->code, tcg_a32_no_jump);
++}
++
++void a32_returns_clear(CPUState *cpu)
++{
++    A32Return *r = (A32Return *)&cpu_env(cpu)->returns.stack;
++
++    for (unsigned i = 0; i < A32_RETURN_STACKS * A32_RETURNS; i++) {
++        a32_return_free(&r[i]);
++    }
++}
++
++void a32_returns_clear_page(CPUState *cpu, uint32_t page)
++{
++    A32Returns *returns = &cpu_env(cpu)->returns;
++
++    for (unsigned i = 0; i < A32_RETURN_STACKS; i++) {
++        A32Return *r = returns->stack[i];
++
++        if (i > 0 && !qatomic_read(&a32_return_states[i])) {
++            /* Neither this one nor those behind it are in use. */
++            break;
++        }
++        for (unsigned j = 0; j < A32_RETURNS; j++) {
++            if (r[j].pc >> 12 == page) {
++                a32_return_free(&r[j]);
++            }
++        }
++    }
++}
++
++/*
++ * No call notes @tb any more. Free the entries that lead to it.
++ *
++ * Another vCPU may have read the address before the call was unlinked, and may
++ * store it only after we have looked. So ask the others to forget all calls. It
++ * may still return to @tb before it does. But a return leads to the start of a
++ * block, where it checks for requests. If it has seen anything that the guest
++ * stored after the new code, it sees this one as well.
++ */
++void a32_returns_inval_tb(TranslationBlock *tb)
++{
++    CPUState *cpu;
++
++    if (!(tb_cflags(tb) & CF_PCREL) || !qatomic_read(&tb->a32.return_target)) {
++        return;
++    }
++    smp_mb(); /* The calls are unlinked by now. */
++    CPU_FOREACH(cpu) {
++        A32Return *r = (A32Return *)&cpu_env(cpu)->returns.stack;
++
++        for (unsigned i = 0; i < A32_RETURN_STACKS * A32_RETURNS; i++) {
++            if (qatomic_read(&r[i].code) == tb->tc.ptr) {
++                /* Leave the PC, which the vCPU may be changing. */
++                qatomic_set(&r[i].code, tcg_a32_no_jump);
++            }
++        }
++        if (cpu != current_cpu) {
++            qatomic_set(&cpu->neg.returns_stale, true);
++            smp_wmb(); /* See cpu_handle_interrupt(). */
++            qatomic_set(&cpu->neg.icount_decr.u16.high, -1);
++        }
++    }
++}
++
++/*
++ * A return has found its call, but that is not linked yet. The code to run is
++ * the one for the current PC. Link the call to it: then the next one notes this
++ * code. @ra is behind the call insn that stands for it until then.
++ *
++ * This may raise an exception, like any lookup.
++ */
++const void *a32_link_return(CPUArchState *env, uintptr_t ra)
++{
++    CPUState *cpu = env_cpu(env);
++    CPUARMTBFlags flags = arm_a32_tb_flags(env);
++    uint32_t cflags = cpu->tcg_cflags;
++    const uintptr_t insn = ra - A32_CALL_UNLINKED;
++    TranslationBlock *tb, *caller;
++
++    /* See helper_lookup_tb_ptr. */
++    cpu->neg.can_do_io = true;
++
++    /* For the IT state see a32_link_page(). */
++    if (unlikely(!a32_links_allowed(cpu) || env->condexec_bits)) {
++        return lookup_tb_ptr_slow(env);
++    }
++    tb = tb_lookup(cpu, env->regs[15], flags.flags2, flags.flags, cflags);
++    if (!tb) {
++        return tcg_code_gen_epilogue;
++    }
++
++    /*
++     * The page of the call is that of the PC. But if the guest has changed the
++     * mapping without a TLB flush so far, this may already be another block.
++     * The state is also that of the call, except for its IT state. As each one
++     * has a stack of its own, the check of that is only a safeguard.
++     */
++    caller = tcg_tb_lookup(insn);
++    if (caller && tb_cflags(caller) == cflags && tb->flags == caller->flags &&
++        !((tb->cs_base ^ caller->cs_base) &
++          ~(uint64_t)R_TBFLAG_AM32_CONDEXEC_MASK) &&
++        tb_page_addr1(tb) == -1 &&
++        !((tb_page_addr0(caller) ^ tb_page_addr0(tb)) & TARGET_PAGE_MASK)) {
++        for (int n = 0; n < tb_nb_jumps(caller); n++) {
++            if ((uintptr_t)caller->tc.ptr + tb_jmp_reset_offset(caller, n) ==
++                insn) {
++                /* Before the link: see a32_returns_inval_tb(). */
++                qatomic_set(&tb->a32.return_target, true);
++                tb_add_jump(caller, n, tb, 0);
++                break;
++            }
++        }
++    }
++    return a32_enter(env, tb->tc.ptr);
++}
+ #endif
+ 
+ static inline bool cpu_handle_halt(CPUState *cpu)
+@@ -1315,6 +1473,14 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
+      */
+     qatomic_set_mb(&cpu->neg.icount_decr.u16.high, 0);
+ 
++#ifdef TCG_A32_LINKS
++    /* Pairs with a32_returns_inval_tb(). */
++    if (unlikely(qatomic_read(&cpu->neg.returns_stale))) {
++        qatomic_set_mb(&cpu->neg.returns_stale, false);
++        a32_returns_clear(cpu);
++    }
++#endif
++
+     if (unlikely(cpu_must_handle_interrupt(cpu))) {
+         int interrupt_request;
+         bql_lock();
+@@ -1496,6 +1662,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+             if (unlikely(a32_may_stop(cpu))) {
+                 fetch_map_clear(cpu, 0);
+                 fetch_map_clear(cpu, 1);
++                a32_returns_clear(cpu);
+             }
+ #endif
+ 
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -727,6 +727,8 @@ static void fetch_map_flush(CPUState *cpu, uint16_t idxmap)
+     if (idxmap & (1 << 2)) {
+         fetch_map_clear(cpu, 1);
+     }
++    /* For every level: PL1 can also have returns to pages of the old ASID. */
++    a32_returns_clear(cpu);
+ #endif
+ }
+ 
+@@ -742,6 +744,7 @@ static void fetch_map_flush_page(CPUState *cpu, vaddr addr, uint16_t idxmap)
+         if (idxmap & (1 << 2)) {
+             fetch_map_clear_page(cpu, 1, page);
+         }
++        a32_returns_clear_page(cpu, page);
+     }
+ #endif
+ }
+--- a/accel/tcg/internal-target.h
++++ b/accel/tcg/internal-target.h
+@@ -55,6 +55,15 @@ G_NORETURN void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr);
+ /* Called only from translated code, by links to another guest page. */
+ const void *a32_link_page(CPUArchState *env, uintptr_t ra);
+ 
++/* Called only from translated code, by returns to a call that is not linked. */
++const void *a32_link_return(CPUArchState *env, uintptr_t ra);
++
++/* @page of the current address space may be mapped differently now. */
++void a32_returns_clear_page(CPUState *cpu, uint32_t page);
++
++/* @tb has become invalid, and all jumps to it are unlinked. */
++void a32_returns_inval_tb(TranslationBlock *tb);
++
+ /* Set one_insn_per_tb so that running vCPUs heed it at their next exit. */
+ void a32_set_one_insn_per_tb(bool value);
+ 
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -11,6 +11,7 @@
+ 
+ #include "qemu/rcu.h"
+ #include "exec/cpu-common.h"
++#include "tcg/a32-returns.h"
+ 
+ /* Process-wide emission choice, deliberately not part of a TB key. */
+ enum { A32_OPEN, A32_GENERIC, A32_ACTIVE };
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -791,6 +791,7 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
+ 
+             recent_jumps_clear(l);
+         }
++        a32_returns_clear(cpu);
+ #endif
+     }
+ 
+@@ -1032,6 +1033,9 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
+ 
+         /* suppress any remaining jumps to this TB */
+         tb_jmp_unlink(tb);
++#ifdef TCG_A32_LINKS
++        a32_returns_inval_tb(tb);
++#endif
+ 
+         qatomic_set(&tb_ctx.tb_phys_invalidate_count,
+                     tb_ctx.tb_phys_invalidate_count + 1);
+--- a/accel/tcg/tcg-all.c
++++ b/accel/tcg/tcg-all.c
+@@ -152,6 +152,8 @@ static int tcg_init_machine(MachineState *ms)
+     tcg_ctx->a32.xchg = HELPER(a32_cmpxchgl);
+     tcg_ctx->a32.xchg_slow = HELPER(atomic_cmpxchgl_le);
+     tcg_ctx->a32.pc = offsetof(CPUARMState, regs[15]);
++    tcg_ctx->a32.returns = offsetof(CPUARMState, returns);
++    tcg_ctx->a32.link_return = a32_link_return;
+ #endif
+     /*
+      * There's no guest base to take into account, so go ahead and
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -62,6 +62,7 @@ struct TranslationBlock {
+             uint8_t forward;      /* slots allowed to skip the next poll */
+             bool allow_body;      /* this TB can be entered after its poll */
+             uint16_t body_offset; /* zero unless the emitter found the poll */
++            bool return_target;   /* a call has been linked to this TB */
+         } a32;
+     };
+ 
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -360,6 +360,7 @@ typedef union IcountDecr {
+  * CPUNegativeOffsetState: Elements of CPUState most efficiently accessed
+  *                         from CPUArchState, via small negative offsets.
+  * @can_do_io: True if memory-mapped IO is allowed.
++ * @returns_stale: forget all calls, see a32_returns_inval_tb().
+  * @plugin_mem_cbs: active plugin memory callbacks
+  * @plugin_mem_value_low: 64 lower bits of latest accessed mem value.
+  * @plugin_mem_value_high: 64 higher bits of latest accessed mem value.
+@@ -378,6 +379,7 @@ typedef struct CPUNegativeOffsetState {
+ #endif
+     IcountDecr icount_decr;
+     bool can_do_io;
++    bool returns_stale;
+     /* Last, so that translated code reaches them with a short offset. */
+     struct CPUJumpTable *jump_table;
+     const uint32_t *fetch_page[2];
+--- /dev/null
++++ b/include/tcg/a32-returns.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Where AArch32 calls return to
++ *
++ * Most computed branches are returns from functions. So a call notes its return
++ * address, and the code that goes on there. A return that finds its address on
++ * top goes straight to that code. Any other is looked up like all computed
++ * branches, and leaves the top as it is.
++ */
++#ifndef TCG_A32_RETURNS_H
++#define TCG_A32_RETURNS_H
++
++/* The last calls are kept for each exit state, for so many of those. */
++#define A32_RETURNS        16
++#define A32_RETURN_STACKS  8
++
++typedef struct A32Return {
++    uint32_t pc;            /* with Thumb in bit 0 */
++    uint32_t unused;
++    const void *code;
++} A32Return;
++
++/* No return address, because it is not aligned. */
++#define A32_RETURN_FREE    2
++
++/*
++ * The code depends on the exit state as well: see arm_a32_exit_state(). So each
++ * state has a stack of its own. @top is the offset of its last entry in bytes.
++ * It wraps, so a call always finds room, and the oldest entry is lost.
++ *
++ * Every entry is right on its own, wherever the top is, as long as
++ * - the page of @pc is mapped as it was when the call ran, which is on the same
++ *   page. A TLB flush that covers the page frees the entry.
++ * - the block at @code is valid: see a32_returns_inval_tb().
++ * In a free entry @code is tcg_a32_no_jump: that finds the block in the general
++ * way.
++ */
++typedef struct A32Returns {
++    uint8_t top[A32_RETURN_STACKS];
++    A32Return stack[A32_RETURN_STACKS][A32_RETURNS];
++} A32Returns;
++
++#endif
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -80,6 +80,19 @@ void tcg_gen_goto_tb(unsigned idx);
+  */
+ void tcg_gen_goto_page(unsigned idx, unsigned level);
+ 
++/**
++ * tcg_gen_a32_call() - note a call of an AArch32 function for its return
++ * @ret: The return address, with Thumb in bit 0
++ * @stack: Which stack of returns to put it on
++ * @idx: Direct jump slot index that stands for the return, not 0
++ *
++ * See A32Returns. The code at @ret is linked to the call like the target of a
++ * direct jump, so it has to be on the page of the TB.
++ *
++ * Only for guests and hosts that set TCGContext.a32.link_return.
++ */
++void tcg_gen_a32_call(TCGv_i32 ret, unsigned stack, unsigned idx);
++
+ /**
+  * tcg_gen_lookup_and_goto_ptr() - look up the current TB, jump to it if valid
+  * @addr: Guest address of the target TB
+--- a/include/tcg/tcg-opc.h
++++ b/include/tcg/tcg-opc.h
+@@ -98,6 +98,11 @@ DEF(bitm_i32, 0, 1, 2, 0)
+  * and V, 8 bits each, 0 if unused. This op itself computes nothing.
+  */
+ DEF(late_cc_i32, 0, 2, 2, 0)
++/*
++ * A call of an AArch32 function: return address, stack of returns, jump. It
++ * changes nothing that other ops can see. See tcg_gen_a32_call().
++ */
++DEF(a32_call_i32, 0, 1, 2, 0)
+ DEF(mulu2_i32, 2, 2, 0, 0)
+ DEF(muls2_i32, 2, 2, 0, 0)
+ DEF(muluh_i32, 1, 2, 0, 0)
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -428,6 +428,12 @@ static inline TCGRegSet output_pref(const TCGOp *op, unsigned i)
+ /* Neither a known PC (physical PC + 1) nor an unknown one (even). */
+ #define A32_LINK_UNBOUND  0xffffffffu
+ 
++/*
++ * As long as a call is not linked, its return goes to a call insn behind the
++ * code of the TB. This is the length of that insn: see a32_link_return().
++ */
++#define A32_CALL_UNLINKED  5
++
+ /*
+  * Besides the two jumps that every TB may have, a TB may have this many side
+  * jumps: one for each conditional branch that it continues past. Only the
+@@ -464,6 +470,20 @@ struct TCGContext {
+          */
+         const void *jump, *jump_entry, *jump_slow, *no_jump;
+         unsigned jump_level, jump_state;
++        /*
++         * If the branch is likely to be a return, the stack to look at first:
++         * see A32Returns, which is at @returns in env. Otherwise -1.
++         */
++        int jump_stack, returns;
++        /*
++         * Shared code for a return that is not on top, by level, and where it
++         * goes on in the code for all branches. Then the C function for a call
++         * that is not linked, and the shared code that calls it.
++         */
++        const void *return_entry[2], *jump_keyed;
++        const void *link_return, *link_return_entry;
++        /* The calls in this TB, by the jumps that stand for their returns. */
++        uint8_t nb_calls, call_jump[TCG_SIDE_JUMPS + 1];
+         /*
+          * STREX of a word: the helper that stands for the code in the TB, the
+          * helper that does the same as a call, and its last argument.
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -574,6 +574,9 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
+         hw_watchpoint_update_all(cpu);
+ 
+         arm_rebuild_hflags(env);
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++        a32_returns_clear(cs);
++#endif
+     }
+ }
+ 
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -31,6 +31,7 @@
+ #include "target/arm/multiprocessing.h"
+ #include "target/arm/gtimer.h"
+ #include "tcg/a32-edge.h"
++#include "tcg/a32-returns.h"
+ 
+ #ifdef TARGET_AARCH64
+ #define KVM_HAVE_MCE_INJECTION 1
+@@ -284,6 +285,10 @@ typedef struct CPUArchState {
+     uint32_t NF; /* N is bit 31. All other bits are undefined.  */
+     uint32_t ZF; /* Z set if zero.  */
+     bool thumb;  /* True if CPU is in thumb mode; cpsr[5] */
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    /* Only the first stack is near enough. A reset frees all entries. */
++    A32Returns returns;
++#endif
+ 
+     /* 32/64 switch only happens when taking and returning from
+      * exceptions so the overlap semantics are taken care of then
+@@ -3215,6 +3220,15 @@ unsigned arm_a32_exit_state(CPUARMTBFlags flags);
+ /* Whether @flags has exit state @state, and no IT state. */
+ bool arm_a32_exit_state_is(unsigned state, CPUARMTBFlags flags);
+ 
++/*
++ * Which stack in A32Returns is for exit state @state, or -1 if there are none
++ * left. @user says that it is a state of PL0.
++ */
++int a32_return_stack(unsigned state, bool user);
++
++/* Forget all calls of this vCPU. */
++void a32_returns_clear(CPUState *cpu);
++
+ /**
+  * sve_vq
+  * @env: the cpu context
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -2707,6 +2707,8 @@ static void gen_branch_lookup(DisasContext *s, TCGv_i32 to)
+         if (state) {
+             tcg_ctx->a32.jump_level = get_mem_index(s) >> 1;
+             tcg_ctx->a32.jump_state = state;
++            tcg_ctx->a32.jump_stack = s->is_return ?
++                a32_return_stack(state, get_mem_index(s) == 0) : -1;
+             gen_helper_lookup_a32_jump(next, to);
+         } else {
+             gen_helper_lookup_a32_edge(next, tcg_env,
+@@ -2811,7 +2813,7 @@ static void gen_goto_tb(DisasContext *s, int n, target_long diff)
+ static bool use_side_exit(DisasContext *s, target_long diff)
+ {
+ #if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
+-    return diff > 0 && s->nb_side_exits < TCG_SIDE_JUMPS &&
++    return diff > 0 && s->nb_side_jumps < TCG_SIDE_JUMPS &&
+         s->base.num_insns < MIN(s->base.max_insns, SIDE_EXIT_MAX_INSNS) &&
+         !s->condexec_mask && !s->condexec_stored && use_a32_exits(s);
+ #else
+@@ -2831,6 +2833,7 @@ static TCGLabel *new_side_exit(DisasContext *s, target_long diff)
+     e->label.label->side_exit = true;
+     e->pc_curr = s->pc_curr;
+     e->diff = diff;
++    e->jump = TB_EXIT_SIDE0 + s->nb_side_jumps++;
+     return e->label.label;
+ }
+ 
+@@ -2848,10 +2851,42 @@ static void gen_side_exits(DisasContext *s)
+         tcg_gen_st8_i32(tcg_constant_i32(true), tcg_env,
+                         offsetof(ARMCPU, parent_obj.neg.can_do_io) -
+                         offsetof(ARMCPU, env));
+-        gen_goto_tb(s, TB_EXIT_SIDE0 + i, e->diff);
++        gen_goto_tb(s, e->jump, e->diff);
+     }
+ }
+ 
++/*
++ * The current insn is a call that returns to @ret, which is already in LR. Note
++ * that for the return: see A32Returns. @last says that the call ends the TB.
++ */
++static void gen_call_note(DisasContext *s, target_ulong ret, bool last)
++{
++#if defined(TCG_A32_EDGE) && !defined(TARGET_AARCH64)
++    unsigned state;
++    int nr, idx;
++
++    /* If lookups are logged, returns need one: see a32_change_settings(). */
++    if (!use_fetch_records(s) || !translator_use_goto_tb(&s->base, ret) ||
++        qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
++        return;
++    }
++    state = arm_a32_exit_state(arm_tbflags_from_tb(s->base.tb));
++    nr = state ? a32_return_stack(state, get_mem_index(s) == 0) : -1;
++    if (nr < 0) {
++        return;
++    }
++    if (last && !s->condjmp) {
++        /* The TB does not go on after the call, so this one is free. */
++        idx = TB_EXIT_IDX1;
++    } else if (s->nb_side_jumps < TCG_SIDE_JUMPS) {
++        idx = TB_EXIT_SIDE0 + s->nb_side_jumps++;
++    } else {
++        return;
++    }
++    tcg_gen_a32_call(cpu_R[14], nr, idx);
++#endif
++}
++
+ /*
+  * Return a label to branch to if the current insn is undefined, which it must
+  * find out before it does anything else. There, everything that the exception
+@@ -5162,6 +5197,7 @@ static bool trans_BX(DisasContext *s, arg_BX *a)
+     if (!ENABLE_ARCH_4T) {
+         return false;
+     }
++    s->is_return = a->rm == 14;
+     gen_bx_excret(s, load_reg(s, a->rm));
+     return true;
+ }
+@@ -5197,6 +5233,7 @@ static bool trans_BLX_r(DisasContext *s, arg_BLX_r *a)
+     }
+     tmp = load_reg(s, a->rm);
+     gen_pc_plus_diff(s, cpu_R[14], curr_insn_len(s) | s->thumb);
++    gen_call_note(s, s->base.pc_next, true);
+     gen_bx(s, tmp);
+     return true;
+ }
+@@ -5438,6 +5475,7 @@ static bool op_load_rr(DisasContext *s, arg_ldst_rr *a,
+      * ensure correct behavior with overlapping index registers.
+      */
+     op_addr_rr_post(s, a, addr);
++    s->is_return = a->rt == 15 && a->rn == 13;
+     store_reg_from_load(s, a->rt, tmp);
+     return true;
+ }
+@@ -5769,6 +5807,7 @@ static bool op_load_ri(DisasContext *s, arg_ldst_ri *a,
+      * ensure correct behavior with overlapping index registers.
+      */
+     op_addr_ri_post(s, a, addr);
++    s->is_return = a->rt == 15 && a->rn == 13;
+     store_reg_from_load(s, a->rt, tmp);
+     return true;
+ }
+@@ -7167,6 +7206,7 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
+         }
+         gen_block_writeback(s, a, addr, n);
+         if (list & (1 << 15)) {
++            s->is_return = true;
+             store_reg_from_load(s, 15, tmp);
+         }
+         clear_eci_state(s);
+@@ -7196,6 +7236,7 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
+         } else if (i == 15 && exc_return) {
+             store_pc_exc_ret(s, tmp);
+         } else {
++            s->is_return = i == 15;
+             store_reg_from_load(s, i, tmp);
+         }
+ 
+@@ -7366,10 +7407,14 @@ static bool trans_B_cond_thumb(DisasContext *s, arg_ci *a)
+ 
+ static bool trans_BL(DisasContext *s, arg_i *a)
+ {
++    const target_ulong ret = s->base.pc_next;
++
+     gen_pc_plus_diff(s, cpu_R[14], curr_insn_len(s) | s->thumb);
+     if (follow_branch(s, jmp_diff(s, a->imm))) {
++        gen_call_note(s, ret, false);
+         return true;
+     }
++    gen_call_note(s, ret, true);
+     gen_jmp(s, jmp_diff(s, a->imm));
+     return true;
+ }
+@@ -7389,6 +7434,7 @@ static bool trans_BLX_i(DisasContext *s, arg_BLX_i *a)
+         return false;
+     }
+     gen_pc_plus_diff(s, cpu_R[14], curr_insn_len(s) | s->thumb);
++    gen_call_note(s, s->base.pc_next, true);
+     store_cpu_field_constant(!s->thumb, thumb);
+     /* This jump is computed from an aligned PC: subtract off the low bits. */
+     gen_jmp(s, jmp_diff(s, a->imm - (s->pc_curr & 3)));
+@@ -8988,6 +9034,7 @@ void arm_translate_code(CPUState *cpu, TranslationBlock *tb,
+         /* Also reset on retranslation after a size or page-lock retry. */
+         tb->a32.forward = 0;
+         tb->a32.body_offset = 0;
++        tb->a32.return_target = false;
+     }
+ #endif
+     translator_loop(cpu, tb, max_insns, pc, host_pc, ops, &dc.base);
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -29,6 +29,8 @@ typedef struct DisasSideExit {
+     /* The address of the branch, and the distance from it to the target. */
+     target_ulong pc_curr;
+     target_long diff;
++    /* Its side jump. */
++    int jump;
+ } DisasSideExit;
+ 
+ /* An insn that is undefined if the CPU is in some state when it runs. */
+@@ -48,6 +50,8 @@ typedef struct DisasContext {
+ 
+     /* With DISAS_JUMP: the new PC, with the new Thumb state in bit 0. */
+     TCGv_i32 jump_to;
++    /* Then also: this is likely to be the return from a function. */
++    bool is_return;
+ 
+     /* The address of the current instruction being translated. */
+     target_ulong pc_curr;
+@@ -79,6 +83,8 @@ typedef struct DisasContext {
+     /* The side exits so far, in the order of their branches. */
+     DisasSideExit side_exits[TCG_SIDE_JUMPS];
+     int nb_side_exits;
++    /* How many side jumps have a use so far, for side exits or for calls. */
++    int nb_side_jumps;
+     /* How many unconditional branches the TB has gone on after. */
+     int nb_followed;
+     /* The insns so far that may turn out to be undefined, latest first. */
+--- a/tcg/i386/tcg-target-con-set.h
++++ b/tcg/i386/tcg-target-con-set.h
+@@ -15,6 +15,7 @@
+  * C_Nn_Om_Ik(...) defines a constraint set with <n + m> outputs and <k>
+  * inputs, except that the first <n> outputs must use new registers.
+  */
++C_O0_I1(C)
+ C_O0_I1(r)
+ C_O0_I2(L, L)
+ C_O0_I2(qi, r)
+--- a/tcg/i386/tcg-target-con-str.h
++++ b/tcg/i386/tcg-target-con-str.h
+@@ -21,6 +21,7 @@ REGS('x', ALL_VECTOR_REGS)
+ REGS('q', ALL_BYTEL_REGS)     /* regs that can be used as a byte operand */
+ REGS('L', ALL_GENERAL_REGS & ~SOFTMMU_RESERVE_REGS)  /* qemu_ld/st */
+ REGS('s', ALL_BYTEL_REGS & ~SOFTMMU_RESERVE_REGS)    /* qemu_st8_i32 data */
++REGS('C', ALL_GENERAL_REGS & ~TCG_A32_CALL_CLOBBER)  /* a32_call */
+ 
+ /*
+  * Define constraint letters for constants:
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -178,6 +178,8 @@ static TCGReg tcg_target_call_oarg_reg(TCGCallReturnKind kind, int slot)
+ #endif
+ /* What a guest access changes if its slow path saves everything else. */
+ #define TCG_LATE_ACCESS_CLOBBER  (SOFTMMU_RESERVE_REGS | ALL_VECTOR_REGS)
++/* See tcg_out_a32_call(). */
++#define TCG_A32_CALL_CLOBBER     (1 << TCG_REG_EAX | 1 << TCG_REG_EDI)
+ 
+ #define SOFTMMU_RESERVE_REGS \
+     (tcg_use_softmmu ? (1 << TCG_REG_L0) | (1 << TCG_REG_L1) : 0)
+@@ -2113,6 +2115,43 @@ const void *tcg_a32_no_jump;
+                        (int)offsetof(CPUFetchLevel, page))
+ #define RECENT_OFS(m) LEVEL_OFS(recent[0].m)
+ 
++/* From env: the top of stack @nr, and a member of its first entry. */
++#define RETURN_TOP(s, nr) \
++    ((s)->a32.returns + (int)offsetof(A32Returns, top) + (nr))
++#define RETURN_OFS(s, nr, m) \
++    ((s)->a32.returns + (int)offsetof(A32Returns, stack[0][0].m) + \
++     (int)(nr) * (int)sizeof_field(A32Returns, stack[0]))
++
++/*
++ * The same for a branch that is likely to be a return. If its address is on top
++ * of the stack, go to the code there, which is right even if this is no return.
++ * Otherwise go on in shared code. The goto_ptr that follows is never reached.
++ */
++static void tcg_out_a32_return(TCGContext *s)
++{
++    const TCGReg to = TCG_REG_EDI, top = TCG_REG_ECX;
++    const int nr = s->a32.jump_stack;
++    tcg_insn_unit *other;
++
++    /* The top is a byte, so that it wraps. */
++    QEMU_BUILD_BUG_ON(sizeof_field(A32Returns, stack[0]) != 1 << 8);
++
++    tcg_out_modrm_offset(s, OPC_MOVZBL, top, TCG_AREG0, RETURN_TOP(s, nr));
++    tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv, to, TCG_AREG0, top, 0,
++                             RETURN_OFS(s, nr, pc));
++    tcg_out8(s, OPC_JCC_short + JCC_JNE);
++    other = s->code_ptr++;
++    tcg_out_modrm_offset(s, OPC_ARITH_EbIb, ARITH_SUB, TCG_AREG0,
++                         RETURN_TOP(s, nr));
++    tcg_out8(s, sizeof(A32Return));
++    tcg_out_modrm_sib_offset(s, OPC_GRP5, EXT5_JMPN_Ev, TCG_AREG0, top, 0,
++                             RETURN_OFS(s, nr, code));
++    tcg_patch8(other, s->code_ptr - other - 1);
++    tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_ESI,
++                 s->a32.jump_state << RECENT_KEY_SHIFT);
++    tcg_out_branch(s, 0, s->a32.return_entry[s->a32.jump_level]);
++}
++
+ /* The distance of the key from the return address: see tcg_out_a32_jump(). */
+ #define A32_JUMP_KEY 25
+ 
+@@ -2133,6 +2172,11 @@ static void tcg_out_a32_jump(TCGContext *s)
+     QEMU_BUILD_BUG_ON(sizeof(CPURecentJump) != 16);
+     QEMU_BUILD_BUG_ON(RECENT_JUMPS & (RECENT_JUMPS - 1));
+ 
++    if (s->a32.jump_stack >= 0) {
++        tcg_out_a32_return(s);
++        return;
++    }
++
+     tcg_out_ld(s, TCG_TYPE_PTR, map, TCG_AREG0,
+                (int)offsetof(CPUState, neg.fetch_page[s->a32.jump_level]) -
+                (int)sizeof(CPUState));
+@@ -3296,6 +3340,56 @@ static void tcg_out_goto_page(TCGContext *s, int which, int level)
+ }
+ #endif
+ 
++#ifdef TCG_A32_EDGE
++/*
++ * A call that returns to @ret: put that on stack @nr, together with the address
++ * of the code there. This address is the displacement of an LEA, so it can be
++ * patched like that of a direct jump, and is unlinked and invalidated like it.
++ */
++static void tcg_out_a32_call(TCGContext *s, TCGReg ret, int nr, int which)
++{
++    const TCGReg top = TCG_REG_EAX, code = TCG_REG_EDI;
++    int gap;
++
++    g_assert(s->a32.nb_calls < ARRAY_SIZE(s->a32.call_jump));
++    s->a32.call_jump[s->a32.nb_calls++] = which;
++
++    tcg_out_modrm_offset(s, OPC_MOVZBL, top, TCG_AREG0, RETURN_TOP(s, nr));
++    tcg_out_modrm(s, OPC_ARITH_EbIb, ARITH_ADD, top);
++    tcg_out8(s, sizeof(A32Return));
++    /* As in tcg_out_goto_tb(). */
++    gap = QEMU_ALIGN_PTR_UP(s->code_ptr + 3, 4) - (s->code_ptr + 3);
++    if (gap) {
++        tcg_out_nopn(s, gap);
++    }
++    tcg_out_opc(s, OPC_LEA + P_REXW, code, 0, 0);
++    tcg_out8(s, (LOWREGMASK(code) << 3) | 5);           /* from RIP */
++    set_jmp_insn_offset(s, which);
++    tcg_out32(s, 0);
++    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv, ret, TCG_AREG0, top, 0,
++                             RETURN_OFS(s, nr, pc));
++    tcg_out_modrm_sib_offset(s, OPC_MOVL_EvGv + P_REXW, code, TCG_AREG0, top, 0,
++                             RETURN_OFS(s, nr, code));
++    tcg_out_modrm_offset(s, OPC_MOVB_EvGv, top, TCG_AREG0, RETURN_TOP(s, nr));
++}
++
++/*
++ * Behind the code of a TB: where the returns of its calls go until those are
++ * linked. The return address of the insn tells a32_link_return() which call it
++ * is.
++ */
++static void tcg_out_a32_unlinked(TCGContext *s)
++{
++    for (int i = 0; i < s->a32.nb_calls; i++) {
++        const tcg_insn_unit *start = s->code_ptr;
++
++        set_jmp_reset_offset(s, s->a32.call_jump[i]);
++        tcg_out_branch(s, 1, s->a32.link_return_entry);
++        g_assert(s->code_ptr - start == A32_CALL_UNLINKED);
++    }
++}
++#endif
++
+ static void tcg_out_goto_tb(TCGContext *s, int which)
+ {
+ #ifdef TCG_A32_EDGE
+@@ -3409,6 +3503,12 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc, TCGType type,
+         }
+         break;
+ 
++#ifdef TCG_A32_EDGE
++    case INDEX_op_a32_call_i32:
++        tcg_out_a32_call(s, a0, a1, a2);
++        break;
++#endif
++
+     OP_32_64(add):
+         /*
+          * For 3-operand addition, use LEA. Also if one of the operands is env,
+@@ -4562,6 +4662,8 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
+         return C_O0_I1(r);
+     case INDEX_op_late_cc_i32:
+         return C_O0_I2(r, re);
++    case INDEX_op_a32_call_i32:
++        return C_O0_I1(C);
+ 
+     case INDEX_op_ctz_i32:
+     case INDEX_op_ctz_i64:
+@@ -5314,6 +5416,7 @@ static void tcg_out_a32_jump_miss(TCGContext *s)
+     /* The key is in the code of the caller. */
+     tcg_out_ld(s, TCG_TYPE_PTR, key, TCG_REG_ESP, 0);
+     tcg_out_ld(s, TCG_TYPE_I32, key, key, -A32_JUMP_KEY);
++    s->a32.jump_keyed = tcg_splitwx_to_rx(s->code_ptr);
+     tcg_out_mov(s, TCG_TYPE_I32, vtag, pc);
+     tgen_arithr(s, ARITH_XOR, pc, key);
+     /* Thumb and the exit state, in their positions within a tag. */
+@@ -5378,6 +5481,49 @@ static void tcg_out_a32_jump_miss(TCGContext *s)
+     tcg_out_opc(s, OPC_RET, 0, 0, 0);
+     g_assert(!s->pool_first && !s->pool_first_large);
+ }
++
++/*
++ * For each level, where returns go whose address is not on top of the stack:
++ * look for the target as tcg_out_a32_jump() does, and go there. The registers
++ * are as tcg_out_a32_return() leaves them.
++ */
++static void tcg_out_a32_return_entries(TCGContext *s)
++{
++    const TCGReg to = TCG_REG_EDI, key = TCG_REG_ESI;
++    const TCGReg map = TCG_REG_EDX, jump = TCG_REG_ECX;
++
++    for (int level = 0; level < 2; level++) {
++        tcg_insn_unit *miss;
++
++        s->a32.return_entry[level] = tcg_splitwx_to_rx(s->code_ptr);
++        tcg_out_ld(s, TCG_TYPE_PTR, map, TCG_AREG0,
++                   CPU_OFS(neg.fetch_page[level]));
++        tcg_out_mov(s, TCG_TYPE_I32, jump, to);
++        tgen_arithi(s, ARITH_AND, jump, (RECENT_JUMPS - 1) << 2, 0);
++        tgen_arithr(s, ARITH_XOR, to, key);
++        tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv, to, map, jump, 2,
++                                 RECENT_OFS(tag));
++        tcg_out8(s, OPC_JCC_short + JCC_JNE);
++        miss = s->code_ptr++;
++        tcg_out_modrm_sib_offset(s, OPC_GRP5, EXT5_JMPN_Ev, map, jump, 2,
++                                 RECENT_OFS(code));
++        tcg_patch8(miss, s->code_ptr - miss - 1);
++        tcg_out_branch(s, 1, s->a32.jump_keyed);
++        tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, TCG_REG_EAX);
++    }
++}
++
++/* Shared by all calls that are not linked: see tcg_out_a32_unlinked(). */
++static void tcg_out_a32_link_return(TCGContext *s)
++{
++    s->a32.link_return_entry = tcg_splitwx_to_rx(s->code_ptr);
++    tcg_out_a32_homes(s, true);
++    tcg_out_pop(s, TCG_REG_ESI);
++    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_EDI, TCG_AREG0);
++    tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_R8, (uintptr_t)s->a32.link_return);
++    tcg_out_modrm(s, OPC_GRP5, EXT5_CALLN_Ev, TCG_REG_R8);
++    tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, TCG_REG_EAX);
++}
+ #undef CPU_OFS
+ 
+ /*
+@@ -5484,6 +5630,8 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+         tcg_out_a32_link(s);
+         tcg_out_a32_no_jump(s);
+         tcg_out_a32_jump_miss(s);
++        tcg_out_a32_return_entries(s);
++        tcg_out_a32_link_return(s);
+         if (s->a32.n_homes) {
+             tcg_out_a32_ldst_entries(s);
+         }
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -3435,6 +3435,14 @@ void tcg_gen_goto_page(unsigned idx, unsigned level)
+                  (level + 1) * (TB_EXIT_IDXMAX + 1) + idx);
+ }
+ 
++void tcg_gen_a32_call(TCGv_i32 ret, unsigned stack, unsigned idx)
++{
++    tcg_debug_assert(!(tcg_ctx->gen_tb->cflags & CF_NO_GOTO_TB));
++    tcg_debug_assert(idx > 0 && idx <= TB_EXIT_IDXMAX);
++    tcg_gen_op3(INDEX_op_a32_call_i32, TCG_TYPE_I32, tcgv_i32_arg(ret),
++                stack, idx);
++}
++
+ void tcg_gen_goto_ptr(TCGv_ptr ptr)
+ {
+     tcg_debug_assert(!(tcg_ctx->gen_tb->cflags & CF_NO_GOTO_PTR));
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -2320,6 +2320,12 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
+     case INDEX_op_bitm_i32:
+     case INDEX_op_late_cc_i32:
+         return TCG_TARGET_HAS_flags_i32;
++    case INDEX_op_a32_call_i32:
++#ifdef TCG_A32_EDGE
++        return true;
++#else
++        return false;
++#endif
+     case INDEX_op_mulu2_i32:
+         return TCG_TARGET_HAS_mulu2_i32;
+     case INDEX_op_muls2_i32:
+@@ -3763,6 +3769,9 @@ reachable_code_pass(TCGContext *s)
+ #ifndef TCG_LATE_ACCESS_CLOBBER
+ # define TCG_LATE_ACCESS_CLOBBER  tcg_target_call_clobber_regs
+ #endif
++#ifndef TCG_A32_CALL_CLOBBER
++# define TCG_A32_CALL_CLOBBER     0
++#endif
+ 
+ /*
+  * True if the slow path of this access puts the globals into env itself and
+@@ -6598,6 +6607,12 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+                     tcg_reg_free(s, i, i_allocated_regs | clobber);
+                 }
+             }
++        } else if (op->opc == INDEX_op_a32_call_i32) {
++            clobber = TCG_A32_CALL_CLOBBER;
++            for (TCGRegSet left = clobber; left; left &= left - 1) {
++                tcg_reg_free(s, tcg_regset_first(left),
++                             i_allocated_regs | clobber);
++            }
+         }
+         if ((def->flags & TCG_OPF_SIDE_EFFECTS) && !late_op) {
+             /* sync globals if the op has side effects and might trigger
+@@ -7838,6 +7853,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+         s->a32.side_reset[i] = TB_JMP_OFFSET_INVALID;
+         s->a32.side_insn[i] = TB_JMP_OFFSET_INVALID;
+     }
++    s->a32.nb_calls = 0;
+ 
+     tcg_reg_alloc_start(s);
+ 
+@@ -7992,6 +8008,13 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     }
+     tcg_debug_assert(num_insns + 1 == s->gen_tb->icount);
+     s->gen_insn_end_off[num_insns] = tcg_current_code_size(s);
++#ifdef TCG_A32_EDGE
++    /* As for the size of the buffer, this counts as part of the last op. */
++    tcg_out_a32_unlinked(s);
++    if (unlikely(tcg_current_code_size(s) > UINT16_MAX)) {
++        return -2;
++    }
++#endif
+ 
+     /* Generate TB finalization at the end of block */
+ #ifdef TCG_COLD_PARTS

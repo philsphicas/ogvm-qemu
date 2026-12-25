@@ -133,6 +133,15 @@
     bne     fail
     .endm
 
+    @ Call the function at r7 with the last instruction of the page at VA
+    @ 0x5000. The page behind that returns its number.
+    .macro call_at_end number
+    ldr     r2, =0x5ff8
+    blx     r2
+    cmp     r1, #\number
+    bne     fail
+    .endm
+
     @ Run the same code of the page at r6 three times in User mode, and
     @ check the sum of the numbers.
     .macro user_page number
@@ -359,6 +368,16 @@ _start:
     and     r0, r0, #0x1f
     cmp     r0, #0x1a                 @ Hyp mode
     beq     hyp
+
+    @ Program BX R9 into the flash at 0, for the start of CPU 1. QEMU does
+    @ that at once.
+    mov     r1, #0
+    ldr     r0, =0x00400040           @ program
+    str     r0, [r1]
+    ldr     r0, =0xe12fff19           @ bx r9
+    str     r0, [r1]
+    ldr     r0, =0x00ff00ff           @ read
+    str     r0, [r1]
     bl      enable_mmu
 
     @ Read 65,536 different pages at each privilege level, as many as QEMU
@@ -586,6 +605,43 @@ _start:
     remap   low_pt, r4, page_a+SMALL, c7
     ldr     r7, =stay
     call_from_page 1
+
+    @ The same with a flush of the whole TLB.
+    ldr     r7, =swap_all
+    call_from_page 2
+
+    @ The same without a flush, by a call that has not run before. The code
+    @ on the other page has, so QEMU finds that when the function returns.
+    @ It may return to either page. But when the first one is mapped there
+    @ again, it has to return to that.
+    ldr     r7, =stay
+    add     r2, r4, #52
+    blx     r2
+    remap   low_pt, r4, page_a+SMALL+0x200, c7
+    ldr     r7, =swap_early
+    add     r2, r4, #52
+    blx     r2
+    cmp     r1, #1
+    cmpne   r1, #2
+    bne     fail
+    remap   low_pt, r4, page_a+SMALL, c7
+    ldr     r7, =stay
+    add     r2, r4, #52
+    blx     r2
+    cmp     r1, #1
+    bne     fail
+
+    @ A call at the end of a page returns to the next one. That is the same
+    @ page in memory at first, and then another one.
+    mov     r6, #0x5000
+    remap   low_pt+5*4, r6, page_a+SMALL, c7
+    mov     r6, #0x6000
+    remap   low_pt+6*4, r6, page_a+SMALL, c7
+    ldr     r7, =hand_over
+    call_at_end 1
+    call_at_end 1
+    remap   low_pt+6*4, r6, page_b+SMALL, c7
+    call_at_end 2
     mov     r0, #'A'
     str     r0, [r11]
     b       1f
@@ -626,6 +682,60 @@ _start:
     bl      patch
     cmp     r0, #2
     bne     fail
+
+    @ Change the instruction that a function returns to, while it runs. The
+    @ first two calls store elsewhere again.
+    mov     r6, #2
+1:  ldr     r1, =scratch
+    mov     r3, r1
+    bl      patch_behind
+    cmp     r1, #1
+    bne     fail
+    subs    r6, r6, #1
+    bne     1b
+    ldr     r1, =behind
+    ldr     r0, =0xe3a01002          @ mov r1, #2
+    mov     r2, r0
+    mov     r3, r1
+    bl      patch_behind
+    cmp     r1, #2
+    bne     fail
+
+    @ A function changes the byte order. The code that it returns to has to
+    @ load with the new one.
+    ldr     r6, =scratch
+    mov     r0, #1
+    str     r0, [r6]
+    ldr     r7, =stay
+    bl      load_behind
+    bl      load_behind
+    cmp     r1, #1
+    bne     fail
+    ldr     r7, =big_endian
+    bl      load_behind
+    cmp     r1, #1 << 24
+    bne     fail
+
+    @ Calls ahead, which QEMU translates in the block of the caller, calls
+    @ into the other state, and 40 calls inside each other, which is more
+    @ than QEMU notes. Later rounds use the calls that QEMU has linked by
+    @ then.
+    mov     r6, #3
+1:  bl      calls
+    cmp     r1, #15
+    bne     fail
+    ldr     r2, =calls_thumb
+    blx     r2
+    cmp     r1, #15
+    bne     fail
+    ldr     sp, =WALKED+0x4000
+    mov     r0, #40
+    bl      deep_add
+    ldr     r0, =0xb55a1b81
+    cmp     r1, r0
+    bne     fail
+    subs    r6, r6, #1
+    bne     1b
 
     @ A literal is data: a new value counts at once, without any cache
     @ maintenance.
@@ -691,6 +801,23 @@ _start:
     map_asid page_a
     user_page 1
     asid    0
+
+    @ Change the address space while a function runs in User mode, as a
+    @ switch to another process does. The function makes a system call for
+    @ that, and change does the rest.
+    user_page 1
+    mov     r0, #0xd0                @ User mode, IRQ and FIQ masked
+    msr     spsr_cxsf, r0
+    ldr     r7, =call_change
+    ldr     r9, =change
+    ldr     lr, =user
+    movs    pc, lr
+changed:
+    cmp     r12, #3*2
+    bne     fail
+    unmap_asid
+    asid    0
+    map_asid page_a
 
     @ LDRD and STRD only need the alignment of a word. Move a pair of words
     @ that is not at a multiple of 8, in Supervisor mode and in User mode.
@@ -1560,7 +1687,13 @@ program_done:
     .ltorg
 
 secondary:
-    bl      enable_mmu
+    @ Right after the reset, return to address 0 without a call before. The
+    @ flash there leads back.
+    adr     r9, 1f
+    mov     lr, #0
+    bx      lr
+    b       fail
+1:  bl      enable_mmu
     @ The intervening TLBI in another section (rows 8 and 7) drops
     @ large-page tracking. It must not leave our old code in row 4.
     ldr     r6, =EXEC_A
@@ -1712,11 +1845,110 @@ patched:
     mov     r0, #1
     bx      lr
 
+    @ Call patch, and return 1 in r1 unless that has been changed.
+    .balign 32
+patch_behind:
+    mov     r8, lr
+    bl      patch
+behind:
+    mov     r1, #1
+    bx      r8
+
+    @ Call the function at r7. After that, load r1 from r6.
+    .balign 32
+load_behind:
+    mov     r8, lr
+    blx     r7
+    ldr     r1, [r6]
+    setend  le
+    bx      r8
+big_endian:
+    setend  be
+    bx      lr
+
 stay:
     bx      lr
 swap:
     remap   low_pt, r4, page_b+SMALL, c7
     bx      lr
+swap_all:
+    ldr     r0, =low_pt
+    mov     r1, #0
+    str     r1, [r0]
+    dsb     ishst
+    mcr     p15, 0, r1, c8, c7, 0    @ TLBIALL
+    dsb     ish
+    isb
+    ldr     r1, =page_b+SMALL
+    str     r1, [r0]
+    dsb     ishst
+    isb
+    bx      lr
+
+    @ Page 0 is read-only now. For the store after the change, QEMU looks at
+    @ the page table again, and then uses what it finds for code, too.
+swap_early:
+    ldr     r0, =low_pt
+    ldr     r1, =page_b+SMALL
+    str     r1, [r0]
+    dsb     ishst
+    isb
+    str     r1, [r4, #0xf00]
+    bx      lr
+
+    @ Return, and leave the caller's own return address in LR.
+hand_over:
+    ldr     sp, =frame+4
+    str     lr, [sp, #-4]!
+    mov     lr, r8
+    ldr     pc, [sp], #4
+
+    @ In User mode, make a system call. In Supervisor mode, map the page at
+    @ r6 to page_b for a new ASID, and go on.
+call_change:
+    svc     #0
+    bx      lr
+change:
+    unmap_asid
+    asid    3
+    map_asid page_b
+    ldr     r7, =stay
+    ldr     r9, =changed
+    movs    pc, lr
+    .ltorg
+
+    @ Return 15 in r1. The first call is ahead, the second one into Thumb
+    @ state.
+    .balign 64
+calls:
+    mov     r8, lr
+    mov     r1, #1
+    bl      1f
+    add     r1, r1, #4
+    blx     add_eight_thumb
+    bx      r8
+1:  add     r1, r1, #2
+    bx      lr
+add_eight:
+    add     r1, r1, #8
+    bx      lr
+
+    @ Three functions that call each other in turn until r0 is 0. The result
+    @ in r1 depends on the order in which they return.
+    .macro deep name, next, op
+    .balign 32
+\name:
+    push    {r0, lr}
+    subs    r0, r0, #1
+    moveq   r1, #0
+    blne    \next
+    ldr     r0, [sp]
+    \op     r1, r0, r1, ror #5
+    pop     {r0, pc}
+    .endm
+    deep    deep_add, deep_eor, add
+    deep    deep_eor, deep_rsb, eor
+    deep    deep_rsb, deep_add, rsb
 
     @ Return 6 - r0 in r1.
 side:
@@ -2198,13 +2430,24 @@ page_a:
     bne     page_a+4096+4
     mov     r1, #0
     bx      lr
-    .balign 4096
+    mov     r8, lr                   @ offset 52
+    blx     r7
+    mov     r1, #1
+    bx      r8
+    .org    page_a+4088
+    mov     r8, lr
+    blx     r7
 page_b:
     .word   2
     mov     r0, pc
     mov     r1, #2
     bx      lr
     .org    page_b+20
+    mov     r8, lr
+    blx     r7
+    mov     r1, #2
+    bx      r8
+    .org    page_b+52
     mov     r8, lr
     blx     r7
     mov     r1, #2
@@ -2266,6 +2509,24 @@ ahead_target:
 3:  adds    r1, r1, #8
     mov     r0, lr
     bx      r3
+
+    @ See calls.
+    .balign 64
+    .thumb_func
+calls_thumb:
+    mov     r3, lr
+    movs    r1, #1
+    bl      1f
+    adds    r1, r1, #4
+    blx     add_eight
+    bx      r3
+1:  adds    r1, r1, #2
+    bx      lr
+    .balign 4
+    .thumb_func
+add_eight_thumb:
+    adds    r1, r1, #8
+    bx      lr
 
     @ If r0 is 0, make a system call. Return 2 in r1 after that, or else 5.
     @ Both would be 7 if the state of the IT block were lost.
