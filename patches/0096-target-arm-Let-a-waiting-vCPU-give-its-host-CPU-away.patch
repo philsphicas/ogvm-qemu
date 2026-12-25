@@ -1,0 +1,182 @@
+target/arm: let a waiting vCPU give its host CPU away
+
+Linux waits for a spinlock with WFE. Many of its other loops that wait
+for another CPU call cpu_relax(), which a patch for ogvm's kernel makes a
+YIELD. If each vCPU has a thread of its own, QEMU did nothing for either
+of them. So the vCPU kept its host CPU busy for as long as it waited.
+
+That is best while every vCPU has a host CPU. But if there is more to
+run, the vCPU that the guest waits for may not be running at all. Then
+the one that waits uses up a whole time slice, which the other one, or
+another VM, would need. With four CM8148s on four CPUs, one of them spent
+nearly a quarter of its CPU time in the kernel function that sends IPIs
+and waits for the answers.
+
+So only wait like that for 100 us, and then sleep for 100 us at each
+hint. Meanwhile, the host can run another thread on this CPU, or another
+VM if it is one itself. With steps of 20 us, that had hardly any effect
+on some hosts that are VMs inside other VMs. There, the timer usually
+expires before the host has switched to another thread.
+
+sched_yield() would be no substitute, because its effect depends on the
+version of the host's kernel. On Linux 6.8, a series of calls made
+another thread stand still for 0.4 s. On 6.18, a single call can cost the
+vCPU a whole time slice.
+
+Nobody has to wake the vCPU: a timer ends each step, and then the guest
+goes on and looks again. If it looks after each hint, it sees a condition
+that stays true after one step at most. If the vCPU has been asked to
+leave its code, for example for an interrupt, it does not begin another
+step. How long a step takes in the end depends on the host.
+
+A guest that only waits usually comes back to the hint with the same
+values in r0 to r14. If one has changed, or if more than 2 us have passed
+since the last hint or step, a new wait begins. So short waits that
+follow each other closely usually do not add up to a long one. The same
+goes for hints in a loop that counts, reads the clock or does something
+useful, as long as that shows in one of these registers. If it does not,
+the loop can become slow.
+
+This only applies to AArch32 code. Nothing changes if all vCPUs share a
+thread, or if the VM can only have one vCPU.
+---
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1203,6 +1203,11 @@ struct ArchCPU {
+     /* Generic timer counter frequency, in Hz */
+     uint64_t gt_cntfrq_hz;
+ 
++    /* The last wait in a loop: see HELPER(wait_hint). */
++    int64_t wait_start;
++    int64_t wait_last;
++    uint32_t wait_regs[15];
++
+ #ifdef ARM_TCG_FLAT_TLB
+     ARMPL1ASIDPages pl1_asid_pages;
+     ARMWalkRAM walk_ram;
+--- a/target/arm/helper.h
++++ b/target/arm/helper.h
+@@ -55,6 +55,9 @@ DEF_HELPER_2(wfi, void, env, i32)
+ DEF_HELPER_1(wfe, void, env)
+ DEF_HELPER_2(wfit, void, env, i64)
+ DEF_HELPER_1(yield, void, env)
++#ifndef CONFIG_USER_ONLY
++DEF_HELPER_FLAGS_1(wait_hint, TCG_CALL_NO_WG, void, env)
++#endif
+ DEF_HELPER_1(pre_hvc, void, env)
+ DEF_HELPER_2(pre_smc, void, env, i32)
+ DEF_HELPER_1(vesb, void, env)
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -495,6 +495,59 @@ void HELPER(yield)(CPUARMState *env)
+     cpu_loop_exit(cs);
+ }
+ 
++#ifndef CONFIG_USER_ONLY
++/* Hints that are further apart do not belong to the same wait. */
++#define WAIT_SAME_NS     2000
++/* Do not sleep before the wait has lasted so long. */
++#define WAIT_SPIN_NS   100000
++/*
++ * Not much shorter: if the host is a VM inside other VMs, the timer of a sleep
++ * of 30 us can expire before the host has switched to another thread. And not
++ * longer than WAIT_SPIN_NS: if two vCPUs wait for each other in turn, the one
++ * that wakes up often finds the other still awake.
++ */
++#define WAIT_STEP_US      100
++
++/*
++ * WFE or YIELD, if each vCPU has a thread of its own. Guests run them in loops
++ * that wait for another CPU. Both may end at any time, so it is right to do
++ * nothing, and best as long as the wait is short.
++ *
++ * But if the host has more to run than CPUs, the vCPU that we wait for may not
++ * be running, perhaps because of us. So after a while, sleep in short steps.
++ * Then the host can run another thread on this CPU, or another VM if it is one
++ * itself. sched_yield() is no substitute: its effect differs a lot between host
++ * kernels, and it can cost us a whole time slice.
++ *
++ * Nobody has to wake us: a timer ends each step, and the guest goes on. If we
++ * have been asked to leave its code, as for an interrupt, do not sleep again.
++ *
++ * Short waits may follow each other closely, and there may be a hint in a loop
++ * that does something useful. Neither should count as one long wait. So a wait
++ * only goes on while the hints come in quick succession and r0 to r14 keep
++ * their values. This misses waits that also count or read the clock. Those keep
++ * the host CPU busy, as before.
++ */
++void HELPER(wait_hint)(CPUARMState *env)
++{
++    ARMCPU *cpu = env_archcpu(env);
++    int64_t now = get_clock();
++
++    /* All but the PC, which may be out of date. */
++    QEMU_BUILD_BUG_ON(sizeof(cpu->wait_regs) != 15 * sizeof(env->regs[0]));
++    if (now - cpu->wait_last > WAIT_SAME_NS ||
++        memcmp(cpu->wait_regs, env->regs, sizeof(cpu->wait_regs))) {
++        cpu->wait_start = now;
++        memcpy(cpu->wait_regs, env->regs, sizeof(cpu->wait_regs));
++    } else if (now - cpu->wait_start > WAIT_SPIN_NS &&
++               !cpu_loop_exit_requested(env_cpu(env))) {
++        g_usleep(WAIT_STEP_US);
++        now = get_clock();
++    }
++    cpu->wait_last = now;
++}
++#endif
++
+ /* Raise an internal-to-QEMU exception. This is limited to only
+  * those EXCP values which are special cases for QEMU to interrupt
+  * execution and not to be used for exceptions which are passed to
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -4956,17 +4956,27 @@ DO_SMLAWX(SMLAWT, 1, 1)
+  * MSR (immediate) and hints
+  */
+ 
++/* This may be one step of a wait for another vCPU: see HELPER(wait_hint). */
++static void gen_wait_hint(void)
++{
++#ifndef CONFIG_USER_ONLY
++    gen_helper_wait_hint(tcg_env);
++#endif
++}
++
+ static bool trans_YIELD(DisasContext *s, arg_YIELD *a)
+ {
+     /*
+      * When running single-threaded TCG code, use the helper to ensure that
+-     * the next round-robin scheduled vCPU gets a crack.  When running in
+-     * MTTCG we don't generate jumps to the helper as it won't affect the
+-     * scheduling of other vCPUs.
++     * the next round-robin scheduled vCPU gets a crack.  In MTTCG mode the
++     * other vCPUs run anyway if the host has a CPU for them, so we only
++     * give up ours if the guest has waited for a while.
+      */
+     if (!(tb_cflags(s->base.tb) & CF_PARALLEL)) {
+         gen_update_pc(s, curr_insn_len(s));
+         s->base.is_jmp = DISAS_YIELD;
++    } else {
++        gen_wait_hint();
+     }
+     return true;
+ }
+@@ -4976,13 +4986,15 @@ static bool trans_WFE(DisasContext *s, arg_WFE *a)
+     /*
+      * When running single-threaded TCG code, use the helper to ensure that
+      * the next round-robin scheduled vCPU gets a crack.  In MTTCG mode we
+-     * just skip this instruction.  Currently the SEV/SEVL instructions,
+-     * which are *one* of many ways to wake the CPU from WFE, are not
+-     * implemented so we can't sleep like WFI does.
++     * treat this instruction like YIELD.  Currently the SEV/SEVL
++     * instructions, which are *one* of many ways to wake the CPU from WFE,
++     * are not implemented so we can't sleep like WFI does.
+      */
+     if (!(tb_cflags(s->base.tb) & CF_PARALLEL)) {
+         gen_update_pc(s, curr_insn_len(s));
+         s->base.is_jmp = DISAS_WFE;
++    } else {
++        gen_wait_hint();
+     }
+     return true;
+ }
