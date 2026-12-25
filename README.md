@@ -384,9 +384,12 @@ packages:
   miss one from the UART, and that `MSR CPSR_c` changes the mode. Other
   cases cover pages that are mapped for one ASID, block transfers across two
   pages and with a fault halfway, literals that change, and the flags of
-  additions and subtractions. Code in user mode runs under two ASIDs, a call
-  returns into a page that was remapped meanwhile, and a loop with a forward
-  jump waits for an interrupt from the other CPU. Several conditional branches
+  additions and subtractions. Code in user mode runs under two ASIDs, and a
+  loop with a forward jump waits for an interrupt from the other CPU. While a
+  function runs, the page that it returns to is remapped, the code there
+  changes, and so do the byte order and, in user mode, the address space.
+  Functions call each other 40 deep, and from the end of a page. CPU 1 returns
+  to address 0 right after its reset. Several conditional branches
   in a row are taken in turn, also after the code that they lead to has
   changed, another one leads to a page that is remapped, and a fault follows a
   branch that is not taken. Neon code multiplies and interleaves, and it moves
