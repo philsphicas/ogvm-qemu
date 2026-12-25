@@ -333,13 +333,6 @@
     sub     r0, r0, r1
     .endm
 
-    @ Count a wait in r8 if it has ended more than 4 ms after that time.
-    .macro count_late
-    since_stamp
-    ldr     r1, =4*MS
-    cmp     r0, r1
-    addhi   r8, r8, #1
-    .endm
 
     @ Wait with \hint until the phase is r3, and count the rounds at r2. The
     @ registers have the same values at each hint, unless it changes one.
@@ -2424,36 +2417,28 @@ hints:
     mov     r4, #0                   @ for irq
 
     @ Wait for CPU 1 with each routine at waits, while it is busy for 5 ms.
-    @ The first one changes a register in each round, so QEMU never sleeps
-    @ there. The next six use WFE and the last six YIELD. If QEMU did not
-    @ sleep there either, six of them would need about six times as many
-    @ rounds as the first one. Allow four times as many.
-    mov     r8, #0
-    mov     r9, #0
-    ldr     r2, =counter
-    str     r9, [r2]
+    @ Before that, do the same with wait_counting. It changes a register in
+    @ each round, so QEMU never sleeps there. If it did not sleep in the other
+    @ one either, both would have about as many rounds. Allow 5/8 as many, and
+    @ 20,480 more in case the host had little time for the first one. For the
+    @ same reason, try each one up to three times.
     ldr     r6, =waits
-1:  ldr     r1, [r6], #4
-    ldr     r3, [r10]
-    add     r3, r3, #1               @ odd: CPU 1 begins
-    str     r3, [r10]
-    add     r3, r3, #1               @ CPU 1 is done
-    blx     r1
-    count_late
-    ldr     r0, [r2]
-    cmp     r9, #0
-    bne     2f
-    mov     r9, #0xc000              @ in case there are very few rounds
-    add     r9, r9, r0, lsl #2       @ that was the first one
-    b       3f
-2:  cmp     r0, r9
-    bhi     fail
-    ldr     r0, =waits_yield
-    cmp     r6, r0
-    bne     4f
-3:  mov     r0, #0
-    str     r0, [r2]
-4:  ldr     r0, =waits_end
+1:  mov     r5, #3
+2:  ldr     r1, =wait_counting
+    bl      rounds
+    mov     r9, r0
+    ldr     r1, [r6]
+    bl      rounds
+    lsr     r9, r9, #3
+    add     r9, r9, r9, lsl #2
+    add     r9, r9, #20480
+    cmp     r0, r9
+    bls     3f
+    subs    r5, r5, #1
+    bne     2b
+    b       fail
+3:  add     r6, r6, #4
+    ldr     r0, =waits_end
     cmp     r6, r0
     bne     1b
 
@@ -2461,6 +2446,7 @@ hints:
     @ usually are in one block, and QEMU takes an interrupt only between
     @ blocks. If it slept at the hints that are left then, most of these waits
     @ would end more than 4 ms late. A few may, because of the host.
+    mov     r8, #0
     mov     r9, #16
     ldr     r5, [r10]
     add     r5, r5, #0x100
@@ -2471,7 +2457,10 @@ hints:
     cpsie   i
     bl      many_hints
     cpsid   i
-    count_late
+    since_stamp
+    ldr     r1, =4*MS
+    cmp     r0, r1
+    addhi   r8, r8, #1
     add     r5, r5, #2
     subs    r9, r9, #1
     bne     1b
@@ -2482,10 +2471,10 @@ hints:
     @ for one long wait. The first 15 loops have two hints in each round, and
     @ change one of r0 to r14 after them. In the last loop, the hints are at
     @ least 5 us apart. If QEMU slept in one of them, that would take about
-    @ 0.4 s or more. Try up to three times, because the host may stop QEMU
-    @ for a while.
+    @ 0.4 s or more. Two of three tries have to be faster, because the host
+    @ may stop QEMU for a while.
     ldr     r2, =scratch
-    mov     r0, #3
+    mov     r0, #0
     str     r0, [r2]
 4:  ldr     r2, =stamp
     mrrc    p15, 1, r0, r1, c14
@@ -2519,21 +2508,38 @@ hints:
     since_stamp
     ldr     r1, =300*MS
     cmp     r0, r1
-    blo     5f
     ldr     r2, =scratch
     ldr     r0, [r2]
-    subs    r0, r0, #1
+    addlo   r0, r0, #1
+    addhs   r0, r0, #16
     str     r0, [r2]
-    bne     4b
-    b       fail
+    tst     r0, #32                  @ slow twice
+    bne     fail
+    tst     r0, #2                   @ fast twice
+    beq     4b
 
     @ CPU 1 has nothing left to do.
-5:  ldr     r7, =GIC+0x10000
+    ldr     r7, =GIC+0x10000
     ldr     r10, =phase
     mov     r11, #UART
     mov     r0, #0x200
     str     r0, [r10]
     b       hints_done
+    .ltorg
+
+    @ Wait with the routine at r1 while CPU 1 is busy. Return the rounds.
+rounds:
+    mov     r12, lr
+    ldr     r2, =counter
+    mov     r0, #0
+    str     r0, [r2]
+    ldr     r3, [r10]
+    add     r3, r3, #1               @ odd: CPU 1 begins
+    str     r3, [r10]
+    add     r3, r3, #1               @ CPU 1 is done
+    blx     r1
+    ldr     r0, [r2]
+    bx      r12
     .ltorg
 
 wait_counting:
@@ -2547,11 +2553,8 @@ wait_yield:
 wait_yieldne:
     wait_with yieldne
 waits:
-    .word   wait_counting
-    .word   wait_wfe, wait_wfene
+    .word   wait_wfe, wait_wfene, wait_yield, wait_yieldne
     .word   thumb_wfe, thumb_wfene, thumb_wfe_w, thumb_wfene_w
-waits_yield:
-    .word   wait_yield, wait_yieldne
     .word   thumb_yield, thumb_yieldne, thumb_yield_w, thumb_yieldne_w
 waits_end:
 
