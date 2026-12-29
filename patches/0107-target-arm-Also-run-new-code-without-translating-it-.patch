@@ -1,0 +1,116 @@
+target/arm: also run new code without translating it after fork()
+
+fork() takes the permission to write to its pages away from both
+processes, until one of them does write. To QEMU, code that qemu-user had
+generated then looked like that of an ordinary program, and each block
+that ran for the first time was translated at once. In four SSH logins to
+an x86-64 container, a third of all new blocks were on such pages.
+
+So remember for each page of RAM the virtual page at which new code has
+run that the guest could also write. If it cannot write there any more,
+treat the code on it as new all the same. That is only a hint, too: if the
+guest uses the page for the code of an ordinary program later, and at the
+same address, this is interpreted at first, which only takes longer.
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -1698,12 +1698,21 @@ a32_run_block_again(CPUState *cpu, uint32_t pc, uint64_t cs_base,
+                              (CPUARMTBFlags){ flags, cs_base });
+ }
+ 
++/*
++ * For each page of RAM: the virtual page at which a new block has run that the
++ * guest could also write, + 1. Only a hint, like the table above.
++ */
++static uint32_t new_code_page[1u << 19];
++
+ /*
+  * There is no translation for the code at @pc. If it is on a page that the
+  * guest may both write and execute, a program has probably just generated it,
+  * and most of such code runs only a few times. So interpret it at first. Return
+  * false if it has to be translated now.
+  *
++ * fork() takes the permission to write away from parent and child until one of
++ * them does write. The code on such a page is still as new as before.
++ *
+  * Blocks that share an entry replace each other. The 256th time, the new one is
+  * translated instead. So two of them do not go on like this, but more might,
+  * which only takes longer.
+@@ -1714,6 +1723,7 @@ a32_run_new_block(CPUState *cpu, uint32_t pc, uint64_t cs_base, uint32_t flags,
+ {
+     CPUArchState *env = cpu_env(cpu);
+     tb_page_addr_t phys;
++    bool writable;
+     NewBlock *b;
+     void *host;
+ 
+@@ -1721,10 +1731,16 @@ a32_run_new_block(CPUState *cpu, uint32_t pc, uint64_t cs_base, uint32_t flags,
+         !a32_fetch_key(env, 0, pc)) {
+         return false;
+     }
+-    phys = get_writable_code_hostp(env, pc, &host);
+-    if (phys == -1) {
++    phys = get_new_code_hostp(env, pc, &host, &writable);
++    if (phys == -1 || (phys >> 12) >= ARRAY_SIZE(new_code_page)) {
+         return false;
+     }
++    if (qatomic_read(&new_code_page[phys >> 12]) != (pc >> 12) + 1) {
++        if (!writable) {
++            return false;
++        }
++        qatomic_set(&new_code_page[phys >> 12], (pc >> 12) + 1);
++    }
+ 
+     b = new_block(phys);
+     if (qatomic_read(&b->addr) == (uint32_t)phys + 1) {
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -2262,19 +2262,19 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, vaddr addr,
+ }
+ 
+ #ifdef ARM_TCG_FLAT_TLB
+-/* The same, but return -1 if the guest must not write to the page. */
+-tb_page_addr_t get_writable_code_hostp(CPUArchState *env, vaddr addr,
+-                                       void **hostp)
++/* The same, but also tell whether the guest may write to the page. */
++tb_page_addr_t get_new_code_hostp(CPUArchState *env, vaddr addr, void **hostp,
++                                  bool *writable)
+ {
+     CPUTLBEntryFull *full;
+ 
+     (void)probe_access_internal(env_cpu(env), addr, 1, MMU_INST_FETCH,
+                                 cpu_mmu_index(env_cpu(env), true), false,
+                                 hostp, &full, 0, false);
+-    if (!*hostp || full->lg_page_size < TARGET_PAGE_BITS ||
+-        !(full->prot & PAGE_WRITE)) {
++    if (!*hostp || full->lg_page_size < TARGET_PAGE_BITS) {
+         return -1;
+     }
++    *writable = full->prot & PAGE_WRITE;
+     return qemu_ram_addr_from_host_nofail(*hostp);
+ }
+ 
+--- a/accel/tcg/tb-internal.h
++++ b/accel/tcg/tb-internal.h
+@@ -80,8 +80,8 @@ void tb_unlock_pages(TranslationBlock *);
+ 
+ #ifdef CONFIG_SOFTMMU
+ #ifdef ARM_TCG_FLAT_TLB
+-tb_page_addr_t get_writable_code_hostp(CPUArchState *env, vaddr addr,
+-                                       void **hostp);
++tb_page_addr_t get_new_code_hostp(CPUArchState *env, vaddr addr, void **hostp,
++                                  bool *writable);
+ bool tb_page_code_at(ram_addr_t ram_addr, unsigned size);
+ #endif
+ void tb_invalidate_phys_range_fast(ram_addr_t ram_addr,
+--- a/target/arm/tcg/a32-interp.c
++++ b/target/arm/tcg/a32-interp.c
+@@ -4,7 +4,7 @@
+  * To translate a block takes much longer than to go through it here, and code
+  * that a program has just generated often runs only a few times. So
+  * cpu_exec_loop() calls this for the first runs of a block of User mode on a
+- * page that the guest may both write and execute.
++ * page that the guest may both write and execute, or could before a fork().
+  *
+  * This knows only insns that change nothing but r0 to r15, the flags and
+  * memory. It stops before any other one, and before all that are not valid,

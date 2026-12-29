@@ -1,0 +1,150 @@
+target/arm: run a few Neon insns without translating them
+
+x86-64 programs use the SSE registers all the time, also to copy memory
+and to clear it. For that, qemu-user generates Neon insns that load, store
+and combine whole registers, or set them to a constant. The interpreter
+stopped at each of them, so that the rest of the block was translated.
+
+Let it run them: VLD1 and VST1 of one or two whole registers, VMOV and
+VMVN of a constant, and the logical operations on registers. As in
+translated code, the vCPU looks at FPEXC.EN when it gets there. If Neon is
+off, QEMU translates the insn, which then raises the exception.
+---
+--- a/target/arm/tcg/a32-interp.c
++++ b/target/arm/tcg/a32-interp.c
+@@ -6,8 +6,8 @@
+  * cpu_exec_loop() calls this for the first runs of a block of User mode on a
+  * page that the guest may both write and execute, or could before a fork().
+  *
+- * This knows only insns that change nothing but r0 to r15, the flags and
+- * memory. It stops before any other one, and before all that are not valid,
++ * This knows only insns that change nothing but r0 to r15, the flags, d0 to d31
++ * and memory. It stops before any other one, and before all that are not valid,
+  * and QEMU translates from there. A load or store may raise an exception. r15
+  * is the address of the insn then, and the registers are as translated code
+  * would leave them.
+@@ -25,6 +25,7 @@
+ #include "qemu/bswap.h"
+ #include "qemu/host-utils.h"
+ #include "tcg/a32-flat.h"
++#include "translate.h"
+ 
+ #ifdef ARM_TCG_FLAT_TLB
+ static inline uint32_t interp_reg(const uint32_t *r, uint32_t pc, unsigned n)
+@@ -169,6 +170,98 @@ INTERP_ST(interp_stw, uint16_t, cpu_stw_mmu)
+ INTERP_ST(interp_stl, uint32_t, cpu_stl_mmu)
+ INTERP_ST(interp_stq, uint64_t, cpu_stq_mmu)
+ 
++/* Whether Neon is on. If not, translated code has to raise the exception. */
++static bool interp_neon(CPUARMState *env, CPUARMTBFlags tb_flags)
++{
++    return arm_feature(env, ARM_FEATURE_NEON) &&
++           cpu_isar_feature(aa32_simd_r32, env_archcpu(env)) &&
++           !EX_TBFLAG_ANY(tb_flags, FPEXC_EL) &&
++           (EX_TBFLAG_A32(tb_flags, VFPEN) ||
++            (env->vfp.xregs[ARM_VFP_FPEXC] & (1 << 30)));
++}
++
++/*
++ * Run @insn if it is one of the few Neon insns that emulators of SSE code need
++ * all the time. If not, return false, and nothing has changed.
++ */
++static bool interp_neon_insn(CPUARMState *env, uint32_t insn, uint32_t pc,
++                             int mmu_idx)
++{
++    const unsigned vd = extract32(insn, 12, 4) | extract32(insn, 22, 1) << 4;
++
++    if ((insn & 0xff90000f) == 0xf400000f) {
++        /* VLD1, VST1 of one or two whole registers, without writeback */
++        const MemOpIdx oi = make_memop_idx(MO_LEUQ | MO_UNALN, mmu_idx);
++        const unsigned type = extract32(insn, 8, 4), regs = type == 7 ? 1 : 2;
++        const unsigned align = extract32(insn, 4, 2);
++        const unsigned rn = extract32(insn, 16, 4);
++        uint32_t addr = env->regs[rn];
++
++        if ((type != 7 && type != 10) || align > regs || rn == 15 ||
++            vd + regs > 32 || (align && (addr & ((4 << align) - 1)))) {
++            return false;
++        }
++        env->regs[15] = pc;
++        for (unsigned i = 0; i < regs; i++) {
++            uint64_t *d = aa32_vfp_dreg(env, vd + i);
++
++            if (insn & (1 << 21)) {
++                *d = interp_ldq(env, addr, oi);
++            } else {
++                interp_stq(env, addr, *d, oi);
++            }
++            addr += 8;
++        }
++        return true;
++    }
++    if ((insn & 0xfeb80090) == 0xf2800010) {
++        /* VMOV, VMVN of a constant */
++        const unsigned cmode = extract32(insn, 8, 4);
++        const bool q = insn & (1 << 6), op = insn & (1 << 5);
++        uint64_t v;
++
++        if (((cmode & 1) && cmode < 12) || (cmode == 15 && op) || (vd & q)) {
++            return false;
++        }
++        v = asimd_imm_const(extract32(insn, 24, 1) << 7 |
++                            extract32(insn, 16, 3) << 4 | extract32(insn, 0, 4),
++                            cmode, op);
++        *aa32_vfp_dreg(env, vd) = v;
++        if (q) {
++            *aa32_vfp_dreg(env, vd + 1) = v;
++        }
++        return true;
++    }
++    if ((insn & 0xfe800f10) == 0xf2000110) {
++        /* VAND, VBIC, VORR, VORN, VEOR, VBSL, VBIT, VBIF */
++        const unsigned vn = extract32(insn, 16, 4) | extract32(insn, 7, 1) << 4;
++        const unsigned vm = extract32(insn, 0, 4) | extract32(insn, 5, 1) << 4;
++        const bool q = insn & (1 << 6);
++
++        if (q && ((vd | vn | vm) & 1)) {
++            return false;
++        }
++        for (unsigned i = 0; i <= q; i++) {
++            uint64_t *d = aa32_vfp_dreg(env, vd + i);
++            const uint64_t n = *aa32_vfp_dreg(env, vn + i);
++            const uint64_t m = *aa32_vfp_dreg(env, vm + i);
++
++            switch (extract32(insn, 24, 1) << 2 | extract32(insn, 20, 2)) {
++            case 0: *d = n & m; break;
++            case 1: *d = n & ~m; break;
++            case 2: *d = n | m; break;
++            case 3: *d = n | ~m; break;
++            case 4: *d = n ^ m; break;
++            case 5: *d = (n & *d) | (m & ~*d); break;
++            case 6: *d = (n & m) | (*d & ~m); break;
++            default: *d = (n & ~m) | (*d & m); break;
++            }
++        }
++        return true;
++    }
++    return false;
++}
++
+ /*
+  * Run the insns from @pc, whose code is at @host. After a branch, go on if the
+  * block there has been interpreted before. Otherwise stop, and also at the end
+@@ -185,6 +278,7 @@ bool arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
+     const MemOpIdx word = make_memop_idx(MO_LEUL | MO_ALIGN, mmu_idx);
+     const MemOpIdx dword = make_memop_idx(MO_LEUQ | MO_ALIGN_4 |
+                                           MO_ATOM_SUBALIGN, mmu_idx);
++    const bool neon = interp_neon(env, tb_flags);
+     const uint32_t *code = host;
+     uint32_t *r = env->regs;
+     bool done = false;
+@@ -237,6 +331,9 @@ next_block:
+             if ((insn & 0xff70f000) == 0xf550f000) {
+                 continue;                                   /* PLD */
+             }
++            if (neon && interp_neon_insn(env, insn, pc, mmu_idx)) {
++                continue;
++            }
+             goto stop;
+         }
+         if (insn >> 28 != 14 && !interp_cond(env, insn >> 28)) {
