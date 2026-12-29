@@ -1,12 +1,12 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-six patches, built reproducibly
-as a portable Linux x86_64 binary archive. ogvm downloads the builds it
-pins, checks them against the SHA256 sums pinned in ogvm and installs them
-at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
-image operation with one of them, so hosts need no QEMU packages and nobody
-has to build QEMU to use ogvm. ogvm 0.3.0 uses the build of release `v4` for
-the CM8148, and still QEMU 9.2.4 for the OM22xx.
+ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-seven patches, built
+reproducibly as a portable Linux x86_64 binary archive. ogvm downloads the
+builds it pins, checks them against the SHA256 sums pinned in ogvm and installs
+them at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
+image operation with one of them, so hosts need no QEMU packages and nobody has
+to build QEMU to use ogvm. ogvm 0.3.0 uses the build of release `v4` for the
+CM8148, and still QEMU 9.2.4 for the OM22xx.
 
 ## Guest compatibility
 
@@ -120,6 +120,7 @@ name. Keep the previous build for instances that require that board.
 | 0106 | Let the interpreter of 0102 go on after a branch if it has run the code there before, instead of returning to the main loop. |
 | 0107 | Interpret new code also after a `fork()`, when neither process may write to its page for a while. |
 | 0108 | Let the interpreter run the Neon instructions that `qemu-user` generates most often for SSE code. |
+| 0109 | Fix an upstream bug, as QEMU 10.1 does: if a vCPU changed a branch while another one was translating it, the guest could run a mix of the old and the new branch. |
 
 ### ARM translation tradeoffs
 
@@ -355,8 +356,8 @@ name. Keep the previous build for instances that require that board.
   0100. It uses them only under TCG, except for one barrier of 0097: that also
   runs under KVM when a device or a debugger writes to memory whose writes are
   logged.
-- **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037,
-  0038, 0067, 0074, 0085, 0097, 0098 and 0103 fix. The fix in 0037 is compiled
+- **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037, 0038,
+  0067, 0074, 0085, 0097, 0098, 0103 and 0109 fix. The fix in 0037 is compiled
   only into `qemu-system-arm`. `qemu-system-x86_64` still has that fault, but
   only under TCG, not under KVM. It has the fix in 0038 since 0097, and the one
   in 0031 since 0100.
@@ -375,7 +376,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-f9d0763f115a`. The archive's full SHA256 is in
+`10.0.16-9f6843670bce`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -470,21 +471,23 @@ packages:
   system call in an IT block, and moves pairs of words that are not at a
   multiple of 8. A load faults far into a long block. The guest also stores
   words at any address around the end of a page, writes to a page with code
-  through three addresses, also with `STREX`, and lets the two CPUs wait for
-  an interrupt from each other 200 times. After that, both add to the same
-  number at the same time. CPU 0 overwrites an instruction 1,152 times while
-  CPU 1 runs it. Each time, once the cache maintenance is complete, CPU 1 has
-  to run the new one. At first, a function returns to this instruction. Later,
-  its page has no other code but the return after it, and every other write
-  takes two stores. Then CPU 0 waits for CPU 1 with all forms of `WFE` and
-  `YIELD`. Long waits must not keep the host CPU busy, and an interrupt has
-  to end them soon. Short waits, and loops that do something useful between
-  these instructions, must not become slow. An instruction behind a branch
-  ahead changes, and another such branch is at the end of a page. The guest
-  runs 2,048 random programs, and each of them again in such a way that an
-  instruction only shares a block with up to two branches before it.
-  Registers, flags, memory and the fault at the end have to be the same. All
-  of this also runs in user mode, where QEMU interprets new code at first.
+  through three addresses, also with `STREX`, and lets the two CPUs wait for an
+  interrupt from each other 200 times. After that, both add to the same number
+  at the same time. CPU 0 overwrites an instruction 1,152 times while CPU 1
+  runs it. Each time, once the cache maintenance is complete, CPU 1 has to run
+  the new one. At first, a function returns to this instruction. Later, its
+  page has no other code but the return after it, and every other write takes
+  two stores. CPU 0 also changes the second half of a Thumb branch 500,000
+  times while CPU 1 calls it. That half is on the next page, and each call has
+  to lead to the old or the new target. Then CPU 0 waits for CPU 1 with all
+  forms of `WFE` and `YIELD`. Long waits must not keep the host CPU busy, and
+  an interrupt has to end them soon. Short waits, and loops that do something
+  useful between these instructions, must not become slow. An instruction
+  behind a branch ahead changes, and another such branch is at the end of a
+  page. The guest runs 2,048 random programs, and each of them again in such a
+  way that an instruction only shares a block with up to two branches before
+  it. Registers, flags, memory and the fault at the end have to be the same.
+  All of this also runs in user mode, where QEMU interprets new code at first.
   There, the guest also goes to Thumb code and back, shifts by the number in a
   register, divides -2,147,483,648 by -1, overwrites a function that QEMU has
   translated, runs from one page into the next, and changes the memory map with
