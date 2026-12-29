@@ -233,6 +233,25 @@
     bne     fail
     .endm
 
+    @ Run a Neon instruction in User mode, where it has to be undefined.
+    .macro no_neon
+    adr     r9, 1f
+    ldr     lr, =user_neon
+    movs    pc, lr
+1:  adr     r9, 1f                   @ still in User mode
+    svc     #0
+1:  cmp     r1, #1
+    bne     fail
+    .endm
+
+    @ Check that d0 still has all bits set, and that r5 is still in FPSCR.
+    .macro unchanged
+    holds   d0, 0xffffffff, 0xffffffff
+    vmrs    r0, fpscr
+    cmp     r0, r5
+    bne     fail
+    .endm
+
     @ Shift r7 to the left, and set its lowest bit if \insn faults.
     .macro faults insn:vararg
     mov     r0, #0
@@ -1191,6 +1210,14 @@ changed:
     cmpeq   r5, #3
     bne     fail
 
+    @ Turn Neon on.
+    mrc     p15, 0, r0, c1, c0, 2    @ CPACR
+    orr     r0, r0, #0xf00000
+    mcr     p15, 0, r0, c1, c0, 2
+    isb
+    mov     r0, #0x40000000
+    vmsr    fpexc, r0
+
     @ Run 2,048 random programs of 24 instructions, taken from kinds. They
     @ fault, at the latest behind the last one. Each instruction has a NOP
     @ behind it. Then the program runs again with an ISB there instead, so
@@ -1267,6 +1294,9 @@ programs:
     subs    r4, r4, #4
     str     r12, [r8, r4]
     bne     2b
+    add     r0, r8, #8
+    vldm    r0!, {d0-d15}
+    vldm    r0, {d16-d31}
     .irp    reg, r0, r1, r2, r3, r4, r5, r6, r7
     random  r12
     and     \reg, r12, #31
@@ -1306,6 +1336,16 @@ program_done:
     mla     r1, r1, r3, r2
     subs    r4, r4, #4
     bpl     2b
+    vmrs    r2, fpscr
+    mla     r1, r1, r3, r2
+    ldr     r4, =neon
+    vstm    r4!, {d0-d15}
+    vstm    r4!, {d16-d31}
+    mov     r0, #64
+2:  ldr     r2, [r4, #-4]!
+    mla     r1, r1, r3, r2
+    subs    r0, r0, #1
+    bne     2b
     tst     sp, #1
     streq   r1, [r8, #576]
     beq     2f
@@ -1321,8 +1361,8 @@ program_done:
     ldr     r2, [r8, #588]
     ldr     r3, =program_user
     cmp     r2, r3
-    ldrne   r1, =0x0e7ecff9
-    ldreq   r1, =0x55dc299c
+    ldrne   r1, =0x96675ed5
+    ldreq   r1, =0x69d6a502
     cmp     r0, r1
     bne     fail
     cmp     r2, r3
@@ -1446,6 +1486,177 @@ program_done:
     movs    pc, lr
 1:  cmp     r1, #5
     bne     fail
+
+    @ Do this three times more, but start with a branch to that word.
+    ldr     r0, =0xeaffffff          @ b to the next word
+    ldr     r2, =0xea000001          @ b to the next page
+    ldr     r1, =PAGE_END-8
+    sub     r3, r1, #4
+    bl      patch
+    mov     r1, #0
+    mov     r8, #3
+2:  adr     r9, 1f
+    sub     lr, r6, #8
+    movs    pc, lr
+1:  subs    r8, r8, #1
+    bne     2b
+    cmp     r1, #15
+    bne     fail
+
+    @ Now branch to the next page itself three times. Then map the other
+    @ page there, and then forbid to run code on it.
+    mov     r1, #0
+    mov     r8, #3
+2:  adr     r9, 1f
+    sub     lr, r6, #12
+    movs    pc, lr
+1:  subs    r8, r8, #1
+    bne     2b
+    cmp     r1, #12
+    bne     fail
+    remap   low_pt+0x21*4, r6, PAGE_END+SMALL, c7
+    mov     r1, #0
+    adr     r9, 1f
+    sub     lr, r6, #12
+    movs    pc, lr
+1:  cmp     r1, #2
+    bne     fail
+    remap   low_pt+0x21*4, r6, PAGE_END+SMALL+1, c7 @ XN
+    adr     r9, 1f
+    sub     lr, r6, #12
+    movs    pc, lr
+1:  mov     r1, r0                   @ IFAR, still in User mode
+    adr     r9, 1f
+    svc     #0
+1:  cmp     r1, r6
+    bne     fail
+
+    @ Allow it for PL1 only, and run the function there that returns 2. That
+    @ must not help User mode to get there.
+    remap   low_pt+0x21*4, r6, PAGE_END+SMALL-0x20, c7
+    add     r2, r6, #64
+    blx     r2
+    cmp     r1, #2
+    bne     fail
+    adr     r9, 1f
+    sub     lr, r6, #12
+    movs    pc, lr
+1:  mov     r1, r0
+    adr     r9, 1f
+    svc     #0
+1:  mrc     p15, 0, r0, c5, c0, 1    @ IFSR
+    cmp     r1, r6
+    cmpeq   r0, #0xf                 @ no permission
+    bne     fail
+
+    @ Take the permission to write to the first page away from User mode, as
+    @ fork() does. Its code runs as before, and so does what PL1 stores there.
+    remap   low_pt+0x21*4, r6, PAGE_END+SMALL, c7
+    sub     r6, r6, #0x1000
+    remap   low_pt+0x20*4, r6, PAGE_END-0x1000+SMALL-0x10, c7
+    add     r6, r6, #0x1000
+    mov     r1, #0
+    mov     r8, #3
+2:  adr     r9, 1f
+    sub     lr, r6, #8
+    movs    pc, lr
+1:  subs    r8, r8, #1
+    bne     2b
+    cmp     r1, #9
+    bne     fail
+    ldr     r0, =0xe2811020          @ add r1, r1, #32
+    ldr     r1, =PAGE_END-4
+    mov     r2, r0
+    mov     r3, r1
+    bl      patch
+    mov     r1, #0
+    adr     r9, 1f
+    sub     lr, r6, #8
+    movs    pc, lr
+1:  cmp     r1, #34
+    bne     fail
+
+    @ Run a word twice in ARM state, where it adds r0 and r1, and then in
+    @ Thumb state, where its first half returns.
+    ldr     r1, =PAGE_END+128
+    ldr     r0, =0xe0814770          @ add r4, r1, r0, ror r7; or bx lr
+    add     r3, r1, #4
+    ldr     r2, =0xe12fff1e          @ bx lr
+    bl      patch
+    ldr     r3, =PAGE_END+128
+    mov     r1, #1
+    adr     r9, 1f
+    ldr     lr, =user_both
+    movs    pc, lr
+1:  cmp     r5, #2
+    cmpeq   r4, #0
+    bne     fail
+
+    @ Load two registers in User mode, the second one from a page that is not
+    @ mapped. QEMU has loaded the first one then, also in translated code.
+    ldr     r1, =PAGE_END+0xff8
+    mov     r2, #21
+    mov     r3, #22
+    strd    r2, r3, [r1]
+    mov     r0, #0
+    vmov    d18, r0, r0
+    vmov    d19, r0, r0
+    ldr     r2, =0x21ff8
+    adr     r9, 1f
+    ldr     lr, =user_pair
+    movs    pc, lr
+1:  mov     r1, r0                   @ DFAR, still in User mode
+    adr     r9, 1f
+    svc     #0
+1:  cmp     r1, #0x22000
+    ldreq   r0, =user_pair+12
+    cmpeq   r12, r0
+    bne     fail
+    holds   d18, 22, 21
+    holds   d19, 0, 0
+
+    @ Only two of these three loads change the address, by 24 and by 8.
+    mov     r2, #0x21000
+    adr     r9, 1f
+    ldr     lr, =user_writeback
+    movs    pc, lr
+1:  sub     r2, r2, #0x21000
+    cmp     r2, #32
+    bne     fail
+
+    @ Turn Neon off, and use it in User mode. Then turn it on for PL1 only.
+    @ Nothing may change either time.
+    ldr     r0, =neon_vectors
+    mcr     p15, 0, r0, c12, c0, 0   @ VBAR
+    isb
+    mvn     r0, #0
+    vmov    d0, r0, r0
+    mov     r5, #0x60000000          @ Z and C
+    vmsr    fpscr, r5
+    mov     r0, #0
+    vmsr    fpexc, r0
+    no_neon
+    mov     r0, #0x40000000
+    vmsr    fpexc, r0
+    unchanged
+    mrc     p15, 0, r0, c1, c0, 2    @ CPACR
+    bic     r0, r0, #0xa00000
+    mcr     p15, 0, r0, c1, c0, 2
+    isb
+    no_neon
+    unchanged
+    mrc     p15, 0, r0, c1, c0, 2
+    orr     r0, r0, #0xf00000
+    mcr     p15, 0, r0, c1, c0, 2
+    isb
+    mov     r0, #0
+    vmsr    fpscr, r0
+    ldr     r0, =vectors
+    mcr     p15, 0, r0, c12, c0, 0
+    isb
+    b       1f
+    .ltorg
+1:
 
     @ Tell the flash memory in User mode to return its ID instead of its
     @ contents. That changes the memory map, and already the next load has
@@ -1773,14 +1984,8 @@ hints_done:
     tst     r0, #0x80
     bne     fail
 
-    @ Turn Neon on. Multiply 32-bit elements, first with an operand in the
-    @ lower half of the result, and add to and subtract from the products.
-    mrc     p15, 0, r0, c1, c0, 2    @ CPACR
-    orr     r0, r0, #0xf00000
-    mcr     p15, 0, r0, c1, c0, 2
-    isb
-    mov     r0, #0x40000000
-    vmsr    fpexc, r0
+    @ Multiply 32-bit elements, first with an operand in the lower half of the
+    @ result, and add to and subtract from the products.
     ldr     r9, =fail                @ for an abort that is not expected
     mvn     r0, #0
     mov     r1, #3
@@ -2362,6 +2567,33 @@ user_call:
     blx     r7
     svc     #0
 
+user_both:
+    mov     r0, #0
+    mov     r5, #0
+    blx     r3
+    add     r5, r5, r4
+    blx     r3
+    add     r5, r5, r4
+    mov     r4, #0
+    orr     r3, r3, #1
+    blx     r3
+    svc     #0
+user_pair:
+    mov     r1, #0
+    vld1.64 {d18-d19}, [r2]
+    svc     #0
+user_writeback:
+    mov     r0, #24
+    vld1.64 {d18}, [r2]
+    vld1.64 {d18}, [r2], r0
+    vld1.64 {d18}, [r2]!
+    svc     #0
+user_neon:
+    mov     r1, #1
+    vmov.i32 d0, #1
+    mov     r1, #2
+    svc     #0
+
 user_flash:
     ldr     r2, [r6]
     mov     r3, #0x90                @ return the ID
@@ -2685,6 +2917,21 @@ kinds:
     kind    0x00077007, 0xe6800fb0, 2 @ SEL
     kind    0x00007000, 0xe19c0f9f, 3 @ LDREX through r12
     kind    0x00003003, 0xe18c0f94, 3 @ STREX there
+    kind    0x0061f0d0, 0xf408070f, 2 @ VLD1, VST1 of one register, some not
+    kind    0x0060f0d0, 0xf40c070f, 2 @ aligned as they have to be
+    kind    0x0021f0d0, 0xf4080a0f, 2 @ the same with two registers
+    kind    0x0020e0d0, 0xf44c0a0f, 2
+    kind    0x002060d0, 0xf4481a0f
+    kind    0x0060e0c0, 0xf4080a2f
+    kind    0x0060e0c0, 0xf40c0a2f, 2
+    kind    0x0147ef0e, 0xf2800051   @ VMOV, VORR with a constant that is not 0,
+    kind    0x0147ef0d, 0xf2800052   @ as a shifted 0 is unpredictable
+    kind    0x0147ff0d, 0xf2800012
+    kind    0x0147e70e, 0xf2800071   @ VMVN, VBIC with such a constant
+    kind    0x0147f70d, 0xf2800032
+    kind    0x0147e00f, 0xf2800e70   @ VMOV of 64 bits
+    kind    0x017ee0ae, 0xf2000150, 4 @ VAND, VBIC, VORR, VORN, VEOR, VBSL, VBIT
+    kind    0x017ff0af, 0xf2000110, 2 @ and VBIF
     kind    0x00107ffc, 0xe5aa0000, 5 @ LDR, STR that fault, and leave r10
 kinds_end:
 
@@ -3013,6 +3260,17 @@ undef_ok:
     .ltorg
 
     .balign 32
+neon_vectors:
+    b       fail
+    b       undef_ok
+    b       svc
+    b       fail
+    b       fail
+    b       fail
+    b       fail
+    b       fail
+
+    .balign 32
 vectors:
     b       fail
     b       fail
@@ -3254,3 +3512,5 @@ scratch:  .space 4
 counter:  .space 4
 stamp:    .space 4
 frame:    .space 32
+    .balign 8
+neon:     .space 256
