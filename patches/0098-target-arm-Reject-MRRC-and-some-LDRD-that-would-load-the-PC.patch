@@ -1,0 +1,56 @@
+target/arm: reject MRRC and some LDRD that would load the PC
+
+These are two bugs in upstream QEMU 10.0.16. Its development version
+still had the same code in December 2026. Any program in the guest could
+end the whole VM with a single instruction, without any privileges:
+
+- 0xe087e0df, LDRD r14, r15, [r7], pc. LDRD loads two registers, so the
+  second one is the PC if the first one is r14. If the offset is added
+  after the load, and it is the PC as well, QEMU needs the PC then.
+
+- 0xec51ff1e, MRRC p15, 1, pc, r1, c14, which reads the virtual counter.
+  Since that counts as I/O, QEMU ends the block after it, and needs the
+  PC for that.
+
+In both cases, QEMU had just translated the write of a new value to the
+PC. The old one can no longer be computed then, and an assertion in
+gen_pc_plus_diff() ended QEMU.
+
+The architecture calls each LDRD and MRRC that loads the PC
+unpredictable. Make these undefined, which is one of the effects that it
+allows: any MRRC of that kind, and LDRD with a register offset. QEMU
+already does so for LDREXD.
+
+No other instruction reads the PC after writing it, or ends the block in
+a way that needs the PC after writing it.
+---
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -4106,6 +4106,14 @@ static bool trans_MRRC(DisasContext *s, arg_MRRC *a)
+     if (!valid_cp(s, a->cp)) {
+         return false;
+     }
++    /*
++     * We UNDEF for these UNPREDICTABLE cases. Once the PC is written,
++     * do_coproc_insn() cannot end the block at the next insn any more.
++     */
++    if (a->rt == 15 || a->rt2 == 15) {
++        unallocated_encoding(s);
++        return true;
++    }
+     do_coproc_insn(s, a->cp, true, a->opc1, 0, a->crm, 0,
+                    true, a->rt, a->rt2);
+     return true;
+@@ -5563,7 +5571,11 @@ static bool trans_LDRD_rr(DisasContext *s, arg_ldst_rr *a)
+     if (!ENABLE_ARCH_5TE) {
+         return false;
+     }
+-    if (a->rt & 1) {
++    /*
++     * We UNDEF for these UNPREDICTABLE cases. With r14, the second register is
++     * the PC. Once that is written, op_addr_rr_post() cannot read it any more.
++     */
++    if ((a->rt & 1) || a->rt == 14) {
+         unallocated_encoding(s);
+         return true;
+     }
