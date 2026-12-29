@@ -1,0 +1,119 @@
+target/arm: let an ARMv7 CPU do without SDIV, UDIV and VFPv4
+
+A CM8148 has a Cortex-A9. That has neither SDIV and UDIV nor the fused
+multiply-add instructions of VFPv4. virt does not support a Cortex-A9, so
+ogvm gives the guest a Cortex-A15, which has all of them. A program that
+was built for such a CPU works in the VM, and dies on the device.
+
+So add the properties idiv and vfpv4 to the Cortex-A7 and the Cortex-A15.
+With idiv=off and vfpv4=off, these instructions are undefined, and the ID
+registers say that the CPU does not have them. Linux then tells programs
+the same.
+
+The state of a VM only loads if both are the same as when it was saved. For
+idiv, that is so because the ID registers have to match. MVFR1 is not one
+of those that QEMU compares, so do that for vfpv4. And refuse idiv=off
+together with the virtualization extensions, which require SDIV and UDIV.
+
+In every other way, the CPU remains what it was. It keeps its timer and its
+MIDR, and with that all that QEMU only does for a Cortex-A15, for example
+the flat TLB of 0078.
+---
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -1620,6 +1620,12 @@ static const Property arm_cpu_has_vfp_d32_property =
+ static const Property arm_cpu_has_neon_property =
+             DEFINE_PROP_BOOL("neon", ARMCPU, has_neon, true);
+ 
++static const Property arm_cpu_has_idiv_property =
++            DEFINE_PROP_BOOL("idiv", ARMCPU, has_idiv, true);
++
++static const Property arm_cpu_has_vfpv4_property =
++            DEFINE_PROP_BOOL("vfpv4", ARMCPU, has_vfpv4, true);
++
+ static const Property arm_cpu_has_dsp_property =
+             DEFINE_PROP_BOOL("dsp", ARMCPU, has_dsp, true);
+ 
+@@ -1868,6 +1874,19 @@ void arm_cpu_post_init(Object *obj)
+         }
+     }
+ 
++    /*
++     * The Cortex-A9 has neither of these. A guest that stands for a machine
++     * with such a CPU can turn them off, so that no program can rely on them.
++     */
++    cpu->has_idiv = true;
++    cpu->has_vfpv4 = true;
++    if (arm_feature(&cpu->env, ARM_FEATURE_V7VE) &&
++        !arm_feature(&cpu->env, ARM_FEATURE_V8) &&
++        (tcg_enabled() || qtest_enabled())) {
++        qdev_property_add_static(DEVICE(obj), &arm_cpu_has_idiv_property);
++        qdev_property_add_static(DEVICE(obj), &arm_cpu_has_vfpv4_property);
++    }
++
+     if (arm_feature(&cpu->env, ARM_FEATURE_M) &&
+         arm_feature(&cpu->env, ARM_FEATURE_THUMB_DSP)) {
+         qdev_property_add_static(DEVICE(obj), &arm_cpu_has_dsp_property);
+@@ -2276,6 +2295,15 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
+         }
+     }
+ 
++    if (!cpu->has_idiv) {
++        cpu->isar.id_isar0 = FIELD_DP32(cpu->isar.id_isar0, ID_ISAR0,
++                                        DIVIDE, 0);
++    }
++
++    if (!cpu->has_vfpv4) {
++        cpu->isar.mvfr1 = FIELD_DP32(cpu->isar.mvfr1, MVFR1, SIMDFMAC, 0);
++    }
++
+     if (!cpu->has_neon && !cpu->has_vfp) {
+         uint64_t t;
+         uint32_t u;
+@@ -2404,6 +2432,12 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
+         unset_feature(env, ARM_FEATURE_EL2);
+     }
+ 
++    if (!cpu->has_idiv && arm_feature(env, ARM_FEATURE_EL2)) {
++        error_setg(errp, "idiv=off is not possible with the virtualization "
++                   "extensions, which require SDIV and UDIV");
++        return;
++    }
++
+     if (!cpu->has_pmu) {
+         unset_feature(env, ARM_FEATURE_PMU);
+     }
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1008,6 +1008,10 @@ struct ArchCPU {
+     bool has_vfp_d32;
+     /* CPU has Neon */
+     bool has_neon;
++    /* CPU has SDIV and UDIV */
++    bool has_idiv;
++    /* CPU has the fused multiply-add instructions of VFPv4 and Neon */
++    bool has_vfpv4;
+     /* CPU has M-profile DSP extension */
+     bool has_dsp;
+ 
+--- a/target/arm/machine.c
++++ b/target/arm/machine.c
+@@ -992,6 +992,18 @@ static int cpu_post_load(void *opaque, int version_id)
+         }
+     }
+ 
++    /*
++     * The option idiv changes a register in the list above, so a state that
++     * was saved with another value has been refused already. vfpv4 only changes
++     * MVFR1, which is not in the list.
++     */
++    if (tcg_enabled() && arm_feature(env, ARM_FEATURE_V7VE) &&
++        !arm_feature(env, ARM_FEATURE_V8) &&
++        FIELD_EX32(env->vfp.xregs[ARM_VFP_MVFR1], MVFR1, SIMDFMAC) !=
++        FIELD_EX32(cpu->isar.mvfr1, MVFR1, SIMDFMAC)) {
++        return -1;
++    }
++
+     /*
+      * Misaligned thumb pc is architecturally impossible. Fail the
+      * incoming migration. For TCG it would trigger the assert in

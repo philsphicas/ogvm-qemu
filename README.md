@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-one patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-two patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the builds it
 pins, checks them against the SHA256 sums pinned in ogvm and installs them
 at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
@@ -14,6 +14,12 @@ the CM8148, and still QEMU 9.2.4 for the OM22xx.
 |-----------|---------|-----------|
 | CM8148 | `virt-8.2`, `cortex-a15` | ARMv7 system emulation under TCG, with a kernel built for `virt` |
 | OM22xx | `pc-q35-8.2` | x86_64 under KVM, which ogvm requires |
+
+The CPU of a CM8148 is a Cortex-A9. It has neither `SDIV` and `UDIV` nor the
+fused multiply-add instructions of VFPv4, but a Cortex-A15 has all of them. With
+`-cpu cortex-a15,idiv=off,vfpv4=off` they are missing in the VM, too, so a
+program that needs them fails there as it does on the device. QEMU only loads
+the state of such a VM if both options are the same as when it was saved.
 
 This build **does not provide `armada388`**. Its board model, interrupt
 controller, timers, Ethernet and PCIe devices, SPI/TPM transport, SD card
@@ -109,6 +115,7 @@ name. Keep the previous build for instances that require that board.
 | 0101 | Remember which words of a page were translated, so that a store next to them needs neither a lock nor a search. |
 | 0102 | Interpret new ARM code of User mode on pages that the guest may both write and execute, and translate it only when it has run 100 times. |
 | 0103 | Fix an upstream bug: the Neon instructions `VFMA` and `VFMS` also worked on CPUs without VFPv4, for example on a Cortex-A9. |
+| 0104 | Add the options `idiv` and `vfpv4` to the Cortex-A7 and the Cortex-A15, so that both extensions can be turned off. |
 
 ### ARM translation tradeoffs
 
@@ -361,7 +368,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-b4cb4d59ca60`. The archive's full SHA256 is in
+`10.0.16-ff6742ad7b75`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -479,6 +486,10 @@ packages:
   starts in Hyp mode and has a single stage. It checks that overwritten code is
   noticed there, although the same address leads to another page in supervisor
   mode, and that the write of an MMU register traps to Hyp mode if it should;
+- it boots [another ARM guest](tests/arm-cpu.s) on a Cortex-A15 with
+  `idiv=off` and `vfpv4=off`. `SDIV`, `UDIV` and all fused multiply-add
+  instructions have to be undefined in ARM and Thumb state, and their
+  neighbors still have to work;
 - it boots a [Cortex-M3 guest](tests/arm-m.s) on `mps2-an385`. It traps
   divisions by zero, and checks the registers that the exception saves.
 
