@@ -1,0 +1,226 @@
+system/cpus: finish retried requests before the vCPUs run again
+
+With werror=enospc, the default, QEMU stops the VM when a write to a disk
+fails because the host's disk is full, and with werror=stop or rerror=stop
+on any error. cont lets the devices retry the failed requests: their VM
+change state handlers schedule bottom halves that submit them again. But
+QEMU resumes the vCPUs right away, while these requests are still in
+flight.
+
+Under KVM, the TSC keeps counting while the VM is stopped. A guest whose
+clock is based on it sees the whole stop pass at once when it runs again.
+If the stop took longer than the guest's timeout for disk requests, 30
+seconds by default in Linux, the guest's timeout handling can run before
+the retried requests complete, and it fails them. A Linux guest on a q35
+machine with an AHCI disk and the TSC as its clock source lost data like
+this after each of four stops of 45 seconds, two with QEMU 9.2 and two
+with 10.0: its writes timed out (DID_TIME_OUT), ext4 could not convert
+the unwritten extents of the file that the guest was writing ("potential
+data loss"), and the file read back with another checksum once the guest
+had dropped its page cache.
+
+Finish these requests first: run the bottom halves, then drain all block
+devices, and only then resume the vCPUs. The order matters, because a
+request submitted inside a drained section waits until the section ends.
+When the vCPUs run, the requests are complete and their completion
+interrupts are pending, so the guest can handle them before its timeout
+handling runs.
+
+If a retried request fails again with an error that stops the VM, such as
+ENOSPC with werror=enospc while the host's disk is still full, the device
+requests another stop. Carry it out before the vCPUs run at all, since
+even a moment of running would let the guest time the request out. The VM
+then stops again with the same events as before, RESUME, BLOCK_IO_ERROR
+and STOP, but before cont returns.
+
+This happens in vm_prepare_start(), and only when the VM starts from the
+io-error state. So it covers cont as well as the continue commands of the
+gdbstub: vm_prepare_start() returns 1 if the VM had to stop again, and
+both leave the vCPUs stopped then. Any other start of the VM is
+unchanged, and so is a start under record/replay, where the block
+requests are part of the replay and a drain does not wait for them.
+
+So cont returns only once the retried requests are done. The monitor and
+the main loop wait for them meanwhile, as they wait for the requests in
+flight when the VM stops. Like a stop, cont hangs if a retried request
+can only go on through the monitor, such as a request held at a blkdebug
+breakpoint. The VM's clocks run again during the wait, so the guest sees
+its time pass, as it would with a slow disk.
+
+Some requests can still be in flight when the vCPUs run, as all of them
+were without this patch: those of a device with an iothread, which
+retries them in its own thread, possibly too late for the drain, and the
+rest of a request that a device submits in parts, such as a DMA transfer
+that cannot be mapped at once, or the flush that an emulated SCSI disk
+sends after a write with FUA. And the guest still sees the time of the
+stop pass at once. Only its disk requests are complete by then.
+
+With this patch, the same guest kept its data after a stop of 45
+seconds: no request timed out, and ext4 reported nothing. An earlier
+version of this patch waited in vm_start() instead, which makes no
+difference for cont. With it, the guest kept its data after ten stops:
+six of 45 to 50 seconds, one of 130 seconds, two of 45 and 50 seconds
+while other work kept its host CPUs busy, and one of 70 seconds with a
+cont in between while the host's disk was still full. That cont stopped
+the VM again before it returned, and the next one, once there was space,
+completed the writes. No request timed out, and ext4 reported nothing.
+Linux reported an RCU stall after three of these ten stops, as it did
+after a plain stop of 50 seconds, for which this patch does nothing. An
+Arm guest under TCG with a virtio-blk disk, whose clock stands still
+while the VM is stopped, kept its data after a stop of 125 seconds, and
+after one of 130 seconds with the earlier version. It had kept it
+without this patch, too, after a stop of 65 seconds.
+
+The new ahci-test case /ahci/io/ncq/retry-done-by-cont lets a queued
+write fail twice, then succeed, each attempt taking 200 ms. It checks
+that the first cont stops the VM again before it returns, with RESUME,
+BLOCK_IO_ERROR and STOP in this order, and that the second one returns
+only once the write is done.
+---
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -733,16 +733,42 @@ int vm_stop(RunState state)
+     return do_vm_stop(state, true);
+ }
+ 
++/*
++ * After a stop on an I/O error, the VM change state handlers of the devices
++ * have just scheduled bottom halves that retry the failed requests. Finish
++ * these requests before the vCPUs run again. Under KVM, the TSC keeps counting
++ * while the VM is stopped, so a guest whose clock is based on it may find that
++ * its own timeouts for the requests have passed, and give up on them first.
++ *
++ * Returns false if the VM had to stop again, for example because a request
++ * failed again. The vCPUs must not run at all then.
++ */
++static bool vm_finish_retried_requests(void)
++{
++    RunState requested;
++
++    /* A request submitted in a drained section would wait for its end. */
++    aio_poll(qemu_get_aio_context(), false);
++    bdrv_drain_all();
++
++    if (qemu_vmstop_requested(&requested)) {
++        vm_stop(requested);
++        return false;
++    }
++    return true;
++}
++
+ /**
+  * Prepare for (re)starting the VM.
+  * Returns 0 if the vCPUs should be restarted, -1 on an error condition,
+- * and 1 otherwise.
++ * and 1 otherwise, which includes a VM that had to stop again.
+  */
+ int vm_prepare_start(bool step_pending)
+ {
+     int ret = vm_was_suspended ? 1 : 0;
+     RunState state = vm_was_suspended ? RUN_STATE_SUSPENDED : RUN_STATE_RUNNING;
+     RunState requested;
++    bool io_error = runstate_check(RUN_STATE_IO_ERROR);
+ 
+     qemu_vmstop_requested(&requested);
+     if (runstate_is_running() && requested == RUN_STATE__MAX) {
+@@ -775,6 +801,15 @@ int vm_prepare_start(bool step_pending)
+     runstate_set(state);
+     vm_state_notify(1, state);
+     vm_was_suspended = false;
++
++    /*
++     * Under record/replay, the block requests are part of the replay, and a
++     * drain does not wait for them.
++     */
++    if (io_error && !replay_events_enabled() &&
++        !vm_finish_retried_requests()) {
++        return 1;
++    }
+     return ret;
+ }
+ 
+--- a/tests/qtest/ahci-test.c
++++ b/tests/qtest/ahci-test.c
+@@ -1263,6 +1263,73 @@ static void test_halted_ncq(void)
+     ahci_halted_io_test(READ_FPDMA_QUEUED, WRITE_FPDMA_QUEUED);
+ }
+ 
++/*
++ * cont has to finish the retried write before the guest runs again, because
++ * the guest's own timeout for it may have passed while the VM was stopped.
++ * The write fails twice, then succeeds. Each attempt takes 200 ms, so that a
++ * cont that does not wait for it returns first. The errors are for writes
++ * only, so that the flush when the VM stops does not use them up.
++ */
++static void test_halted_ncq_done_by_cont(void)
++{
++    static const char *const stop_again[] = {
++        "RESUME", "BLOCK_IO_ERROR", "STOP"
++    };
++    AHCIQState *ahci;
++    AHCICommand *cmd;
++    QTestState *qts;
++    uint64_t ptr;
++    uint8_t port;
++    QDict *rsp;
++    size_t i;
++
++    ahci = ahci_boot_and_enable("-drive if=none,id=drive0,werror=stop,"
++                                "driver=raw,file.driver=blkdebug,"
++                                "file.inject-error.0.event=write_aio,"
++                                "file.inject-error.0.iotype=write,"
++                                "file.inject-error.0.once=on,"
++                                "file.inject-error.0.delay-ns=200000000,"
++                                "file.inject-error.1.event=write_aio,"
++                                "file.inject-error.1.iotype=write,"
++                                "file.inject-error.1.once=on,"
++                                "file.inject-error.1.delay-ns=200000000,"
++                                "file.image.driver=null-co,"
++                                "file.image.latency-ns=200000000 "
++                                "-M q35 "
++                                "-device ide-hd,drive=drive0 ");
++    qts = ahci->parent->qts;
++    port = ahci_port_select(ahci);
++    ahci_port_clear(ahci, port);
++    ptr = ahci_alloc(ahci, 4096);
++    g_assert(ptr);
++
++    cmd = ahci_guest_io_halt(ahci, port, WRITE_FPDMA_QUEUED, ptr, 4096, 0);
++
++    /*
++     * Failed again: the VM stops again before cont returns, with the events
++     * of a stop on an error in their usual order.
++     */
++    rsp = qtest_qmp(qts, "{'execute':'cont'}");
++    g_assert(qdict_haskey(rsp, "return"));
++    qobject_unref(rsp);
++    for (i = 0; i < ARRAY_SIZE(stop_again); i++) {
++        rsp = qtest_qmp_event_ref(qts, stop_again[i]);
++        g_assert(rsp);
++        qobject_unref(rsp);
++    }
++
++    /* Done: the write is complete when cont returns. */
++    rsp = qtest_qmp(qts, "{'execute':'cont'}");
++    g_assert(qdict_haskey(rsp, "return"));
++    qobject_unref(rsp);
++    g_assert_cmphex(ahci_px_rreg(ahci, port, AHCI_PX_SACT) &
++                    (1U << ahci_command_slot(cmd)), ==, 0);
++    ahci_command_verify(ahci, cmd);
++    ahci_command_free(cmd);
++    ahci_free(ahci, ptr);
++    ahci_shutdown(ahci);
++}
++
+ /**
+  * IO Error Migration Test
+  *
+@@ -2261,6 +2328,8 @@ int main(int argc, char **argv)
+     qtest_add_func("/ahci/io/ncq/simple", test_ncq_simple);
+     qtest_add_func("/ahci/migrate/ncq/simple", test_migrate_ncq);
+     qtest_add_func("/ahci/io/ncq/retry", test_halted_ncq);
++    qtest_add_func("/ahci/io/ncq/retry-done-by-cont",
++                   test_halted_ncq_done_by_cont);
+     qtest_add_func("/ahci/migrate/ncq/halted", test_migrate_halted_ncq);
+ 
+     qtest_add_func("/ahci/cdrom/dma/single", test_cdrom_dma);

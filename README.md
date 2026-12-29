@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-five patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-six patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the builds it
 pins, checks them against the SHA256 sums pinned in ogvm and installs them
 at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
@@ -116,6 +116,7 @@ name. Keep the previous build for instances that require that board.
 | 0102 | Interpret new ARM code of User mode on pages that the guest may both write and execute, and translate it only when it has run 100 times. |
 | 0103 | Fix an upstream bug: the Neon instructions `VFMA` and `VFMS` also worked on CPUs without VFPv4, for example on a Cortex-A9. |
 | 0104 | Add the options `idiv` and `vfpv4` to the Cortex-A7 and the Cortex-A15, so that both extensions can be turned off. |
+| 0105 | After a write to a disk failed and stopped the VM, for example because the host's disk was full, let `cont` finish the repeated requests before the vCPUs run again. A guest under KVM could otherwise give up on them, and lose data. |
 | 0106 | Let the interpreter of 0102 go on after a branch if it has run the code there before, instead of returning to the main loop. |
 | 0107 | Interpret new code also after a `fork()`, when neither process may write to its page for a while. |
 | 0108 | Let the interpreter run the Neon instructions that `qemu-user` generates most often for SSE code. |
@@ -374,7 +375,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-435385d8c386`. The archive's full SHA256 is in
+`10.0.16-f9d0763f115a`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -530,7 +531,7 @@ no helper or QEMU package at all.
 | `qemu.meta` | Upstream QEMU version and tarball SHA256. |
 | `patches/` | The patch series. |
 | `toolchain/Dockerfile` | The pinned toolchain: Ubuntu 22.04 by digest, packages from one dated `snapshot.ubuntu.com` snapshot. |
-| `scripts/build.sh` | Patches, configures, builds, runs the XR17V35x, `fw_cfg-test` and ARM `boot-serial-test` qtests and packages the archive, all without network access. |
+| `scripts/build.sh` | Patches, configures, builds, runs the XR17V35x, `fw_cfg-test`, `ahci-test` and ARM `boot-serial-test` qtests and packages the archive, all without network access. |
 | `scripts/container-build.sh` | Fetches and verifies the upstream tarball, then runs `build.sh` in the toolchain container. |
 | `scripts/build-id.sh` | Prints the build id. |
 | `scripts/check-portable.sh` | The clean-distribution check described above. |
