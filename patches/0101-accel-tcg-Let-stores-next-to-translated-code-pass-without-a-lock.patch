@@ -1,0 +1,319 @@
+accel/tcg: let stores next to translated code pass without a lock
+
+When a guest stores to a page with translated code, QEMU locks the page,
+and goes through all blocks that were made from it to find those that the
+store changes. A program that generates code stores to such pages all the
+time, but nearly always to words that nothing was translated from yet: it
+puts the next piece of code behind the last one.
+
+So remember which words of a page were translated, with one bit for each.
+If none of the words of a store has its bit set, there is nothing to
+discard, and no need for the lock.
+
+The order of 0097 makes that safe. The translator locks a page before it
+reads code from it, and sets the bits before it unlocks the page. A store
+changes the memory first. After a full barrier, it looks at the lock, and
+then at the bits. If the page is locked, it takes the old way. If not,
+either the bits are set already, or the translator will lock the page
+later, and read the new bytes. Bits are cleared with the page locked, when
+blocks of the page are discarded. If a single block is discarded, some
+bits remain that are not needed. The next store there takes the old way,
+which clears them. So does every store to a page that has no block left,
+as after tb_flush(), because only the old way ends its protection.
+
+Translated code knows nothing of the bits, so these stores still call the
+slow path. But that had to walk the page tables of the guest each time,
+as the flat TLB of 0078 had no entry for stores to such a page. Now it has
+one that translated code takes for invalid, and that tells the slow path
+where the page is. It goes away with the mapping, like any other entry.
+
+The bits for the display and for migration are set as before. Only guests
+with the flat TLB use all this. They need 256 bytes for each page that has
+ever had translated code, because these bits are only freed with QEMU.
+---
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -389,12 +389,31 @@ static inline uint32_t flat_flushed(uint32_t page)
+     return 0xc0000000u - (page << 12);
+ }
+ 
++/*
++ * An entry for stores to a page at offset @ofs that need the slow path, because
++ * the page may have code or is not dirty. Translated code takes it for one that
++ * is not valid. Two offsets are left out, as they look like the ones above.
++ */
++static inline uint32_t flat_slow_store(uint32_t page, uint32_t ofs)
++{
++    return ofs & 0x3ffff000 ? 0x80000000u + (ofs & 0x7ffff000) - (page << 12)
++                            : flat_flushed(page);
++}
++
++static inline bool flat_is_slow_store(uint32_t sum)
++{
++    return (sum >> 31) && (sum & 0x3ffff000);
++}
++
+ static void flat_drop_store_locked(A32FlatLevel *flat, FlatLog *log,
+                                    uint32_t page)
+ {
+     uint32_t ofs = flat->store[page] + (page << 12);
+ 
+     if (ofs >> 31) {
++        if (flat_is_slow_store(ofs)) {
++            qatomic_set(&flat->store[page], flat_flushed(page));
++        }
+         return;
+     }
+     if (log->stored_by[ofs >> 12] == page + 1) {
+@@ -458,6 +477,8 @@ static void flat_reset_dirty_locked(CPUState *cpu, uintptr_t start,
+                 scan = true;
+             } else if (by) {
+                 flat_drop_store_locked(flat, log, by - 1);
++                qatomic_set(&flat->store[by - 1],
++                            flat_slow_store(by - 1, i << 12));
+             }
+         }
+         if (!scan) {
+@@ -2450,6 +2471,17 @@ static void *flat_lookup(CPUState *cpu, int mmu_idx, vaddr addr, MemOp memop,
+         *flags = 0;
+         return flat_ram.host + sum;
+     }
++    if (type == MMU_DATA_STORE && flat_is_slow_store(sum) &&
++        QTAILQ_EMPTY(&cpu->watchpoints)) {
++        ram_addr_t ram_addr = flat_ram.addr + (sum & 0x7fffffff);
++
++        /* If the page has code elsewhere, mmu_stored_slow() looks again. */
++        if (!cpu_physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE) &&
++            !tb_page_code_at(ram_addr, memop_size(memop))) {
++            *flags = TLB_NOTDIRTY;
++            return flat_ram.host + (sum & 0x7fffffff);
++        }
++    }
+ 
+     if (!QTAILQ_EMPTY(&cpu->watchpoints) ||
+         cpu_env(cpu)->cp15.fcseidr_ns ||
+@@ -2468,7 +2500,7 @@ static void *flat_lookup(CPUState *cpu, int mmu_idx, vaddr addr, MemOp memop,
+     store = (full.prot & PAGE_WRITE) &&
+             !cpu_physical_memory_is_clean(flat_ram.addr +
+                                           (ofs & TARGET_PAGE_MASK));
+-    if (type == MMU_DATA_STORE && !store) {
++    if (type == MMU_DATA_STORE && !store && !(full.prot & PAGE_WRITE)) {
+         qemu_spin_unlock(&tlb->c.lock);
+         return NULL;
+     }
+@@ -2481,6 +2513,13 @@ static void *flat_lookup(CPUState *cpu, int mmu_idx, vaddr addr, MemOp memop,
+     }
+     flat_set_locked(cpu, level, page, ofs & TARGET_PAGE_MASK,
+                     full.prot & PAGE_READ, store);
++    if (type == MMU_DATA_STORE && !store) {
++        /* The next store to the page finds this and may be faster. */
++        flat_drop_store_locked(flat, flat_owner(cpu)->flat_log[level], page);
++        qatomic_set(&flat->store[page], flat_slow_store(page, ofs));
++        qemu_spin_unlock(&tlb->c.lock);
++        return NULL;
++    }
+     qemu_spin_unlock(&tlb->c.lock);
+     *flags = type == MMU_DATA_STORE ? TLB_NOTDIRTY : 0;
+     return flat_ram.host + ofs;
+@@ -2534,6 +2573,26 @@ static void mmu_stored_slow(CPUState *cpu, MMULookupPageData *data,
+     if (flat_stores_to(cpu, mmu_idx, data->addr, data->haddr)) {
+         return;
+     }
++#ifdef ARM_TCG_FLAT_TLB
++    if (a32_flat_active) {
++        uintptr_t ofs = (char *)data->haddr - (char *)flat_ram.host;
++        ram_addr_t ram_addr = flat_ram.addr + ofs;
++
++        /* A page with code, but nothing was translated from these words. */
++        if (ofs < flat_ram.size &&
++            !cpu_physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE) &&
++            !tb_page_code_at(ram_addr, data->size)) {
++            if (!cpu_physical_memory_get_dirty_flag(ram_addr,
++                                                    DIRTY_MEMORY_MIGRATION) ||
++                !cpu_physical_memory_get_dirty_flag(ram_addr,
++                                                    DIRTY_MEMORY_VGA)) {
++                cpu_physical_memory_set_dirty_range(ram_addr, data->size,
++                                                    DIRTY_CLIENTS_NOCODE);
++            }
++            return;
++        }
++    }
++#endif
+     if (!tlb_stores_to(cpu, mmu_idx, data->addr, data->haddr)) {
+         /* No return address: the insn must not be restarted any more. */
+         notdirty_write_ram(cpu, data->addr, data->size,
+--- a/accel/tcg/tb-internal.h
++++ b/accel/tcg/tb-internal.h
+@@ -79,6 +79,9 @@ void tb_unlock_pages(TranslationBlock *);
+ #endif
+ 
+ #ifdef CONFIG_SOFTMMU
++#ifdef ARM_TCG_FLAT_TLB
++bool tb_page_code_at(ram_addr_t ram_addr, unsigned size);
++#endif
+ void tb_invalidate_phys_range_fast(ram_addr_t ram_addr,
+                                    unsigned size,
+                                    uintptr_t retaddr);
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -28,6 +28,7 @@
+ #include "tb-internal.h"
+ #include "system/tcg.h"
+ #include "tcg/tcg.h"
++#include "tcg/a32-flat.h"
+ #include "tb-hash.h"
+ #include "tb-context.h"
+ #include "tb-internal.h"
+@@ -195,6 +196,13 @@ struct PageDesc {
+     QemuSpin lock;
+     /* list of TBs intersecting this ram page */
+     uintptr_t first_tb;
++#ifdef ARM_TCG_FLAT_TLB
++    /*
++     * One bit for each word of the page that a TB was made from, and space
++     * for page_code_map_update(). There may be too many bits, never too few.
++     */
++    unsigned long *code_map;
++#endif
+ };
+ 
+ void page_table_config_init(void)
+@@ -723,6 +731,121 @@ static void tb_remove_all(void)
+     }
+ }
+ 
++#ifdef ARM_TCG_FLAT_TLB
++#define CODE_MAP_BITS   (TARGET_PAGE_SIZE / 4)
++
++/* Return the first word of the page that is in @tb, and how many follow. */
++static unsigned tb_words(const TranslationBlock *tb, unsigned n, unsigned *len)
++{
++    unsigned first = tb_page_addr0(tb) & ~TARGET_PAGE_MASK;
++    unsigned end = first + tb->size;
++
++    if (n == 0) {
++        end = MIN(end, TARGET_PAGE_SIZE);
++    } else {
++        /* A TB that was cut short may not reach its second page any more. */
++        first = 0;
++        end = MAX(end, TARGET_PAGE_SIZE) - TARGET_PAGE_SIZE;
++    }
++    *len = DIV_ROUND_UP(end, 4) - first / 4;
++    return first / 4;
++}
++
++/* Note the words that @tb was made from. Only the flat TLB needs that. */
++static void page_code_map_add(PageDesc *p, TranslationBlock *tb, unsigned n)
++{
++    unsigned len, first = tb_words(tb, n, &len);
++
++    if (!a32_flat_active) {
++        return;
++    }
++    if (!p->code_map) {
++        unsigned long *map = g_new0(unsigned long,
++                                    2 * BITS_TO_LONGS(CODE_MAP_BITS));
++
++        qatomic_rcu_set(&p->code_map, map);
++    }
++    /* Releasing the lock makes them visible. */
++    bitmap_set_atomic(p->code_map, first, len);
++}
++
++/* Some TBs of the page are gone. Forget their bits. */
++static void page_code_map_update(PageDesc *p)
++{
++    const unsigned longs = BITS_TO_LONGS(CODE_MAP_BITS);
++    unsigned long *map = p->code_map, *new;
++    TranslationBlock *tb;
++    PageForEachNext n;
++
++    assert_page_locked(p);
++    if (!map) {
++        return;
++    }
++    new = map + longs;
++    memset(new, 0, longs * sizeof(*new));
++    PAGE_FOR_EACH_TB(unused, unused, p, tb, n) {
++        unsigned len, first = tb_words(tb, n, &len);
++
++        bitmap_set(new, first, len);
++    }
++    for (unsigned i = 0; i < longs; i++) {
++        if (map[i] != new[i]) {
++            qatomic_set(&map[i], new[i]);
++        }
++    }
++}
++
++/*
++ * The caller has stored @size bytes at @ram_addr, with a full barrier after
++ * that. Return false if no TB was made from the old bytes, and nobody can be
++ * about to. This takes no lock.
++ *
++ * Whoever translates code has the lock of the page from before it reads the
++ * insns until the bits for them are set. So if the lock is free here, either
++ * it will be taken later, and the new bytes will be read, or the bits are set.
++ *
++ * Before a store, the answer is only a hint, because it can still change.
++ * flat_lookup() asks then, and mmu_stored_slow() once more after the store.
++ */
++bool tb_page_code_at(ram_addr_t ram_addr, unsigned size)
++{
++    PageDesc *p = page_find(ram_addr >> TARGET_PAGE_BITS);
++    unsigned first = (ram_addr & ~TARGET_PAGE_MASK) / 4;
++    unsigned last = MIN(first + (ram_addr % 4 + size - 1) / 4,
++                        CODE_MAP_BITS - 1);
++    const unsigned long *map;
++
++    if (!p) {
++        return false;
++    }
++    if (qemu_spin_locked(&p->lock)) {
++        return true;
++    }
++    if (!qatomic_read(&p->first_tb)) {
++        return true;    /* the old way also ends the protection of the page */
++    }
++    smp_rmb();
++    map = qatomic_rcu_read(&p->code_map);
++    if (!map) {
++        return false;
++    }
++    for (; first <= last; first++) {
++        if (qatomic_read(&map[BIT_WORD(first)]) & BIT_MASK(first)) {
++            return true;
++        }
++    }
++    return false;
++}
++#else
++static void page_code_map_add(PageDesc *p, TranslationBlock *tb, unsigned n)
++{
++}
++
++static void page_code_map_update(PageDesc *p)
++{
++}
++#endif
++
+ /*
+  * Add the tb in the target page. The page is protected already, since before
+  * the insns of the tb were read.
+@@ -734,6 +857,7 @@ static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
+ 
+     tb->page_next[n] = p->first_tb;
+     p->first_tb = (uintptr_t)tb | n;
++    page_code_map_add(p, tb, n);
+ }
+ 
+ static void tb_record(TranslationBlock *tb)
+@@ -1238,6 +1362,8 @@ tb_invalidate_phys_page_range__locked(struct page_collection *pages,
+         }
+     }
+ 
++    page_code_map_update(p);
++
+     /* if no code remaining, no need to continue to use slow writes */
+     if (!p->first_tb) {
+         tlb_unprotect_code(start);

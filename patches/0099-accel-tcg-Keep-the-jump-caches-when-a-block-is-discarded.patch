@@ -1,0 +1,41 @@
+accel/tcg: keep the jump caches when a block is discarded
+
+Each vCPU has a cache that leads from a guest address to a block. When
+QEMU discards a block, it must not be found there any more. With
+CF_PCREL, a block can run at any address, so QEMU clears the whole cache
+of every vCPU.
+
+That hurts if a program in the guest generates code, as qemu-user does.
+It reuses its pages, so QEMU discards thousands of blocks a second, and
+each time, all vCPUs forget all the blocks that they are using.
+
+It is not necessary. A lookup only takes an entry if the cflags of the
+block are those that it asks for, and a discarded block has CF_INVALID
+set. That goes for tb_lookup(), helper_lookup_tb_ptr() and the lookup in
+translated code. The memory of the block is only used again after
+tb_flush(), which clears all caches. So leave the entries where they
+are. The next lookup replaces them.
+
+The table of computed branches and the returns of 0095 hold addresses of
+code instead of blocks. They still drop the block at once.
+---
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -991,10 +991,13 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+     CPUState *cpu;
+ 
+     if (tb_cflags(tb) & CF_PCREL) {
+-        /* A TB may be at any virtual address */
+-        CPU_FOREACH(cpu) {
+-            tcg_flush_jmp_cache(cpu);
+-        }
++        /*
++         * A TB may be at any virtual address, so all entries of all vCPUs
++         * would have to be cleared. But that is not necessary: every lookup
++         * compares tb->cflags, and CF_INVALID has been set. The memory of the
++         * TB is only used again after tb_flush(), which clears all entries.
++         */
++        return;
+     } else {
+         uint32_t h = tb_jmp_cache_hash_func(tb->pc);
+ 

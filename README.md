@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus seventy-six patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus seventy-nine patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the builds it
 pins, checks them against the SHA256 sums pinned in ogvm and installs them
 at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
@@ -104,6 +104,9 @@ name. Keep the previous build for instances that require that board.
 | 0096 | Let an ARM vCPU that waits for another one in a loop with `WFE` or `YIELD` sleep in short steps, once that has taken 100 microseconds. |
 | 0097 | Fix an upstream bug: a write to code could go unnoticed if another vCPU was just translating it, and the old code kept running. |
 | 0098 | Fix two upstream bugs: an `LDRD` that loads the PC and has the PC as its offset, and an `MRRC` that loads the PC from the counter of a timer, ended QEMU. Any program in the guest could end the VM that way, also without privileges. |
+| 0099 | Keep the jump caches of all vCPUs when a block is discarded. A lookup recognizes a discarded block anyway. |
+| 0100 | Leave a discarded block in the lists of the blocks that it jumped to, instead of searching for it there. The longer a guest had been running, the longer these searches took. |
+| 0101 | Remember which words of a page were translated, so that a store next to them needs neither a lock nor a search. |
 
 ### ARM translation tradeoffs
 
@@ -284,6 +287,14 @@ name. Keep the previous build for instances that require that board.
   the log of `-d in_asm` shows that code, too.
   `info jit` still counts only the first two jumps of a block. 0060 also
   changes `qemu-system-x86_64`, whose blocks still have at most two.
+- **Programs that generate code.** Some programs keep writing code and running
+  it, for example `qemu-user`, with which a CM8148 runs x86-64 containers.
+  They store next to code that QEMU has translated, and soon overwrite that,
+  too. QEMU has to notice each of these stores, and discard what it has
+  translated from the old bytes. 0099 to 0101 make this cheaper. 0101 needs
+  256 bytes for each page that has ever had translated code. Such a store
+  still calls a C function, because translated code does not know which words
+  are concerned.
 - **Halted vCPUs.** A vCPU often waits for just a few microseconds, for
   example for another vCPU, but it takes the host about 100 to wake a thread.
   With 0083, the thread of a halted vCPU looks for work for up to 200
@@ -314,15 +325,15 @@ name. Keep the previous build for instances that require that board.
   (the count of used TLB entries), 0051 (the flush for a watchpoint),
   0052 (the order of the TLB descriptors, and additions to a value in the
   CPU state), 0084 (which one of several equal values the optimizer takes)
-  and 0097 (all but the flat TLB), and all of 0074, 0076, 0077 and 0083. It
-  uses them only under TCG, except for one barrier of 0097: that also runs
-  under KVM when a device or a debugger writes to memory whose writes are
+  and 0097 (all but the flat TLB), and all of 0074, 0076, 0077, 0083, 0099 and
+  0100. It uses them only under TCG, except for one barrier of 0097: that also
+  runs under KVM when a device or a debugger writes to memory whose writes are
   logged.
 - **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037,
-  0038, 0067, 0074, 0085, 0097 and 0098 fix. The fixes in 0031 and 0037 are
-  compiled only into `qemu-system-arm`. `qemu-system-x86_64` still has these
-  two faults, but only under TCG, not under KVM. Since 0097, it has the fix in
-  0038 as well.
+  0038, 0067, 0074, 0085, 0097 and 0098 fix. The fix in 0037 is compiled only
+  into `qemu-system-arm`. `qemu-system-x86_64` still has that fault, but only
+  under TCG, not under KVM. It has the fix in 0038 since 0097, and the one in
+  0031 since 0100.
 - **Writes to code.** With 0097, a write to code can still be missed if
   another vCPU translates that code after the store has looked at the TLB, but
   before it writes. These are only a few host instructions, so that hardly
@@ -337,7 +348,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-2eb072c77af6`. The archive's full SHA256 is in
+`10.0.16-76c071c67fdf`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -424,12 +435,13 @@ packages:
   branch that is not taken. Neon code multiplies and interleaves, and it moves
   several registers at once, also across two pages and up to a page that is
   not mapped. An `LDRD` and an `MRRC` that would load the PC have to be
-  undefined. A page is mapped with every combination of its access
-  permissions, and with other attributes, and each time read, written and
-  executed from both privilege levels. The guest also accesses the registers
-  of user mode from FIQ and supervisor mode, makes a system call in an IT
-  block, and moves pairs of words that are not at a multiple of 8. A load
-  faults far into a long block. The guest also stores
+  undefined. The last instruction of a block changes, and so does the half of
+  a Thumb instruction that is on the next page. A page is mapped with every
+  combination of its access permissions, and with other attributes, and each
+  time read, written and executed from both privilege levels. The guest also
+  accesses the registers of user mode from FIQ and supervisor mode, makes a
+  system call in an IT block, and moves pairs of words that are not at a
+  multiple of 8. A load faults far into a long block. The guest also stores
   words at any address around the end of a page, writes to a page with code
   through three addresses, also with `STREX`, and lets the two CPUs wait for
   an interrupt from each other 200 times. After that, both add to the same

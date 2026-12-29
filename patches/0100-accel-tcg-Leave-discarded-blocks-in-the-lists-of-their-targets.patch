@@ -1,0 +1,70 @@
+accel/tcg: leave discarded blocks in the lists of their targets
+
+Each block has a list of the jumps that lead to it, so that they can be
+reset when it is discarded. When a block that jumps is discarded, QEMU
+takes its jumps out of the lists of their targets. A list has links in
+one direction only, so QEMU goes through it until it finds the jump.
+
+If a program in the guest generates code, thousands of its blocks jump
+to the same few targets, and QEMU discards them again soon after that.
+For x86-64 programs that run under qemu-user in an ARM guest, these
+searches took a quarter of the time. The longer the guest had been
+running, the longer the lists were, and the slower such programs got.
+
+Leave the jumps in the lists. No block is freed before tb_flush() frees
+all of them, so tb_jmp_unlink() can still reset such a jump when its
+target is discarded, too. It leads nowhere by then, so that changes
+nothing. A discarded block gets no new jumps, because jmp_dest is marked.
+So each jump is looked at only once more, however long the list is.
+---
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -845,9 +845,6 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+     uintptr_t *orig_dest = tb_jmp_dest(orig, n_orig);
+     uintptr_t ptr, ptr_locked;
+     TranslationBlock *dest;
+-    TranslationBlock *tb;
+-    uintptr_t *pprev;
+-    int n;
+ 
+     /* mark the LSB of jmp_dest[] so that no further jumps can be inserted */
+     ptr = qatomic_or_fetch(orig_dest, 1);
+@@ -876,32 +873,14 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+      * We first acquired the lock, and since the destination pointer matches,
+      * we know for sure that @orig is in the jmp list.
+      */
+-    if (dest == orig) {
+-        /*
+-         * In the case of a TB that links to itself, removing the entry
+-         * from the list means that it won't be present later during
+-         * tb_jmp_unlink -- unlink now.
+-         */
+-        tb_reset_jump(orig, n_orig);
+-    }
+-#ifdef TCG_A32_LINKS
++    /* @orig may still be running. It should not take this jump any more. */
++    tb_reset_jump(orig, n_orig);
+     /*
+-     * The same goes for any other destination: if that is invalidated next,
+-     * it will not find this jump. @orig may still be running and take it.
++     * Leave @orig in the list. Many blocks may jump to @dest, and it would
++     * take long to find this one. No TB is freed before all of them are, so
++     * tb_jmp_unlink() can still reset this jump once more.
+      */
+-    tb_reset_jump(orig, n_orig);
+-#endif
+-    pprev = &dest->jmp_list_head;
+-    TB_FOR_EACH_JMP(dest, tb, n) {
+-        if (tb == orig && n == n_orig) {
+-            *pprev = *tb_jmp_list_next(tb, n);
+-            /* no need to set orig->jmp_dest[n]; setting the LSB was enough */
+-            qemu_spin_unlock(&dest->jmp_lock);
+-            return;
+-        }
+-        pprev = tb_jmp_list_next(tb, n);
+-    }
+-    g_assert_not_reached();
++    qemu_spin_unlock(&dest->jmp_lock);
+ }
+ 
+ /*
