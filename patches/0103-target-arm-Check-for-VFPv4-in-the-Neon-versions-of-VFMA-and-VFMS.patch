@@ -1,0 +1,43 @@
+target/arm: check for VFPv4 in the Neon versions of VFMA and VFMS
+
+VFMA and VFMS came with VFPv4. A CPU without that has neither the VFP nor
+the Neon versions, and one field of MVFR1 says so for both. QEMU looks at
+it for the VFP versions, but not for the Neon ones. So these work on its
+Cortex-A8 and Cortex-A9, while they are undefined on the real ones.
+
+Make them undefined there, too. Upstream QEMU still has this gap.
+---
+--- a/target/arm/tcg/translate-neon.c
++++ b/target/arm/tcg/translate-neon.c
+@@ -991,11 +991,17 @@ DO_3SAME_VQDMULH(VQRDMULH, gen_gvec_sqrdmulh_qc)
+                            oprsz, maxsz, 0, FUNC);                      \
+     }
+ 
+-#define DO_3S_FP_GVEC(INSN,SFUNC,HFUNC)                                 \
++#define DO_3S_FP_GVEC(INSN, SFUNC, HFUNC)                               \
++    DO_3S_FP_GVEC_IF(true, INSN, SFUNC, HFUNC)
++
++#define DO_3S_FP_GVEC_IF(FEATURE, INSN, SFUNC, HFUNC)                   \
+     WRAP_FP_GVEC(gen_##INSN##_fp32_3s, FPST_STD, SFUNC)                 \
+     WRAP_FP_GVEC(gen_##INSN##_fp16_3s, FPST_STD_F16, HFUNC)             \
+     static bool trans_##INSN##_fp_3s(DisasContext *s, arg_3same *a)     \
+     {                                                                   \
++        if (!(FEATURE)) {                                               \
++            return false;                                               \
++        }                                                               \
+         if (a->size == MO_16) {                                         \
+             if (!dc_isar_feature(aa32_fp16_arith, s)) {                 \
+                 return false;                                           \
+@@ -1019,8 +1025,10 @@ DO_3S_FP_GVEC(VMAX, gen_helper_gvec_fmax_s, gen_helper_gvec_fmax_h)
+ DO_3S_FP_GVEC(VMIN, gen_helper_gvec_fmin_s, gen_helper_gvec_fmin_h)
+ DO_3S_FP_GVEC(VMLA, gen_helper_gvec_fmla_s, gen_helper_gvec_fmla_h)
+ DO_3S_FP_GVEC(VMLS, gen_helper_gvec_fmls_s, gen_helper_gvec_fmls_h)
+-DO_3S_FP_GVEC(VFMA, gen_helper_gvec_vfma_s, gen_helper_gvec_vfma_h)
+-DO_3S_FP_GVEC(VFMS, gen_helper_gvec_vfms_s, gen_helper_gvec_vfms_h)
++DO_3S_FP_GVEC_IF(dc_isar_feature(aa32_simdfmac, s),
++                 VFMA, gen_helper_gvec_vfma_s, gen_helper_gvec_vfma_h)
++DO_3S_FP_GVEC_IF(dc_isar_feature(aa32_simdfmac, s),
++                 VFMS, gen_helper_gvec_vfms_s, gen_helper_gvec_vfms_h)
+ DO_3S_FP_GVEC(VRECPS, gen_helper_gvec_recps_nf_s, gen_helper_gvec_recps_nf_h)
+ DO_3S_FP_GVEC(VRSQRTS, gen_helper_gvec_rsqrts_nf_s, gen_helper_gvec_rsqrts_nf_h)
+ DO_3S_FP_GVEC(VPADD, gen_helper_gvec_faddp_s, gen_helper_gvec_faddp_h)

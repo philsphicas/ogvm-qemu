@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus eighty patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-one patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the builds it
 pins, checks them against the SHA256 sums pinned in ogvm and installs them
 at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
@@ -108,6 +108,7 @@ name. Keep the previous build for instances that require that board.
 | 0100 | Leave a discarded block in the lists of the blocks that it jumped to, instead of searching for it there. The longer a guest had been running, the longer these searches took. |
 | 0101 | Remember which words of a page were translated, so that a store next to them needs neither a lock nor a search. |
 | 0102 | Interpret new ARM code of User mode on pages that the guest may both write and execute, and translate it only when it has run 100 times. |
+| 0103 | Fix an upstream bug: the Neon instructions `VFMA` and `VFMS` also worked on CPUs without VFPv4, for example on a Cortex-A9. |
 
 ### ARM translation tradeoffs
 
@@ -341,10 +342,10 @@ name. Keep the previous build for instances that require that board.
   runs under KVM when a device or a debugger writes to memory whose writes are
   logged.
 - **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037,
-  0038, 0067, 0074, 0085, 0097 and 0098 fix. The fix in 0037 is compiled only
-  into `qemu-system-arm`. `qemu-system-x86_64` still has that fault, but only
-  under TCG, not under KVM. It has the fix in 0038 since 0097, and the one in
-  0031 since 0100.
+  0038, 0067, 0074, 0085, 0097, 0098 and 0103 fix. The fix in 0037 is compiled
+  only into `qemu-system-arm`. `qemu-system-x86_64` still has that fault, but
+  only under TCG, not under KVM. It has the fix in 0038 since 0097, and the one
+  in 0031 since 0100.
 - **Writes to code.** With 0097, a write to code can still be missed if
   another vCPU translates that code after the store has looked at the TLB, but
   before it writes. These are only a few host instructions, so that hardly
@@ -360,7 +361,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-3c4bbe524e7a`. The archive's full SHA256 is in
+`10.0.16-b4cb4d59ca60`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
