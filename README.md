@@ -478,8 +478,8 @@ packages:
   the new one. At first, a function returns to this instruction. Later, its
   page has no other code but the return after it, and every other write takes
   two stores. CPU 0 also changes the second half of a Thumb branch 500,000
-  times while CPU 1 calls it. That half is on the next page, and each call has
-  to lead to the old or the new target. Then CPU 0 waits for CPU 1 with all
+  times while CPU 1 calls it. That half is on the next page. CPU 1 has to reach
+  the old and the new target, but no other. Then CPU 0 waits for CPU 1 with all
   forms of `WFE` and `YIELD`. Long waits must not keep the host CPU busy, and
   an interrupt has to end them soon. Short waits, and loops that do something
   useful between these instructions, must not become slow. An instruction

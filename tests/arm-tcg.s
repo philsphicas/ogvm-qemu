@@ -1981,25 +1981,31 @@ program_done:
     strh    r9, [r5]
     ldr     r0, =0x47702000          @ movs r0, #0; bx lr
     str     r0, [r5, #0x200]
-    str     r0, [r5, #0x208]
     add     r0, r0, #1               @ movs r0, #1; bx lr
     str     r0, [r5, #0x8]           @ for 0xb803
     str     r0, [r5, #0x400]         @ for 0xb9ff
+    add     r0, r0, #1               @ movs r0, #2; bx lr
+    str     r0, [r5, #0x208]
     dsb     ish
     mcr     p15, 0, r0, c7, c1, 0    @ ICIALLUIS
     dsb     ish
     signal  12
+    wait_for 13                      @ CPU 1 has run the old one
     ldr     r2, =2463534242
     ldr     r3, =CHANGES
 1:  tst     r3, #1
     strhne  r8, [r5]
     strheq  r9, [r5]
     random  r2
-    ubfx    r1, r2, #8, #8
+    ubfx    r1, r2, #8, #6
 2:  subs    r1, r1, #1
     bpl     2b
     subs    r3, r3, #1
     bne     1b
+    mcr     p15, 0, r5, c7, c11, 1   @ DCCMVAU
+    dsb     ish
+    mcr     p15, 0, r0, c7, c1, 0    @ ICIALLUIS
+    dsb     ish
     signal  14                       @ hints begins with an even phase
     b       hints
 hints_done:
@@ -2286,15 +2292,24 @@ secondary:
     str     r3, [r2, #8]
     cmp     r3, #0
     bne     4b
-    @ Call the branch that CPU 0 changes.
+    @ Call the branch that CPU 0 changes. It leads to a function that returns 0
+    @ before the first change, and to one that returns 2 after the last.
     wait_for 12
     ldr     r6, =SPLIT+1             @ Thumb
-4:  blx     r6
+    blx     r6
     cmp     r0, #0
     bne     fail
+    signal  13
+4:  blx     r6
+    cmp     r0, #1
+    beq     fail
     ldr     r0, [r10]
-    cmp     r0, #12
+    cmp     r0, #13
     beq     4b
+    isb
+    blx     r6
+    cmp     r0, #2
+    bne     fail
     @ Each time that CPU 0 sets another odd phase, be busy for 5 ms and note
     @ the time. Then interrupt CPU 0 if the phase has bit 8, or else set the
     @ next phase.
