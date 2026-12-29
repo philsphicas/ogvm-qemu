@@ -1710,6 +1710,15 @@ program_done:
     str     r0, [r6, #-16]
     str     r1, [r6, #-12]
     str     r2, [r6, #-4]
+    @ If another vCPU translates code after a store has found its TLB entry,
+    @ but before it writes, QEMU does not notice the store. For version 127,
+    @ that can take long: its page has not been used for a while, so the host
+    @ may have to look it up first. Without an entry, QEMU looks again after
+    @ the store.
+    ldr     r6, =REWRITTEN
+    mcr     p15, 0, r6, c8, c7, 1    @ TLBIMVA
+    dsb     ish
+    isb
     ldr     r8, =(VERSIONS-1)*0x1001
 1:  str     r8, [r5]                 @ the version that comes now
     dmb     ish

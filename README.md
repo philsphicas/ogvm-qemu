@@ -348,9 +348,10 @@ name. Keep the previous build for instances that require that board.
 - **Writes to code.** With 0097, a write to code can still be missed if
   another vCPU translates that code after the store has looked at the TLB, but
   before it writes. These are only a few host instructions, so that hardly
-  happens unless the host stops the thread right there. x86 guests under TCG
-  have one more case: a few instructions such as `FXSAVE`, for which QEMU
-  writes to the memory directly.
+  happens unless the host stops the thread right there, or the store itself has
+  to wait, for example because the host first has to look up its page, or to
+  allocate it. x86 guests under TCG have one more case: a few instructions such
+  as `FXSAVE`, for which QEMU writes to the memory directly.
 - **Code and page tables in one page.** An x86 guest under TCG can hang if it
   has both in the same page. The header of 0097 describes when. Upstream QEMU
   has this fault, too, but only if the page already has another block. Since
