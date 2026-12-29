@@ -466,14 +466,17 @@ packages:
   these instructions, must not become slow. An instruction behind a branch
   ahead changes, and another such branch is at the end of a page. The guest
   runs 2,048 random programs, and each of them again in such a way that an
-  instruction only
-  shares a block with up to two branches before it. Registers, flags, memory
-  and the fault at the end have to be the same. Finally, it runs the same
-  code with VFP switched on and off, in ARM and Thumb state. A fourth
-  run, with `virtualization=on`, starts in Hyp mode and has a single stage. It
-  checks that overwritten code is noticed there, although the same address
-  leads to another page in supervisor mode, and that the write of an MMU
-  register traps to Hyp mode if it should;
+  instruction only shares a block with up to two branches before it.
+  Registers, flags, memory and the fault at the end have to be the same. All
+  of this also runs in user mode, where QEMU interprets new code at first.
+  There, the guest also goes to Thumb code and back, shifts by the number in a
+  register, divides -2,147,483,648 by -1, overwrites a function that QEMU has
+  translated, runs from one page into the next, and changes the memory map with
+  a store to the flash memory. Finally, it runs the same code with VFP switched
+  on and off, in ARM and Thumb state. A fourth run, with `virtualization=on`,
+  starts in Hyp mode and has a single stage. It checks that overwritten code is
+  noticed there, although the same address leads to another page in supervisor
+  mode, and that the write of an MMU register traps to Hyp mode if it should;
 - it boots a [Cortex-M3 guest](tests/arm-m.s) on `mps2-an385`. It traps
   divisions by zero, and checks the registers that the exception saves.
 
