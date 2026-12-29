@@ -33,6 +33,8 @@ trap 'rm -rf "$extracted"' EXIT
 tar -C "$extracted" -xzf "$archive"
 clang --target=arm-none-eabi -mcpu=cortex-a15 -nostdlib -fuse-ld=lld \
 	-Wl,--image-base=0x40010000 -o "$extracted/arm-tcg.elf" "$(dirname "$0")/../tests/arm-tcg.s"
+clang --target=arm-none-eabi -mcpu=cortex-a15 -nostdlib -fuse-ld=lld \
+	-Wl,--image-base=0x40010000 -o "$extracted/arm-cpu.elf" "$(dirname "$0")/../tests/arm-cpu.s"
 clang --target=arm-none-eabi -mcpu=cortex-m3 -mthumb -nostdlib -fuse-ld=lld \
 	-Wl,-Ttext=0 -o "$extracted/arm-m.elf" "$(dirname "$0")/../tests/arm-m.s"
 chmod -R a+rX "$extracted"
@@ -94,6 +96,8 @@ check_arm -accel tcg,thread=multi
 check_arm -accel tcg,thread=multi,one-insn-per-tb=on
 check_arm -accel tcg,thread=single -icount shift=0
 check_arm -accel tcg -machine virtualization=on
+echo "arm: virt-8.2, cortex-a15 without SDIV, UDIV and VFPv4"
+run_arm -M virt-8.2,highmem=off -cpu cortex-a15,idiv=off,vfpv4=off -m 128 -nodefaults -kernel /qemu/arm-cpu.elf
 echo "arm: mps2-an385, cortex-m3"
 run_arm -M mps2-an385 -monitor none -kernel /qemu/arm-m.elf
 '
