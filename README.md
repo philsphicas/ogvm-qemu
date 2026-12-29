@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus seventy-nine patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus eighty patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the builds it
 pins, checks them against the SHA256 sums pinned in ogvm and installs them
 at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
@@ -107,6 +107,7 @@ name. Keep the previous build for instances that require that board.
 | 0099 | Keep the jump caches of all vCPUs when a block is discarded. A lookup recognizes a discarded block anyway. |
 | 0100 | Leave a discarded block in the lists of the blocks that it jumped to, instead of searching for it there. The longer a guest had been running, the longer these searches took. |
 | 0101 | Remember which words of a page were translated, so that a store next to them needs neither a lock nor a search. |
+| 0102 | Interpret new ARM code of User mode on pages that the guest may both write and execute, and translate it only when it has run 100 times. |
 
 ### ARM translation tradeoffs
 
@@ -295,6 +296,16 @@ name. Keep the previous build for instances that require that board.
   256 bytes for each page that has ever had translated code. Such a store
   still calls a C function, because translated code does not know which words
   are concerned.
+  Most of the generated code runs only a few times, and to translate it takes
+  much longer than that. So with 0102, a C function interprets it at first, if
+  it runs in User mode, and the guest may both write and execute its page. It
+  reads the instructions from memory each time, so it cannot run old code. It
+  knows the common ARM instructions, but neither Thumb code nor VFP and Neon,
+  which QEMU still translates at once. Each vCPU has a table of 128 KiB to
+  count the runs. Breakpoints, watchpoints, single stepping, instruction
+  counting, and `one-insn-per-tb` switch the interpreter off, and so does
+  logging of the code or of the blocks that run. It does not appear in
+  `info jit`.
 - **Halted vCPUs.** A vCPU often waits for just a few microseconds, for
   example for another vCPU, but it takes the host about 100 to wake a thread.
   With 0083, the thread of a halted vCPU looks for work for up to 200
@@ -348,7 +359,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-76c071c67fdf`. The archive's full SHA256 is in
+`10.0.16-3c4bbe524e7a`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
