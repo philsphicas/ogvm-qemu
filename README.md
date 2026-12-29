@@ -435,12 +435,13 @@ packages:
   branch that is not taken. Neon code multiplies and interleaves, and it moves
   several registers at once, also across two pages and up to a page that is
   not mapped. An `LDRD` and an `MRRC` that would load the PC have to be
-  undefined. A page is mapped with every combination of its access
-  permissions, and with other attributes, and each time read, written and
-  executed from both privilege levels. The guest also accesses the registers
-  of user mode from FIQ and supervisor mode, makes a system call in an IT
-  block, and moves pairs of words that are not at a multiple of 8. A load
-  faults far into a long block. The guest also stores
+  undefined. The last instruction of a block changes, and so does the half of
+  a Thumb instruction that is on the next page. A page is mapped with every
+  combination of its access permissions, and with other attributes, and each
+  time read, written and executed from both privilege levels. The guest also
+  accesses the registers of user mode from FIQ and supervisor mode, makes a
+  system call in an IT block, and moves pairs of words that are not at a
+  multiple of 8. A load faults far into a long block. The guest also stores
   words at any address around the end of a page, writes to a page with code
   through three addresses, also with `STREX`, and lets the two CPUs wait for
   an interrupt from each other 200 times. After that, both add to the same

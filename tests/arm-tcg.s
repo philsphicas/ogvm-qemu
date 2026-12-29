@@ -78,6 +78,21 @@
     bne     fail
     .endm
 
+    @ The function at r7 returns 1 in r1. It has to return 2 after the word
+    @ at r3 has been changed.
+    .macro changed_code word
+    blx     r7
+    cmp     r1, #1
+    bne     fail
+    blx     r7
+    ldr     r1, =scratch
+    ldr     r2, =\word
+    bl      patch
+    blx     r7
+    cmp     r1, #2
+    bne     fail
+    .endm
+
     @ Change the ASID.
     .macro asid value
     mov     r1, #\value
@@ -1296,6 +1311,34 @@ program_done:
     b       1f
     .ltorg
 1:
+
+    @ Two Thumb functions return 1 and 2 in r1. Change the last instruction
+    @ of a block, so that it leads to the second one instead of back.
+    ldr     r6, =PAGE_END
+    ldr     r0, =0x47702101          @ movs r1, #1; bx lr
+    ldr     r2, =0x47702102          @ movs r1, #2; bx lr
+    add     r1, r6, #16
+    add     r3, r6, #24
+    bl      patch
+    ldr     r0, =0xe3a01001          @ mov r1, #1
+    ldr     r2, =0xe12fff1e          @ bx lr
+    add     r1, r6, #32
+    add     r3, r6, #36
+    bl      patch
+    add     r7, r6, #32
+    add     r5, r6, #25              @ the second function
+    changed_code 0xe12fff15          @ bx r5
+
+    @ A Thumb branch that has its second half on the next page. No other
+    @ block has code in the word with that half.
+    mov     r0, #0xf000
+    strh    r0, [r6, #-2]
+    ldr     r1, =scratch
+    mov     r3, r6
+    ldr     r2, =0xbf00b807          @ to the first function
+    bl      patch
+    sub     r7, r6, #1
+    changed_code 0xbf00b80b          @ to the second function
 
     @ An SVC in an IT block is run only if r0 is 0. The handler then finds
     @ the state of the next instruction in SPSR, and returns to it.
