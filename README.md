@@ -423,7 +423,8 @@ packages:
   changed, another one leads to a page that is remapped, and a fault follows a
   branch that is not taken. Neon code multiplies and interleaves, and it moves
   several registers at once, also across two pages and up to a page that is
-  not mapped. A page is mapped with every combination of its access
+  not mapped. An `LDRD` and an `MRRC` that would load the PC have to be
+  undefined. A page is mapped with every combination of its access
   permissions, and with other attributes, and each time read, written and
   executed from both privilege levels. The guest also accesses the registers
   of user mode from FIQ and supervisor mode, makes a system call in an IT
