@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus seventy-five patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus seventy-six patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the builds it
 pins, checks them against the SHA256 sums pinned in ogvm and installs them
 at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
@@ -103,6 +103,7 @@ name. Keep the previous build for instances that require that board.
 | 0095 | Let ARM calls note where they return to, so that returns usually find their translated block without a lookup. |
 | 0096 | Let an ARM vCPU that waits for another one in a loop with `WFE` or `YIELD` sleep in short steps, once that has taken 100 microseconds. |
 | 0097 | Fix an upstream bug: a write to code could go unnoticed if another vCPU was just translating it, and the old code kept running. |
+| 0098 | Fix two upstream bugs: an `LDRD` that loads the PC and has the PC as its offset, and an `MRRC` that loads the PC from the counter of a timer, ended QEMU. Any program in the guest could end the VM that way, also without privileges. |
 
 ### ARM translation tradeoffs
 
@@ -318,7 +319,7 @@ name. Keep the previous build for instances that require that board.
   under KVM when a device or a debugger writes to memory whose writes are
   logged.
 - **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037,
-  0038, 0067, 0074, 0085 and 0097 fix. The fixes in 0031 and 0037 are
+  0038, 0067, 0074, 0085, 0097 and 0098 fix. The fixes in 0031 and 0037 are
   compiled only into `qemu-system-arm`. `qemu-system-x86_64` still has these
   two faults, but only under TCG, not under KVM. Since 0097, it has the fix in
   0038 as well.
@@ -336,7 +337,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-c7a83a8a9b1a`. The archive's full SHA256 is in
+`10.0.16-2eb072c77af6`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -422,7 +423,8 @@ packages:
   changed, another one leads to a page that is remapped, and a fault follows a
   branch that is not taken. Neon code multiplies and interleaves, and it moves
   several registers at once, also across two pages and up to a page that is
-  not mapped. A page is mapped with every combination of its access
+  not mapped. An `LDRD` and an `MRRC` that would load the PC have to be
+  undefined. A page is mapped with every combination of its access
   permissions, and with other attributes, and each time read, written and
   executed from both privilege levels. The guest also accesses the registers
   of user mode from FIQ and supervisor mode, makes a system call in an IT

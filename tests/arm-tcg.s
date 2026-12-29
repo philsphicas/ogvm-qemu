@@ -1733,6 +1733,28 @@ hints_done:
     bne     fail
     holds   d22, 4, 3
 
+    @ These would load the PC. The architecture calls that unpredictable.
+    @ For QEMU, they are undefined. An assertion must not end QEMU here.
+    ldr     r0, =undef_vectors
+    mcr     p15, 0, r0, c12, c0, 0   @ VBAR
+    isb
+    ldr     r6, =BOUNDARY-128
+    adr     r9, 1f
+    .inst   0xe086e0df               @ ldrd r14, r15, [r6], pc
+    b       fail
+1:  adr     r9, 1f
+    .inst   0xec51ff1e               @ mrrc p15, 1, pc, r1, c14 (CNTVCT)
+    b       fail
+1:  adr     r9, 1f
+    .inst   0xec5f1f1e               @ mrrc p15, 1, r1, pc, c14
+    b       fail
+1:  ldr     r0, =BOUNDARY-128
+    cmp     r6, r0
+    bne     fail
+    ldr     r0, =vectors
+    mcr     p15, 0, r0, c12, c0, 0
+    isb
+
     @ Run code with VFP switched on, and with VFP switched off, as Linux
     @ does it for each thread that it switches to. The first instruction
     @ that needs VFP is undefined then, and the handler switches it on. Go
@@ -2697,6 +2719,26 @@ program_end:
     add     r4, sp, #36
     stm     r4, {r0-r2, lr}
     ldr     lr, =program_done
+    movs    pc, lr
+    .ltorg
+
+    .balign 32
+undef_vectors:
+    b       fail
+    b       undef_ok
+    b       fail
+    b       fail
+    b       fail
+    b       fail
+    b       fail
+    b       fail
+    @ Go on at r9 after an undefined instruction. That counts only once: the
+    @ next one fails, unless r9 has been set again.
+undef_ok:
+    mov     lr, r9
+    ldr     r9, =fail
+    cmp     lr, r9
+    beq     fail
     movs    pc, lr
     .ltorg
 
