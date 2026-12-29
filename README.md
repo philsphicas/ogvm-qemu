@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-two patches, built reproducibly
+ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-five patches, built reproducibly
 as a portable Linux x86_64 binary archive. ogvm downloads the builds it
 pins, checks them against the SHA256 sums pinned in ogvm and installs them
 at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
@@ -116,6 +116,9 @@ name. Keep the previous build for instances that require that board.
 | 0102 | Interpret new ARM code of User mode on pages that the guest may both write and execute, and translate it only when it has run 100 times. |
 | 0103 | Fix an upstream bug: the Neon instructions `VFMA` and `VFMS` also worked on CPUs without VFPv4, for example on a Cortex-A9. |
 | 0104 | Add the options `idiv` and `vfpv4` to the Cortex-A7 and the Cortex-A15, so that both extensions can be turned off. |
+| 0106 | Let the interpreter of 0102 go on after a branch if it has run the code there before, instead of returning to the main loop. |
+| 0107 | Interpret new code also after a `fork()`, when neither process may write to its page for a while. |
+| 0108 | Let the interpreter run the Neon instructions that `qemu-user` generates most often for SSE code. |
 
 ### ARM translation tradeoffs
 
@@ -308,12 +311,15 @@ name. Keep the previous build for instances that require that board.
   much longer than that. So with 0102, a C function interprets it at first, if
   it runs in User mode, and the guest may both write and execute its page. It
   reads the instructions from memory each time, so it cannot run old code. It
-  knows the common ARM instructions, but neither Thumb code nor VFP and Neon,
-  which QEMU still translates at once. Each vCPU has a table of 128 KiB to
-  count the runs. Breakpoints, watchpoints, single stepping, instruction
-  counting, and `one-insn-per-tb` switch the interpreter off, and so does
-  logging of the code or of the blocks that run. It does not appear in
-  `info jit`.
+  knows the common ARM instructions, and since 0108 also some that load, store,
+  set and combine whole Neon registers. QEMU still translates everything else
+  at once, above all Thumb code and VFP. The vCPUs count the runs in a common
+  table of 512 KiB. With 0107, QEMU also remembers which pages had such code,
+  in up to 2 MiB, because after a `fork()` the guest may not write to them until
+  one of the processes does. Breakpoints, watchpoints, single stepping,
+  instruction counting, and `one-insn-per-tb` switch the interpreter off, and so
+  does logging of the code or of the blocks that run, once it returns to the
+  main loop. It does not appear in `info jit`.
 - **Halted vCPUs.** A vCPU often waits for just a few microseconds, for
   example for another vCPU, but it takes the host about 100 to wake a thread.
   With 0083, the thread of a halted vCPU looks for work for up to 200
@@ -368,7 +374,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-ff6742ad7b75`. The archive's full SHA256 is in
+`10.0.16-435385d8c386`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -481,11 +487,17 @@ packages:
   There, the guest also goes to Thumb code and back, shifts by the number in a
   register, divides -2,147,483,648 by -1, overwrites a function that QEMU has
   translated, runs from one page into the next, and changes the memory map with
-  a store to the flash memory. Finally, it runs the same code with VFP switched
-  on and off, in ARM and Thumb state. A fourth run, with `virtualization=on`,
-  starts in Hyp mode and has a single stage. It checks that overwritten code is
-  noticed there, although the same address leads to another page in supervisor
-  mode, and that the write of an MMU register traps to Hyp mode if it should;
+  a store to the flash memory. It goes to the same page again and again, until
+  another one is there, or until it may not run code there any more, or only in
+  supervisor mode. It loses the right to write to a page whose code it runs,
+  runs the same word in ARM and in Thumb state, loads a pair of Neon registers
+  whose second half is on a page that is not mapped, and uses Neon while it is
+  off or only on for supervisor mode. Finally, it runs the same code with VFP
+  switched on and off, in ARM and Thumb state. A fourth run, with
+  `virtualization=on`, starts in Hyp mode and has a single stage. It checks
+  that overwritten code is noticed there, although the same address leads to
+  another page in supervisor mode, and that the write of an MMU register traps
+  to Hyp mode if it should;
 - it boots [another ARM guest](tests/arm-cpu.s) on a Cortex-A15 with
   `idiv=off` and `vfpv4=off`. `SDIV`, `UDIV` and all fused multiply-add
   instructions have to be undefined in ARM and Thumb state, and their

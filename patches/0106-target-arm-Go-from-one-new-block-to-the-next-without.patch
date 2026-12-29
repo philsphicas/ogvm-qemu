@@ -1,0 +1,397 @@
+target/arm: go from one new block to the next without the main loop
+
+The interpreter of new code returned to the main loop at each branch.
+That then searched for a translation of the next block, which there was
+none of yet, and called the interpreter again.
+
+Let the interpreter go on after a branch if the block there has run
+without a translation before. The fetch record of the page says where the
+code is. It is cleared whenever the vCPU may no longer run code there, and
+that also holds for the jumps between translated blocks. So nothing else
+has to be checked, except for whether the main loop has something to do.
+For the same reason, the main loop now looks for such a block before it
+looks for a translation.
+
+Until now, each vCPU had its own table of new blocks. Let all of them
+share one, which is larger. So it no longer matters on which vCPU a block
+has run. The entries are only hints. If two vCPUs change one of them at
+the same time, a block is translated a little earlier or later.
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -30,6 +30,7 @@
+ #include "exec/translation-block.h"
+ #include "exec/tb-flush.h"
+ #include "tcg/tcg.h"
++#include "tcg/a32-flat.h"
+ #include "qemu/atomic.h"
+ #include "qemu/rcu.h"
+ #include "exec/log.h"
+@@ -1625,34 +1626,99 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
+ }
+ 
+ #ifdef ARM_TCG_FLAT_TLB
++/*
++ * Blocks of new code that have run without a translation, by physical address,
++ * and how often. All vCPUs share this table. It only holds hints, so it does no
++ * harm if two of them change an entry at the same time.
++ */
++#define NEW_BLOCKS_BITS     16
++#define NEW_BLOCKS_SIZE     (1 << NEW_BLOCKS_BITS)
++
++typedef struct NewBlock {
++    uint32_t addr;              /* + 1, so that 0 is none */
++    uint16_t runs;
++    uint16_t replaced;
++} NewBlock;
++
++static NewBlock new_blocks[NEW_BLOCKS_SIZE];
++
+ /* How often the interpreter runs a block before it is translated. */
+ #define NEW_BLOCK_RUNS      100
+ 
++static inline NewBlock *new_block(uint32_t phys)
++{
++    return &new_blocks[((phys >> 2) ^ (phys >> (2 + NEW_BLOCKS_BITS))) %
++                       NEW_BLOCKS_SIZE];
++}
++
++const void *a32_new_block_again(CPUState *cpu, uint32_t pc)
++{
++    uint32_t record = qatomic_read(&cpu->neg.fetch_page[0])[pc >> 12];
++    uint32_t key = pc + record;
++    NewBlock *b = new_block(key - 1);
++    uint32_t runs = qatomic_read(&b->runs);
++
++    if (!record || qatomic_read(&b->addr) != key || runs >= NEW_BLOCK_RUNS) {
++        return NULL;
++    }
++    qatomic_set(&b->runs, runs + 1);
++    return a32_flat_ram_at(key - 1);
++}
++
++/* Whether this is User mode and A32 state, where there may be new blocks. */
++static inline bool a32_may_be_new(uint64_t cs_base, uint32_t flags)
++{
++    CPUARMTBFlags f = { flags, cs_base };
++
++    /* User mode has MMU index 0. */
++    return !EX_TBFLAG_ANY(f, MMUIDX) && !EX_TBFLAG_AM32(f, THUMB);
++}
++
++/* Whether nothing asks for translated code. */
++static bool a32_may_interpret(CPUState *cpu, uint32_t cflags)
++{
++    return !(cflags & (CF_COUNT_MASK | CF_NOIRQ | CF_USE_ICOUNT)) &&
++           a32_links_allowed(cpu) && QTAILQ_EMPTY(&cpu->watchpoints) &&
++           !qemu_loglevel_mask(CPU_LOG_TB_IN_ASM);
++}
++
+ /*
+- * There is no translation for the code at @pc. If it is code of User mode on a
+- * page that the guest may both write and execute, a program has probably just
+- * generated it, and most of such code runs only a few times. So interpret it at
+- * first. Return false if it has to be translated now.
+- *
+- * Another vCPU counts on its own. Two blocks that share an entry replace each
+- * other, but that ends, so that both are translated if they run often.
++ * If the block at @pc has been interpreted before, and not often enough, do it
++ * again. This is asked before the look for a translation, because the vCPU
++ * would not find one, and that takes longer.
++ */
++static bool G_GNUC_NO_INLINE
++a32_run_block_again(CPUState *cpu, uint32_t pc, uint64_t cs_base,
++                    uint32_t flags, uint32_t cflags)
++{
++    const void *host = a32_new_block_again(cpu, pc);
++
++    return host && a32_may_interpret(cpu, cflags) &&
++           arm_a32_interpret(cpu_env(cpu), pc, host,
++                             (CPUARMTBFlags){ flags, cs_base });
++}
++
++/*
++ * There is no translation for the code at @pc. If it is on a page that the
++ * guest may both write and execute, a program has probably just generated it,
++ * and most of such code runs only a few times. So interpret it at first. Return
++ * false if it has to be translated now.
+  *
+- * This is not inlined, to keep the interpreter out of cpu_exec_loop().
++ * Blocks that share an entry replace each other. The 256th time, the new one is
++ * translated instead. So two of them do not go on like this, but more might,
++ * which only takes longer.
+  */
+ static bool G_GNUC_NO_INLINE
+ a32_run_new_block(CPUState *cpu, uint32_t pc, uint64_t cs_base, uint32_t flags,
+                   uint32_t cflags)
+ {
+     CPUArchState *env = cpu_env(cpu);
+-    CPUNewBlock *block;
+     tb_page_addr_t phys;
++    NewBlock *b;
+     void *host;
+ 
+-    /* User mode has MMU index 0. */
+-    if (cpu_mmu_index(cpu, true) || !a32_links_allowed(cpu) ||
+-        !QTAILQ_EMPTY(&cpu->watchpoints) ||
+-        (cflags & (CF_COUNT_MASK | CF_NOIRQ | CF_USE_ICOUNT)) ||
+-        qemu_loglevel_mask(CPU_LOG_TB_IN_ASM)) {
++    if (!a32_may_be_new(cs_base, flags) || !a32_may_interpret(cpu, cflags) ||
++        !a32_fetch_key(env, 0, pc)) {
+         return false;
+     }
+     phys = get_writable_code_hostp(env, pc, &host);
+@@ -1660,23 +1726,29 @@ a32_run_new_block(CPUState *cpu, uint32_t pc, uint64_t cs_base, uint32_t flags,
+         return false;
+     }
+ 
+-    block = &cpu->fetch_map->new_blocks[((phys >> 2) ^
+-                                         (phys >> (2 + NEW_BLOCKS_BITS))) %
+-                                        NEW_BLOCKS_SIZE];
+-    if (block->addr != (uint32_t)phys + 1) {
+-        if (++block->replaced == 256) {
+-            block->replaced = 0;
++    b = new_block(phys);
++    if (qatomic_read(&b->addr) == (uint32_t)phys + 1) {
++        /* It has run often enough. */
++        if (qatomic_read(&b->runs) >= NEW_BLOCK_RUNS) {
++            qatomic_set(&b->addr, 0);
+             return false;
+         }
+-        block->addr = phys + 1;
+-        block->runs = 0;
++    } else {
++        uint32_t replaced = qatomic_read(&b->replaced) + 1;
++
++        qatomic_set(&b->replaced, replaced % 256);
++        if (replaced == 256) {
++            return false;
++        }
++        qatomic_set(&b->runs, 0);
++        qatomic_set(&b->addr, phys + 1);
+     }
+-    if (block->runs == NEW_BLOCK_RUNS) {
+-        block->addr = 0;
+-        return false;
++    qatomic_set(&b->runs, qatomic_read(&b->runs) + 1);
++    if (arm_a32_interpret(env, pc, host, (CPUARMTBFlags){ flags, cs_base })) {
++        return true;
+     }
+-    block->runs++;
+-    return arm_a32_interpret(env, pc, host, (CPUARMTBFlags){ flags, cs_base });
++    qatomic_set(&b->addr, 0);
++    return false;
+ }
+ #endif
+ 
+@@ -1726,6 +1798,14 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                 break;
+             }
+ 
++#ifdef ARM_TCG_FLAT_TLB
++            if (a32_may_be_new(cs_base, flags) &&
++                a32_run_block_again(cpu, pc, cs_base, flags, cflags)) {
++                last_tb = NULL;
++                continue;
++            }
++#endif
++
+             tb = tb_lookup(cpu, pc, cs_base, flags, cflags);
+             if (tb == NULL) {
+                 CPUJumpCache *jc;
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -2278,6 +2278,13 @@ tb_page_addr_t get_writable_code_hostp(CPUArchState *env, vaddr addr,
+     return qemu_ram_addr_from_host_nofail(*hostp);
+ }
+ 
++const void *a32_flat_ram_at(uint32_t addr)
++{
++    uint32_t ofs = addr - flat_ram.addr;
++
++    return ofs < flat_ram.size ? flat_ram.host + ofs : NULL;
++}
++
+ void *a32_flat_lookup(CPUState *cpu, int mmu_idx, uint32_t addr, unsigned size,
+                       bool store)
+ {
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -107,25 +107,11 @@ typedef struct CPUFetchLevel {
+     uint32_t page[FETCH_MAP_SIZE];
+ } CPUFetchLevel;
+ 
+-/*
+- * Blocks that the vCPU has run without a translation, by physical address, and
+- * how often. See a32_run_new_block().
+- */
+-#define NEW_BLOCKS_BITS     14
+-#define NEW_BLOCKS_SIZE     (1 << NEW_BLOCKS_BITS)
+-
+-typedef struct CPUNewBlock {
+-    uint32_t addr;              /* + 1, so that 0 is none */
+-    uint16_t runs;
+-    uint16_t replaced;
+-} CPUNewBlock;
+-
+ typedef struct CPUFetchMap {
+     struct rcu_head rcu;
+     CPUFetchLevel level[2];
+     uint32_t n[2];
+     uint32_t log[2][FETCH_LOG_SIZE];
+-    CPUNewBlock new_blocks[NEW_BLOCKS_SIZE];
+ } CPUFetchMap;
+ 
+ extern const void *tcg_a32_no_jump;
+--- a/include/tcg/a32-flat.h
++++ b/include/tcg/a32-flat.h
+@@ -43,4 +43,15 @@ extern bool a32_flat_active;
+ void *a32_flat_lookup(CPUState *cpu, int mmu_idx, uint32_t addr, unsigned size,
+                       bool store);
+ 
++/* Return where the RAM at @addr (ram_addr_t) is, if the flat TLB maps it. */
++const void *a32_flat_ram_at(uint32_t addr);
++
++/*
++ * The interpreter has reached @pc, in User mode and A32 state. If the block
++ * there has run without a translation before and should do so again, count that
++ * and return where its code is. Otherwise return NULL. Then cpu_exec_loop()
++ * decides how to go on.
++ */
++const void *a32_new_block_again(CPUState *cpu, uint32_t pc);
++
+ #endif
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -3220,8 +3220,8 @@ static inline CPUARMTBFlags arm_a32_tb_flags(const CPUARMState *env)
+ }
+ 
+ #ifdef ARM_TCG_FLAT_TLB
+-int arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
+-                      CPUARMTBFlags tb_flags);
++bool arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
++                       CPUARMTBFlags tb_flags);
+ #endif
+ 
+ /*
+--- a/target/arm/tcg/a32-interp.c
++++ b/target/arm/tcg/a32-interp.c
+@@ -170,13 +170,13 @@ INTERP_ST(interp_stl, uint32_t, cpu_stl_mmu)
+ INTERP_ST(interp_stq, uint64_t, cpu_stq_mmu)
+ 
+ /*
+- * Run the insns from @pc, whose code is at @host, but not beyond its page. Stop
+- * after a branch that is taken, or if the main loop has something to do. Return
+- * how many have run; if that is 0, the first one has to be translated. r15 is
+- * the address of the next.
++ * Run the insns from @pc, whose code is at @host. After a branch, go on if the
++ * block there has been interpreted before. Otherwise stop, and also at the end
++ * of a page, or if the main loop has something to do. r15 is the address of the
++ * next insn then. Return false if already the first one has to be translated.
+  */
+-int arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
+-                      CPUARMTBFlags tb_flags)
++bool arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
++                       CPUARMTBFlags tb_flags)
+ {
+     const int mmu_idx = EX_TBFLAG_ANY(tb_flags, MMUIDX);
+     const MemOpIdx byte = make_memop_idx(MO_UB, mmu_idx);
+@@ -187,8 +187,8 @@ int arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
+                                           MO_ATOM_SUBALIGN, mmu_idx);
+     const uint32_t *code = host;
+     uint32_t *r = env->regs;
+-    const int max = (TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK)) / 4;
+-    int n = 0;
++    bool done = false;
++    int n = 0, max;
+ 
+     if ((pc & 3) || !(arm_sctlr(env, 1) & SCTLR_M) ||
+         EX_TBFLAG_ANY(tb_flags, AARCH64_STATE) ||
+@@ -200,11 +200,13 @@ int arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
+         EX_TBFLAG_A32(tb_flags, SCTLR__B) ||
+         !arm_feature(env, ARM_FEATURE_V7) || arm_feature(env, ARM_FEATURE_M) ||
+         arm_feature(env, ARM_FEATURE_EL2)) {
+-        return 0;
++        return false;
+     }
+     env->exception.syndrome = 0;
+ 
+-    for (; n < max; n++, pc += 4, code++) {
++next_block:
++    max = (TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK)) / 4;
++    for (n = 0; n < max; n++, pc += 4, code++) {
+         const uint32_t insn = le32_to_cpu(qatomic_read(code));
+         const unsigned rn = extract32(insn, 16, 4), rd = extract32(insn, 12, 4);
+         const unsigned rs = extract32(insn, 8, 4), rm = extract32(insn, 0, 4);
+@@ -230,7 +232,7 @@ int arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
+                 env->thumb = 1;
+                 r[15] = pc + 8 + (sextract32(insn, 0, 24) << 2) +
+                         ((insn >> 23) & 2);
+-                return n + 1;
++                goto branch;
+             }
+             if ((insn & 0xff70f000) == 0xf550f000) {
+                 continue;                                   /* PLD */
+@@ -354,7 +356,7 @@ int arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
+                         r[14] = pc + 4;                     /* BLX */
+                     }
+                     interp_bx(env, dest);
+-                    return n + 1;
++                    goto branch;
+                 }
+                 if ((insn & 0x0fff0ff0) == 0x016f0f10 && rd != 15 && rm != 15) {
+                     r[rd] = clz32(r[rm]);
+@@ -487,7 +489,7 @@ int arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
+                 }
+                 if (rd == 15) {
+                     interp_bx(env, v);
+-                    return n + 1;
++                    goto branch;
+                 }
+                 r[rd] = v;
+                 continue;
+@@ -541,7 +543,7 @@ int arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
+                 }
+                 if (list >> 15) {
+                     interp_bx(env, dest);
+-                    return n + 1;
++                    goto branch;
+                 }
+                 continue;
+             }
+@@ -561,7 +563,7 @@ int arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
+                 r[14] = pc + 4;
+             }
+             r[15] = pc + 8 + (sextract32(insn, 0, 24) << 2);
+-            return n + 1;
++            goto branch;
+         default:
+             goto stop;
+         }
+@@ -617,13 +619,24 @@ int arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
+             }
+             if (rd == 15) {
+                 interp_bx(env, v);
+-                return n + 1;
++                goto branch;
+             }
+             r[rd] = v;
+         }
+     }
+ stop:
+     r[15] = pc;
+-    return n;
++    return done || n;
++
++branch:
++    pc = r[15];
++    if (!env->thumb && !(pc & 3) && !cpu_loop_exit_requested(env_cpu(env))) {
++        code = a32_new_block_again(env_cpu(env), pc);
++        if (code) {
++            done = true;
++            goto next_block;
++        }
++    }
++    return true;
+ }
+ #endif /* ARM_TCG_FLAT_TLB */
