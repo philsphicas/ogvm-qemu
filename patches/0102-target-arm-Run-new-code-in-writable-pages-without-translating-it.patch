@@ -1,0 +1,865 @@
+target/arm: run new code in writable pages without translating it
+
+A program that generates code often overwrites it soon. For x86-64
+programs that run under qemu-user in an ARM guest, 60% of the blocks that
+QEMU discarded had run only once, and 79% no more than eight times. To
+translate each of them, although that takes much longer than to run it,
+was the largest part of the time that was left after 0101.
+
+So run a new block insn by insn in a C function at first, and translate
+it only when it has run 100 times. Do this in User mode, for pages that
+the guest may both write and execute. Generated code usually is on such
+pages. That of ordinary programs is not, and it runs often enough to be
+translated at once: when all pages were treated this way, it took a Linux
+guest 7% longer to start.
+
+The function knows the insns that such code mostly consists of:
+arithmetic, multiplications, bit fields, loads, stores, LDM, STM, barriers
+and branches. It stops in front of any other one, and of any that is not
+valid, and QEMU translates from there. So it only has to know what is
+common, and what is undefined remains up to the translator.
+
+It reads each insn from memory when it runs it. So it cannot run old
+code, and the page does not have to be protected. Loads and stores use
+the flat TLB, and otherwise the same slow paths as those of translated
+code. Before each access, r15 is the address of the insn. If the access
+faults, the registers are as translated code would leave them: only an
+LDM may have loaded some of them, and the base has not changed.
+
+The interpreter stops when there is something to do for the main loop,
+for example an interrupt, or a memory map that an access to a device has
+changed. With breakpoints, watchpoints, single steps, icount, one insn
+per block, or a log of the code or of the blocks that run, everything is
+translated as before.
+---
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -1624,6 +1624,62 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
+ #endif
+ }
+ 
++#ifdef ARM_TCG_FLAT_TLB
++/* How often the interpreter runs a block before it is translated. */
++#define NEW_BLOCK_RUNS      100
++
++/*
++ * There is no translation for the code at @pc. If it is code of User mode on a
++ * page that the guest may both write and execute, a program has probably just
++ * generated it, and most of such code runs only a few times. So interpret it at
++ * first. Return false if it has to be translated now.
++ *
++ * Another vCPU counts on its own. Two blocks that share an entry replace each
++ * other, but that ends, so that both are translated if they run often.
++ *
++ * This is not inlined, to keep the interpreter out of cpu_exec_loop().
++ */
++static bool G_GNUC_NO_INLINE
++a32_run_new_block(CPUState *cpu, uint32_t pc, uint64_t cs_base, uint32_t flags,
++                  uint32_t cflags)
++{
++    CPUArchState *env = cpu_env(cpu);
++    CPUNewBlock *block;
++    tb_page_addr_t phys;
++    void *host;
++
++    /* User mode has MMU index 0. */
++    if (cpu_mmu_index(cpu, true) || !a32_links_allowed(cpu) ||
++        !QTAILQ_EMPTY(&cpu->watchpoints) ||
++        (cflags & (CF_COUNT_MASK | CF_NOIRQ | CF_USE_ICOUNT)) ||
++        qemu_loglevel_mask(CPU_LOG_TB_IN_ASM)) {
++        return false;
++    }
++    phys = get_writable_code_hostp(env, pc, &host);
++    if (phys == -1) {
++        return false;
++    }
++
++    block = &cpu->fetch_map->new_blocks[((phys >> 2) ^
++                                         (phys >> (2 + NEW_BLOCKS_BITS))) %
++                                        NEW_BLOCKS_SIZE];
++    if (block->addr != (uint32_t)phys + 1) {
++        if (++block->replaced == 256) {
++            block->replaced = 0;
++            return false;
++        }
++        block->addr = phys + 1;
++        block->runs = 0;
++    }
++    if (block->runs == NEW_BLOCK_RUNS) {
++        block->addr = 0;
++        return false;
++    }
++    block->runs++;
++    return arm_a32_interpret(env, pc, host, (CPUARMTBFlags){ flags, cs_base });
++}
++#endif
++
+ /* main execution loop */
+ 
+ static int __attribute__((noinline))
+@@ -1675,6 +1731,12 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                 CPUJumpCache *jc;
+                 uint32_t h;
+ 
++#ifdef ARM_TCG_FLAT_TLB
++                if (a32_run_new_block(cpu, pc, cs_base, flags, cflags)) {
++                    last_tb = NULL;
++                    continue;
++                }
++#endif
+                 mmap_lock();
+                 tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+                 mmap_unlock();
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -2261,6 +2261,41 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, vaddr addr,
+     return qemu_ram_addr_from_host_nofail(p);
+ }
+ 
++#ifdef ARM_TCG_FLAT_TLB
++/* The same, but return -1 if the guest must not write to the page. */
++tb_page_addr_t get_writable_code_hostp(CPUArchState *env, vaddr addr,
++                                       void **hostp)
++{
++    CPUTLBEntryFull *full;
++
++    (void)probe_access_internal(env_cpu(env), addr, 1, MMU_INST_FETCH,
++                                cpu_mmu_index(env_cpu(env), true), false,
++                                hostp, &full, 0, false);
++    if (!*hostp || full->lg_page_size < TARGET_PAGE_BITS ||
++        !(full->prot & PAGE_WRITE)) {
++        return -1;
++    }
++    return qemu_ram_addr_from_host_nofail(*hostp);
++}
++
++void *a32_flat_lookup(CPUState *cpu, int mmu_idx, uint32_t addr, unsigned size,
++                      bool store)
++{
++    const int level = flat_level(mmu_idx);
++    const A32FlatLevel *flat;
++    const uint32_t *entry;
++    uint32_t sum;
++
++    if (level < 0) {
++        return NULL;
++    }
++    flat = &flat_owner(cpu)->flat[level];
++    entry = store ? &flat->store[addr >> 12] : &flat->load[addr >> 12];
++    sum = qatomic_read(entry) + addr;
++    return sum & (0x80000000u | (size - 1)) ? NULL : flat_ram.host + sum;
++}
++#endif
++
+ /* Load/store with atomicity primitives. */
+ #include "ldst_atomicity.c.inc"
+ 
+--- a/accel/tcg/tb-internal.h
++++ b/accel/tcg/tb-internal.h
+@@ -80,6 +80,8 @@ void tb_unlock_pages(TranslationBlock *);
+ 
+ #ifdef CONFIG_SOFTMMU
+ #ifdef ARM_TCG_FLAT_TLB
++tb_page_addr_t get_writable_code_hostp(CPUArchState *env, vaddr addr,
++                                       void **hostp);
+ bool tb_page_code_at(ram_addr_t ram_addr, unsigned size);
+ #endif
+ void tb_invalidate_phys_range_fast(ram_addr_t ram_addr,
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -107,11 +107,25 @@ typedef struct CPUFetchLevel {
+     uint32_t page[FETCH_MAP_SIZE];
+ } CPUFetchLevel;
+ 
++/*
++ * Blocks that the vCPU has run without a translation, by physical address, and
++ * how often. See a32_run_new_block().
++ */
++#define NEW_BLOCKS_BITS     14
++#define NEW_BLOCKS_SIZE     (1 << NEW_BLOCKS_BITS)
++
++typedef struct CPUNewBlock {
++    uint32_t addr;              /* + 1, so that 0 is none */
++    uint16_t runs;
++    uint16_t replaced;
++} CPUNewBlock;
++
+ typedef struct CPUFetchMap {
+     struct rcu_head rcu;
+     CPUFetchLevel level[2];
+     uint32_t n[2];
+     uint32_t log[2][FETCH_LOG_SIZE];
++    CPUNewBlock new_blocks[NEW_BLOCKS_SIZE];
+ } CPUFetchMap;
+ 
+ extern const void *tcg_a32_no_jump;
+--- a/include/tcg/a32-flat.h
++++ b/include/tcg/a32-flat.h
+@@ -36,4 +36,11 @@ typedef struct A32FlatLevel {
+ /* Decided once, before anything is translated. */
+ extern bool a32_flat_active;
+ 
++/*
++ * For code that runs without a translation: return where the @size bytes at
++ * @addr are, if translated code could access them at once, and NULL if not.
++ */
++void *a32_flat_lookup(CPUState *cpu, int mmu_idx, uint32_t addr, unsigned size,
++                      bool store);
++
+ #endif
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -3215,6 +3215,11 @@ static inline CPUARMTBFlags arm_a32_tb_flags(const CPUARMState *env)
+     return flags;
+ }
+ 
++#ifdef ARM_TCG_FLAT_TLB
++int arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
++                      CPUARMTBFlags tb_flags);
++#endif
++
+ /*
+  * A small number for everything in @flags but Thumb and IT state, or 0 if
+  * there are none left. An ordinary branch does not change that part of the
+--- /dev/null
++++ b/target/arm/tcg/a32-interp.c
+@@ -0,0 +1,629 @@
++/*
++ * Run A32 code without translating it
++ *
++ * To translate a block takes much longer than to go through it here, and code
++ * that a program has just generated often runs only a few times. So
++ * cpu_exec_loop() calls this for the first runs of a block of User mode on a
++ * page that the guest may both write and execute.
++ *
++ * This knows only insns that change nothing but r0 to r15, the flags and
++ * memory. It stops before any other one, and before all that are not valid,
++ * and QEMU translates from there. A load or store may raise an exception. r15
++ * is the address of the insn then, and the registers are as translated code
++ * would leave them.
++ *
++ * Each insn is read from memory when it runs. So nothing has to be done if the
++ * guest changes the code.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "cpu.h"
++#include "cpu-features.h"
++#include "exec/cpu_ldst.h"
++#include "qemu/bswap.h"
++#include "qemu/host-utils.h"
++#include "tcg/a32-flat.h"
++
++#ifdef ARM_TCG_FLAT_TLB
++static inline uint32_t interp_reg(const uint32_t *r, uint32_t pc, unsigned n)
++{
++    return n == 15 ? pc + 8 : r[n];
++}
++
++static inline bool interp_cond(const CPUARMState *env, unsigned cond)
++{
++    const bool n = env->NF >> 31, z = env->ZF == 0, c = env->CF;
++    const bool v = (env->VF >> VF_SHIFT) & 1;
++    bool r;
++
++    switch (cond >> 1) {
++    case 0: r = z; break;
++    case 1: r = c; break;
++    case 2: r = n; break;
++    case 3: r = v; break;
++    case 4: r = c && !z; break;
++    case 5: r = n == v; break;
++    case 6: r = !z && n == v; break;
++    default: return true;
++    }
++    return r ^ (cond & 1);
++}
++
++/* Shift @v by the constant @n, and set @c to the carry. */
++static inline uint32_t interp_shift_imm(uint32_t v, unsigned type, unsigned n,
++                                        uint32_t *c)
++{
++    switch (type) {
++    case 0:
++        if (n) {
++            *c = (v >> (32 - n)) & 1;
++            v <<= n;
++        }
++        return v;
++    case 1:
++        if (!n) {
++            *c = v >> 31;
++            return 0;
++        }
++        *c = (v >> (n - 1)) & 1;
++        return v >> n;
++    case 2:
++        if (!n) {
++            *c = v >> 31;
++            return (int32_t)v >> 31;
++        }
++        *c = (v >> (n - 1)) & 1;
++        return (int32_t)v >> n;
++    default:
++        if (!n) {
++            uint32_t old = *c;
++
++            *c = v & 1;
++            return old << 31 | v >> 1;
++        }
++        v = ror32(v, n);
++        *c = v >> 31;
++        return v;
++    }
++}
++
++/* The same with the number from the lowest byte of a register. */
++static inline uint32_t interp_shift_reg(uint32_t v, unsigned type, unsigned n,
++                                        uint32_t *c)
++{
++    if (!n) {
++        return v;
++    }
++    if (type == 3) {
++        v = ror32(v, n & 31);
++        *c = v >> 31;
++        return v;
++    }
++    if (n < 32) {
++        return interp_shift_imm(v, type, n, c);
++    }
++    if (type == 2) {
++        *c = v >> 31;
++        return (int32_t)v >> 31;
++    }
++    *c = n > 32 ? 0 : type == 0 ? v & 1 : v >> 31;
++    return 0;
++}
++
++static inline uint32_t interp_add(CPUARMState *env, uint32_t a, uint32_t b,
++                                  uint32_t carry, bool flags)
++{
++    uint64_t sum = (uint64_t)a + b + carry;
++    uint32_t r = sum;
++
++    if (flags) {
++        env->NF = env->ZF = r;
++        env->CF = sum >> 32;
++        env->VF = (((a ^ r) & (b ^ r)) >> 31) << VF_SHIFT;
++    }
++    return r;
++}
++
++/* Go to @dest as BX does. */
++static inline void interp_bx(CPUARMState *env, uint32_t dest)
++{
++    env->thumb = dest & 1;
++    env->regs[15] = dest & ~1;
++}
++
++/*
++ * Loads and stores. Most of them find the RAM in the flat TLB, as translated
++ * code does. The others take the slow path, and may raise an exception there.
++ */
++#define INTERP_LD(name, type, slow)                                          \
++static inline type name(CPUARMState *env, uint32_t addr, MemOpIdx oi)        \
++{                                                                            \
++    type *p = a32_flat_lookup(env_cpu(env), get_mmuidx(oi), addr,            \
++                              sizeof(type), false);                          \
++                                                                             \
++    return likely(p) ? qatomic_read(p) : slow(env, addr, oi, 0);             \
++}
++
++#define INTERP_ST(name, type, slow)                                          \
++static inline void name(CPUARMState *env, uint32_t addr, type val,           \
++                        MemOpIdx oi)                                         \
++{                                                                            \
++    type *p = a32_flat_lookup(env_cpu(env), get_mmuidx(oi), addr,            \
++                              sizeof(type), true);                           \
++                                                                             \
++    if (likely(p)) {                                                         \
++        qatomic_set(p, val);                                                 \
++    } else {                                                                 \
++        slow(env, addr, val, oi, 0);                                         \
++    }                                                                        \
++}
++
++INTERP_LD(interp_ldub, uint8_t, cpu_ldb_mmu)
++INTERP_LD(interp_lduw, uint16_t, cpu_ldw_mmu)
++INTERP_LD(interp_ldl, uint32_t, cpu_ldl_mmu)
++INTERP_LD(interp_ldq, uint64_t, cpu_ldq_mmu)
++INTERP_ST(interp_stb, uint8_t, cpu_stb_mmu)
++INTERP_ST(interp_stw, uint16_t, cpu_stw_mmu)
++INTERP_ST(interp_stl, uint32_t, cpu_stl_mmu)
++INTERP_ST(interp_stq, uint64_t, cpu_stq_mmu)
++
++/*
++ * Run the insns from @pc, whose code is at @host, but not beyond its page. Stop
++ * after a branch that is taken, or if the main loop has something to do. Return
++ * how many have run; if that is 0, the first one has to be translated. r15 is
++ * the address of the next.
++ */
++int arm_a32_interpret(CPUARMState *env, uint32_t pc, const void *host,
++                      CPUARMTBFlags tb_flags)
++{
++    const int mmu_idx = EX_TBFLAG_ANY(tb_flags, MMUIDX);
++    const MemOpIdx byte = make_memop_idx(MO_UB, mmu_idx);
++    const MemOpIdx half = make_memop_idx(MO_LEUW | MO_UNALN, mmu_idx);
++    const MemOpIdx any_word = make_memop_idx(MO_LEUL | MO_UNALN, mmu_idx);
++    const MemOpIdx word = make_memop_idx(MO_LEUL | MO_ALIGN, mmu_idx);
++    const MemOpIdx dword = make_memop_idx(MO_LEUQ | MO_ALIGN_4 |
++                                          MO_ATOM_SUBALIGN, mmu_idx);
++    const uint32_t *code = host;
++    uint32_t *r = env->regs;
++    const int max = (TARGET_PAGE_SIZE - (pc & ~TARGET_PAGE_MASK)) / 4;
++    int n = 0;
++
++    if ((pc & 3) || !(arm_sctlr(env, 1) & SCTLR_M) ||
++        EX_TBFLAG_ANY(tb_flags, AARCH64_STATE) ||
++        EX_TBFLAG_ANY(tb_flags, SS_ACTIVE) ||
++        EX_TBFLAG_ANY(tb_flags, BE_DATA) ||
++        EX_TBFLAG_ANY(tb_flags, ALIGN_MEM) ||
++        EX_TBFLAG_ANY(tb_flags, PSTATE__IL) ||
++        EX_TBFLAG_AM32(tb_flags, THUMB) ||
++        EX_TBFLAG_A32(tb_flags, SCTLR__B) ||
++        !arm_feature(env, ARM_FEATURE_V7) || arm_feature(env, ARM_FEATURE_M) ||
++        arm_feature(env, ARM_FEATURE_EL2)) {
++        return 0;
++    }
++    env->exception.syndrome = 0;
++
++    for (; n < max; n++, pc += 4, code++) {
++        const uint32_t insn = le32_to_cpu(qatomic_read(code));
++        const unsigned rn = extract32(insn, 16, 4), rd = extract32(insn, 12, 4);
++        const unsigned rs = extract32(insn, 8, 4), rm = extract32(insn, 0, 4);
++        const bool s = insn & (1 << 20);
++
++        /*
++         * Translated code checks this at the start of each block, and an access
++         * to a device ends the block. It may have changed the memory map, and
++         * that only takes effect in the main loop.
++         */
++        if (n && unlikely(cpu_loop_exit_requested(env_cpu(env)))) {
++            goto stop;
++        }
++
++        if (insn >> 28 == 15) {
++            if ((insn & 0xfffffff0) == 0xf57ff050 ||
++                (insn & 0xfffffff0) == 0xf57ff040) {
++                smp_mb();                                   /* DMB, DSB */
++                continue;
++            }
++            if ((insn & 0xfe000000) == 0xfa000000) {        /* BLX to Thumb */
++                r[14] = pc + 4;
++                env->thumb = 1;
++                r[15] = pc + 8 + (sextract32(insn, 0, 24) << 2) +
++                        ((insn >> 23) & 2);
++                return n + 1;
++            }
++            if ((insn & 0xff70f000) == 0xf550f000) {
++                continue;                                   /* PLD */
++            }
++            goto stop;
++        }
++        if (insn >> 28 != 14 && !interp_cond(env, insn >> 28)) {
++            continue;
++        }
++
++        switch (extract32(insn, 25, 3)) {
++        case 0:
++            if ((insn & 0x90) == 0x90) {
++                const unsigned op = extract32(insn, 5, 2);
++                uint32_t addr, wb, v;
++
++                if (op == 0) {
++                    uint64_t l;
++
++                    if (insn & (1 << 24)) {
++                        goto stop;                          /* exclusive */
++                    }
++                    if (rn == 15 || rd == 15 || rs == 15 || rm == 15) {
++                        goto stop;
++                    }
++                    switch (extract32(insn, 21, 3)) {
++                    case 0:                                 /* MUL */
++                        if (rd) {
++                            goto stop;
++                        }
++                        v = r[rm] * r[rs];
++                        break;
++                    case 1:                                 /* MLA */
++                        v = r[rm] * r[rs] + r[rd];
++                        break;
++                    case 3:                                 /* MLS */
++                        if (s) {
++                            goto stop;
++                        }
++                        v = r[rd] - r[rm] * r[rs];
++                        break;
++                    case 4:                                 /* UMULL */
++                    case 5:                                 /* UMLAL */
++                    case 6:                                 /* SMULL */
++                    case 7:                                 /* SMLAL */
++                        l = insn & (1 << 22) ?
++                            (int64_t)(int32_t)r[rm] * (int32_t)r[rs] :
++                            (uint64_t)r[rm] * r[rs];
++                        if (insn & (1 << 21)) {
++                            l += (uint64_t)r[rn] << 32 | r[rd];
++                        }
++                        r[rd] = l;
++                        r[rn] = l >> 32;
++                        if (s) {
++                            env->NF = l >> 32;
++                            env->ZF = l >> 32 | (uint32_t)l;
++                        }
++                        continue;
++                    default:
++                        goto stop;
++                    }
++                    r[rn] = v;
++                    if (s) {
++                        env->NF = env->ZF = v;
++                    }
++                    continue;
++                }
++
++                /* LDRH, LDRSB, LDRSH, STRH, LDRD, STRD */
++                if ((!(insn & (1 << 22)) && (rm == 15 || rs)) || rd == 15) {
++                    goto stop;
++                }
++                v = insn & (1 << 22) ? rm | (rs << 4) : r[rm];
++                addr = interp_reg(r, pc, rn);
++                wb = insn & (1 << 23) ? addr + v : addr - v;
++                if (insn & (1 << 24)) {
++                    addr = wb;
++                } else if (insn & (1 << 21)) {
++                    goto stop;
++                }
++                if ((!(insn & (1 << 24)) || (insn & (1 << 21))) &&
++                    (rn == 15 || rn == rd || rn == rd + 1)) {
++                    goto stop;
++                }
++                if (!s && op != 1 &&
++                    ((rd & 1) || rd == 14 ||
++                     (!(insn & (1 << 22)) && (rm & 14) == rd))) {
++                    goto stop;
++                }
++                r[15] = pc;
++                if (s) {
++                    if (op == 1) {
++                        v = interp_lduw(env, addr, half);
++                    } else if (op == 2) {
++                        v = (int8_t)interp_ldub(env, addr, byte);
++                    } else {
++                        v = (int16_t)interp_lduw(env, addr, half);
++                    }
++                    r[rd] = v;
++                } else if (op == 1) {
++                    interp_stw(env, addr, r[rd], half);
++                } else if (op == 2) {                       /* LDRD */
++                    uint64_t l = interp_ldq(env, addr, dword);
++
++                    r[rd] = l;
++                    r[rd + 1] = l >> 32;
++                } else {                                    /* STRD */
++                    interp_stq(env, addr, (uint64_t)r[rd + 1] << 32 | r[rd],
++                               dword);
++                }
++                if (!(insn & (1 << 24)) || (insn & (1 << 21))) {
++                    r[rn] = wb;
++                }
++                continue;
++            }
++            if ((insn & 0x01900000) == 0x01000000) {
++                if ((insn & 0x0fffffd0) == 0x012fff10) {
++                    const uint32_t dest = interp_reg(r, pc, rm);
++
++                    if (insn & (1 << 5)) {
++                        r[14] = pc + 4;                     /* BLX */
++                    }
++                    interp_bx(env, dest);
++                    return n + 1;
++                }
++                if ((insn & 0x0fff0ff0) == 0x016f0f10 && rd != 15 && rm != 15) {
++                    r[rd] = clz32(r[rm]);
++                    continue;
++                }
++                goto stop;
++            }
++            break;
++        case 1:
++            if ((insn & 0x01900000) == 0x01000000) {
++                if (insn & (1 << 21)) {
++                    if ((insn & 0x0fffffff) == 0x0320f000) {
++                        continue;                           /* NOP */
++                    }
++                    goto stop;
++                }
++                if (rd == 15) {
++                    goto stop;
++                }
++                if (insn & (1 << 22)) {                     /* MOVT */
++                    r[rd] = (r[rd] & 0xffff) | rn << 28 | (insn & 0xfff) << 16;
++                } else {                                    /* MOVW */
++                    r[rd] = rn << 12 | (insn & 0xfff);
++                }
++                continue;
++            }
++            break;
++        case 3:
++            if (insn & (1 << 4)) {
++                if ((insn & 0x0f8003f0) == 0x06800070) {
++                    const unsigned op = extract32(insn, 20, 3);
++                    uint32_t v;
++
++                    if (!(op & 2) || rd == 15 || rm == 15) {
++                        goto stop;
++                    }
++                    v = ror32(r[rm], extract32(insn, 10, 2) * 8);
++                    v = op == 2 ? (uint32_t)(int8_t)v :
++                        op == 3 ? (uint32_t)(int16_t)v :
++                        op == 6 ? (uint8_t)v : (uint16_t)v;
++                    r[rd] = rn == 15 ? v : r[rn] + v;
++                    continue;
++                }
++                if (rm == 15 && (insn & 0x0fe00070) != 0x07c00010) {
++                    goto stop;
++                }
++                if ((insn & 0x0fbf0f70) == 0x06bf0f30 && rd != 15) {
++                    uint32_t v = r[rm];
++
++                    if (!(insn & (1 << 22))) {              /* REV, REV16 */
++                        v = bswap32(v);
++                        v = insn & (1 << 7) ? ror32(v, 16) : v;
++                    } else if (insn & (1 << 7)) {           /* REVSH */
++                        v = (int16_t)bswap16(v);
++                    } else {                                /* RBIT */
++                        v = revbit32(v);
++                    }
++                    r[rd] = v;
++                    continue;
++                }
++                if ((insn & 0x0fa00070) == 0x07a00050) {
++                    const unsigned lsb = extract32(insn, 7, 5);
++                    const unsigned len = extract32(insn, 16, 5) + 1;
++
++                    if (lsb + len > 32 || rd == 15) {
++                        goto stop;
++                    }
++                    r[rd] = insn & (1 << 22) ? extract32(r[rm], lsb, len) :
++                            (uint32_t)sextract32(r[rm], lsb, len);
++                    continue;
++                }
++                if ((insn & 0x0fe00070) == 0x07c00010) {
++                    const unsigned lsb = extract32(insn, 7, 5);
++                    const unsigned msb = extract32(insn, 16, 5);
++
++                    if (msb < lsb || rd == 15) {
++                        goto stop;
++                    }
++                    r[rd] = deposit32(r[rd], lsb, msb - lsb + 1,
++                                      rm == 15 ? 0 : r[rm]);
++                    continue;
++                }
++                if ((insn & 0x0fd0f0f0) == 0x0710f010 && rn != 15 && rs != 15 &&
++                    cpu_isar_feature(aa32_arm_div, env_archcpu(env))) {
++                    const uint32_t a = r[rm], b = r[rs];
++
++                    if (b == 0) {
++                        r[rn] = 0;
++                    } else if (insn & (1 << 21)) {
++                        r[rn] = a / b;
++                    } else {
++                        r[rn] = b == -1 ? -a : (int32_t)a / (int32_t)b;
++                    }
++                    continue;
++                }
++                goto stop;
++            }
++            /* fall through */
++        case 2: {
++            const bool pre = insn & (1 << 24), is_byte = insn & (1 << 22);
++            const bool wback = !pre || (insn & (1 << 21));
++            uint32_t addr = interp_reg(r, pc, rn), wb, v;
++
++            if (insn & (1 << 25)) {
++                uint32_t c = env->CF;
++
++                if (rm == 15) {
++                    goto stop;
++                }
++                v = interp_shift_imm(r[rm], extract32(insn, 5, 2),
++                                     extract32(insn, 7, 5), &c);
++            } else {
++                v = insn & 0xfff;
++            }
++            wb = insn & (1 << 23) ? addr + v : addr - v;
++            if (pre) {
++                addr = wb;
++            } else if (insn & (1 << 21)) {
++                goto stop;                                  /* LDRT */
++            }
++            if ((wback && (rn == 15 || rn == rd)) || (is_byte && rd == 15)) {
++                goto stop;
++            }
++            r[15] = pc;
++            if (s) {
++                v = is_byte ? interp_ldub(env, addr, byte) :
++                    interp_ldl(env, addr, any_word);
++                if (wback) {
++                    r[rn] = wb;
++                }
++                if (rd == 15) {
++                    interp_bx(env, v);
++                    return n + 1;
++                }
++                r[rd] = v;
++                continue;
++            }
++            v = interp_reg(r, pc, rd);
++            if (is_byte) {
++                interp_stb(env, addr, v, byte);
++            } else {
++                interp_stl(env, addr, v, any_word);
++            }
++            if (wback) {
++                r[rn] = wb;
++            }
++            continue;
++        }
++        case 4: {
++            const uint32_t list = insn & 0xffff, size = ctpop16(list) * 4;
++            const bool up = insn & (1 << 23), pre = insn & (1 << 24);
++            const bool wback = insn & (1 << 21);
++            uint32_t addr = r[rn], wb = up ? addr + size : addr - size;
++
++            if ((insn & (1 << 22)) || !list || rn == 15 ||
++                (s && wback && (list & (1 << rn)))) {
++                goto stop;
++            }
++            addr = up ? addr : wb;
++            addr += pre == up ? 4 : 0;
++            r[15] = pc;
++            if (s) {
++                uint32_t base = wb, dest = 0;
++
++                /* As in translated code, a fault leaves what came before. */
++                for (unsigned i = 0; i < 16; i++) {
++                    uint32_t v;
++
++                    if (!(list & (1 << i))) {
++                        continue;
++                    }
++                    v = interp_ldl(env, addr, word);
++                    addr += 4;
++                    if (i == 15) {
++                        dest = v;
++                    } else if (i == rn) {
++                        base = v;
++                    } else {
++                        r[i] = v;
++                    }
++                }
++                if (wback || (list & (1 << rn))) {
++                    r[rn] = base;
++                }
++                if (list >> 15) {
++                    interp_bx(env, dest);
++                    return n + 1;
++                }
++                continue;
++            }
++            for (unsigned i = 0; i < 16; i++) {
++                if (list & (1 << i)) {
++                    interp_stl(env, addr, interp_reg(r, pc, i), word);
++                    addr += 4;
++                }
++            }
++            if (wback) {
++                r[rn] = wb;
++            }
++            continue;
++        }
++        case 5:
++            if (insn & (1 << 24)) {
++                r[14] = pc + 4;
++            }
++            r[15] = pc + 8 + (sextract32(insn, 0, 24) << 2);
++            return n + 1;
++        default:
++            goto stop;
++        }
++
++        /* Data processing */
++        {
++            uint32_t c = env->CF, a, b, v;
++            const unsigned op = extract32(insn, 21, 4);
++
++            if (((op & 12) == 8 && rd) || ((op & 13) == 13 && rn) ||
++                (rd == 15 && s)) {
++                goto stop;              /* not valid, or an exception return */
++            }
++            if (insn & (1 << 25)) {
++                const unsigned rot = rs * 2;
++
++                b = ror32(insn & 0xff, rot);
++                if (rot) {
++                    c = b >> 31;
++                }
++            } else if (insn & (1 << 4)) {
++                if (rm == 15 || rs == 15 || rn == 15 || rd == 15) {
++                    goto stop;
++                }
++                b = interp_shift_reg(r[rm], extract32(insn, 5, 2),
++                                     r[rs] & 0xff, &c);
++            } else {
++                b = interp_shift_imm(interp_reg(r, pc, rm),
++                                     extract32(insn, 5, 2),
++                                     extract32(insn, 7, 5), &c);
++            }
++            a = interp_reg(r, pc, rn);
++            switch (op) {
++            case 0: case 8: v = a & b; break;
++            case 1: case 9: v = a ^ b; break;
++            case 2: case 10: v = interp_add(env, a, ~b, 1, s); break;
++            case 3: v = interp_add(env, b, ~a, 1, s); break;
++            case 4: case 11: v = interp_add(env, a, b, 0, s); break;
++            case 5: v = interp_add(env, a, b, env->CF, s); break;
++            case 6: v = interp_add(env, a, ~b, env->CF, s); break;
++            case 7: v = interp_add(env, b, ~a, env->CF, s); break;
++            case 12: v = a | b; break;
++            case 13: v = b; break;
++            case 14: v = a & ~b; break;
++            default: v = ~b; break;
++            }
++            if (s && !((op >= 2 && op <= 7) || op == 10 || op == 11)) {
++                env->NF = env->ZF = v;
++                env->CF = c;
++            }
++            if ((op & 12) == 8) {
++                continue;
++            }
++            if (rd == 15) {
++                interp_bx(env, v);
++                return n + 1;
++            }
++            r[rd] = v;
++        }
++    }
++stop:
++    r[15] = pc;
++    return n;
++}
++#endif /* ARM_TCG_FLAT_TLB */
+--- a/target/arm/tcg/meson.build
++++ b/target/arm/tcg/meson.build
+@@ -23,6 +23,7 @@ arm_ss.add(gen_a32)
+ arm_ss.add(when: 'TARGET_AARCH64', if_true: gen_a64)
+ 
+ arm_ss.add(files(
++  'a32-interp.c',
+   'cpu32.c',
+   'gengvec.c',
+   'translate.c',

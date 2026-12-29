@@ -1199,6 +1199,8 @@ changed:
     @ times. A hash of all of this finds mistakes that both of them make. It
     @ assumes that CPSR.A is 0, and that STREX works as in QEMU, where other
     @ accesses do not matter unless they change the word or the address.
+    @ Then do all of this once more in User mode. The page can be written, so
+    @ QEMU does not translate code there until it has run a number of times.
     msr     cpsr_c, #0xd7            @ Abort mode
     ldr     sp, =PAGE_END+264
     msr     cpsr_c, #0xd3
@@ -1206,6 +1208,9 @@ changed:
     mcr     p15, 0, r0, c12, c0, 0   @ VBAR
     isb
     ldr     r8, =PAGE_END-256
+    ldr     r0, =PAGE_END-512
+programs:
+    str     r0, [r8, #588]           @ how to start them
     mov     r0, #0
     str     r0, [r8, #580]           @ the hash of all programs
     ldr     lr, =0x2545f491          @ the random number
@@ -1231,6 +1236,10 @@ changed:
     subs    r4, r4, #1
     bne     2b
     ldr     r1, =0xe59a0000          @ ldr r0, [r10]
+    tst     sp, #4
+    ldrne   r1, =0xe8aa00ff          @ stm r10!, {r0-r7}
+    tstne   sp, #2
+    orrne   r1, r1, #0x100000        @ ldm r10!, {r0-r7}
     .rept   4
     stm     r5!, {r1, r2}
     .endr
@@ -1275,9 +1284,20 @@ changed:
     mov     r10, #0x4000             @ not mapped
     ldr     r11, =UART+0xfe0         @ constant registers
     add     r12, r8, #256
-    ldr     pc, =PAGE_END-512
+    ldr     pc, [r8, #588]
+program_user:
+    mrs     lr, cpsr
+    bic     lr, lr, #3               @ User mode, IRQ and FIQ masked
+    msr     spsr_cxsf, lr
+    ldr     lr, =PAGE_END-512
+    movs    pc, lr
 program_done:
     str     lr, [r8, #572]
+    ldr     r2, [r8, #588]
+    ldr     r3, =program_user
+    cmp     r2, r3
+    addeq   r2, r8, #572
+    stmeq   r2, {lr}^                @ the r14 that they used
     ldr     lr, [r8, #584]
     ldr     r3, =0x01000193
     mov     r1, #0
@@ -1298,9 +1318,25 @@ program_done:
 2:  subs    sp, sp, #1
     bne     1b
     ldr     r0, [r8, #580]
-    ldr     r1, =0xeb6c2790
+    ldr     r2, [r8, #588]
+    ldr     r3, =program_user
+    cmp     r2, r3
+    ldrne   r1, =0x0e7ecff9
+    ldreq   r1, =0x55dc299c
     cmp     r0, r1
     bne     fail
+    cmp     r2, r3
+    beq     1f
+    mov     r4, #UART
+    remap   l1+(UART>>18), r4, UART+0x10c16, c7 @ User mode may use it
+    msr     cpsr_c, #0xdf            @ System mode
+    mov     lr, #0
+    msr     cpsr_c, #0xd3
+    ldr     r0, =program_user
+    b       programs
+    .ltorg
+1:  mov     r4, #UART
+    remap   l1+(UART>>18), r4, UART+0x10416, c7
     ldr     r0, =vectors
     mcr     p15, 0, r0, c12, c0, 0
     isb
@@ -1339,6 +1375,92 @@ program_done:
     bl      patch
     sub     r7, r6, #1
     changed_code 0xbf00b80b          @ to the second function
+
+    @ Go to Thumb code in five ways, and back, all of it in User mode.
+    mov     r0, #0xd0
+    msr     spsr_cxsf, r0
+    adr     r9, 1f
+    ldr     lr, =user_thumb
+    movs    pc, lr
+1:  cmp     r1, #63
+    bne     fail
+
+    @ Shift by the number in a register, and set the flags. Then divide.
+    adr     r9, 1f
+    ldr     lr, =user_shifts
+    movs    pc, lr
+1:  ldr     r0, =0x90f2ad9a
+    cmp     r5, r0
+    bne     fail
+
+    @ Call a function in User mode until QEMU has translated it, and then
+    @ change it with a store that QEMU interprets.
+    ldr     r7, =PAGE_END+64
+    ldr     r0, =0xe3a01001          @ mov r1, #1
+    ldr     r2, =0xe12fff1e          @ bx lr
+    mov     r1, r7
+    add     r3, r7, #4
+    bl      patch
+    ldr     r2, =0xe3a01002          @ mov r1, #2
+    adr     r9, 1f
+    ldr     lr, =user_store
+    movs    pc, lr
+1:  cmp     r1, #1
+    bne     fail
+    mcr     p15, 0, r7, c7, c11, 1   @ DCCMVAU
+    dsb     ish
+    mcr     p15, 0, r0, c7, c5, 0    @ ICIALLU
+    dsb     ish
+    isb
+    adr     r9, 1f
+    ldr     lr, =user_call
+    movs    pc, lr
+1:  cmp     r1, #2
+    bne     fail
+
+    @ Run from the last word of a page into the next one, in User mode. The
+    @ next one in RAM is another one.
+    ldr     r6, =PAGE_END
+    ldr     r0, =0xe2811001          @ add r1, r1, #1
+    ldr     r2, =0xe2811002          @ add r1, r1, #2, in the wrong page
+    sub     r1, r6, #4
+    mov     r3, r6
+    bl      patch
+    ldr     r0, =0xef000000          @ svc #0
+    ldr     r2, =0xe2811004          @ add r1, r1, #4
+    add     r1, r6, #4
+    add     r3, r6, #0x1000
+    bl      patch
+    ldr     r0, =0xef000000
+    mov     r2, r0
+    add     r1, r3, #4
+    mov     r3, r1
+    bl      patch
+    mov     r6, #0x20000
+    remap   low_pt+0x20*4, r6, PAGE_END-0x1000+SMALL, c7
+    mov     r6, #0x21000
+    remap   low_pt+0x21*4, r6, PAGE_END+0x1000+SMALL, c7
+    mov     r1, #0
+    adr     r9, 1f
+    sub     lr, r6, #4
+    movs    pc, lr
+1:  cmp     r1, #5
+    bne     fail
+
+    @ Tell the flash memory in User mode to return its ID instead of its
+    @ contents. That changes the memory map, and already the next load has
+    @ to notice it.
+    mov     r6, #0x0a000000
+    remap   l1+(0x0a000000>>18), r6, 0x10c16, c7
+    adr     r9, 1f
+    ldr     lr, =user_flash
+    movs    pc, lr
+1:  ldr     r0, =0x00890089
+    ldr     r1, =0x00180018
+    cmp     r4, r0
+    cmpeq   r5, r1
+    bne     fail
+    mov     r4, #0
 
     @ An SVC in an IT block is run only if r0 is 0. The handler then finds
     @ the state of the next instruction in SPSR, and returns to it.
@@ -1588,6 +1710,15 @@ program_done:
     str     r0, [r6, #-16]
     str     r1, [r6, #-12]
     str     r2, [r6, #-4]
+    @ If another vCPU translates code after a store has found its TLB entry,
+    @ but before it writes, QEMU does not notice the store. For version 127,
+    @ that can take long: its page has not been used for a while, so the host
+    @ may have to look it up first. Without an entry, QEMU looks again after
+    @ the store.
+    ldr     r6, =REWRITTEN
+    mcr     p15, 0, r6, c8, c7, 1    @ TLBIMVA
+    dsb     ish
+    isb
     ldr     r8, =(VERSIONS-1)*0x1001
 1:  str     r8, [r5]                 @ the version that comes now
     dmb     ish
@@ -2188,6 +2319,91 @@ user:
     svc     #0
     .ltorg
 
+    @ Each step adds another bit to r1, but only in Thumb state. The last bit
+    @ is for the return address of BLX.
+    .macro to_thumb bit, jump:vararg
+    adr     r2, 1f
+    add     r2, r2, #1
+    str     r2, [r3]
+    \jump
+    .thumb
+    .balign 4
+1:  adds    r1, #\bit
+    nop
+    bx      pc
+    nop
+    .arm
+    .endm
+user_thumb:
+    mov     r1, #0
+    ldr     r3, =thumb_target
+    to_thumb 1, bx r2
+    to_thumb 2, blx r2
+    sub     r0, r2, lr               @ 1, as LR has to be there, too
+    add     r1, r1, r0, lsl #5
+    to_thumb 4, mov pc, r2
+    to_thumb 8, ldr pc, [r3]
+    to_thumb 16, ldm r3, {pc}
+    svc     #0
+    .ltorg
+thumb_target:
+    .word   0
+
+    @ Call the function at r7 often, and then store r2 there.
+user_store:
+    mov     r4, #120
+1:  blx     r7
+    subs    r4, r4, #1
+    bne     1b
+    ldr     r0, [r7]                 @ so that QEMU knows the page
+    str     r2, [r7]
+    svc     #0
+user_call:
+    blx     r7
+    svc     #0
+
+user_flash:
+    ldr     r2, [r6]
+    mov     r3, #0x90                @ return the ID
+    str     r3, [r6]
+    ldr     r4, [r6]
+    ldr     r5, [r6, #4]
+    mov     r3, #0xff                @ return the contents
+    str     r3, [r6]
+    svc     #0
+
+    @ Shift two numbers by the number in a register, and combine the
+    @ results and the carries. The flags are 0 at first.
+    .macro shift type, n
+    mov     r0, #\n
+    .irp    number, r2, r3
+    movs    r1, \number, \type r0
+    adc     r5, r1, r5, ror #3
+    .endr
+    .endm
+user_shifts:
+    ldr     r2, =0x80000001
+    mvn     r3, r2
+    mov     r5, #0
+    .irp    type, lsl, lsr, asr, ror
+    .irp    n, 0, 1, 31, 32, 33, 64, 255
+    shift   \type, \n
+    .endr
+    .endr
+
+    @ The quotient of 0x80000000 and -1 does not fit, and x86 traps then.
+    @ Here, it has to be 0x80000000, and the flags stay the same.
+    mov     r0, #0x80000000
+    mvn     r1, #0
+    cmp     r0, #1                   @ sets C and V, but not N and Z
+    sdiv    r0, r0, r1
+    adc     r5, r0, r5, ror #3
+    addvs   r5, r5, #1
+    addpl   r5, r5, #2
+    addne   r5, r5, #4
+    svc     #0
+    .ltorg
+
     @ Load from VA 0 many times, and then from r2.
     .balign 1024
 long_block:
@@ -2420,6 +2636,7 @@ kinds:
     kind    0x00f77007, 0xe0000000, 5 @ AND to RSC
     kind    0x00f77fe7, 0xe0000000, 2 @ the same with a shift
     kind    0x00577fe7, 0xe1800000   @ ORR, BIC with a shift
+    kind    0x00f77067, 0xe0000000, 2 @ AND to RSC with LSR 32, ASR 32, RRX
     kind    0x00107007, 0xe1a00000, 5 @ MOV
     kind    0x00507fe7, 0xe1a00000, 2 @ MOV, MVN with a shift
     kind    0x00670007, 0xe1100000, 2 @ TST, TEQ, CMP, CMN
@@ -2427,13 +2644,18 @@ kinds:
     kind    0x00f77fff, 0xe2000000, 4 @ AND to RSC with a constant
     kind    0x00670fff, 0xe3100000, 2 @ TST, TEQ, CMP, CMN
     kind    0x00507fff, 0xe3a00000, 2 @ MOV, MVN
-    kind    0x00f77767, 0xe0000010   @ AND to RSC, shifted by a register
+    kind    0x000070c0, 0xe3a00020   @ MOV of 32, 96, 160 or 224
+    kind    0x004f7fff, 0xe3000000   @ MOVW, MOVT
+    kind    0x00f77767, 0xe0000010, 3 @ AND to RSC, shifted by a register
     kind    0x00177707, 0xe0200090   @ MLA
     kind    0x00733707, 0xe0840090   @ UMULL, UMLAL, SMULL, SMLAL
     kind    0x00407c07, 0xe7a70050   @ SBFX, UBFX
     kind    0x00007407, 0xe7cf0010   @ BFI
     kind    0x00007007, 0xe16f0f10   @ CLZ
     kind    0x00007007, 0xe6ff0f30, 3 @ RBIT
+    kind    0x00407087, 0xe6bf0f30, 2 @ REV, REV16, REVSH, RBIT
+    kind    0x00507c07, 0xe6af0070   @ SXTB, SXTH, UXTB, UXTH
+    kind    0x00577c07, 0xe6a00070   @ the same with an addition
     kind    0x00070707, 0xe780f010, 3 @ USAD8
     kind    0x00677007, 0xe1000050   @ QADD, QSUB, QDADD, QDSUB
     kind    0x00270707, 0xe710f010   @ SDIV, UDIV
@@ -2452,7 +2674,11 @@ kinds:
     kind    0x00d07004, 0xe52c0000, 2 @ the same through r12, and change it
     kind    0x00d07004, 0xe40c0000, 2
     kind    0x019000fb, 0xe80c0004, 2 @ LDM, STM
+    kind    0x01900003, 0xe82c0004, 2 @ the same, and change r12
     kind    0x00806024, 0xe14c00d0   @ LDRD, STRD
+    kind    0x00006f2e, 0xe1c800d0   @ the same, every other one not aligned
+    kind    0x00107f0e, 0xe1c800b0, 2 @ LDRH, STRH in all of the data
+    kind    0x00007f2f, 0xe1d800d0   @ LDRSB, LDRSH
     kind    0x0000701c, 0xe59b0000, 2 @ LDR from the UART
     kind    0x00007000, 0xe50b0fc0   @ STR to UARTILPR, which nothing uses
     kind    0x00077007, 0xe6500f90, 2 @ UADD8
@@ -2580,7 +2806,7 @@ hints:
     cmp     r0, r9
     addhi   r5, r5, #1
     subls   r5, r5, #4
-    cmp     r5, #40
+    cmp     r5, #200
     beq     fail
     cmp     r5, #0
     bge     2b
@@ -2762,6 +2988,7 @@ program_end:
     add     r4, sp, #36
     stm     r4, {r0-r2, lr}
     ldr     lr, =program_done
+    msr     spsr_c, #0xd3            @ in Supervisor mode
     movs    pc, lr
     .ltorg
 
