@@ -16,9 +16,11 @@
     .equ WALKED,   0x42f13000        @ the page that all of walks lead to
     .equ PAGE_END, 0x42401000        @ random programs: code below, data around it
     .equ REWRITTEN, 0x42600000       @ CPU 0 overwrites code while CPU 1 runs it
+    .equ SPLIT,    0x42700ffe        @ a Thumb branch at the end of a page
     .equ ON,       0x40000000        @ FPEXC with VFP switched on
     .equ COUNT,    20000             @ how often each CPU adds to counter
     .equ VERSIONS, 1024+128          @ how often CPU 0 overwrites it
+    .equ CHANGES,  500000            @ how often it changes the branch
     .equ MS,       62500             @ ticks of the virtual counter
     @ ARMv7 short descriptors: shareable normal memory, RW at both PLs.
     .equ SECTION,  0x11c0e
@@ -1956,7 +1958,7 @@ program_done:
     mcr     p15, 0, r0, c7, c1, 0    @ ICIALLUIS
     dsb     ish
     str     r8, [r5, #4]             @ it is complete
-    signal  10                       @ hints begins with an even phase
+    signal  10
 2:  yield
     ldr     r0, [r5, #8]             @ the last one that CPU 1 has seen
     cmp     r0, r8
@@ -1964,6 +1966,47 @@ program_done:
     sub     r8, r8, #0x1000
     subs    r8, r8, #1
     bpl     1b
+
+    @ Change the second half of a Thumb branch, which is on the next page, while
+    @ CPU 1 calls it. ARMv7 allows that, and CPU 1 has to run the old branch or
+    @ the new one. If QEMU does not read that half at once, it can translate a
+    @ branch with one byte of each, to a function that returns 1. A change has
+    @ to come just then, so this finds such a mistake in most runs, not in all.
+    ldr     r6, =SPLIT
+    add     r5, r6, #2
+    mov     r0, #0xf000              @ b.w
+    strh    r0, [r6]
+    ldr     r9, =0xb8ff              @ to r5+0x200
+    ldr     r8, =0xb903              @ to r5+0x208
+    strh    r9, [r5]
+    ldr     r0, =0x47702000          @ movs r0, #0; bx lr
+    str     r0, [r5, #0x200]
+    add     r0, r0, #1               @ movs r0, #1; bx lr
+    str     r0, [r5, #0x8]           @ for 0xb803
+    str     r0, [r5, #0x400]         @ for 0xb9ff
+    add     r0, r0, #1               @ movs r0, #2; bx lr
+    str     r0, [r5, #0x208]
+    dsb     ish
+    mcr     p15, 0, r0, c7, c1, 0    @ ICIALLUIS
+    dsb     ish
+    signal  12
+    wait_for 13                      @ CPU 1 has run the old one
+    ldr     r2, =2463534242
+    ldr     r3, =CHANGES
+1:  tst     r3, #1
+    strhne  r8, [r5]
+    strheq  r9, [r5]
+    random  r2
+    ubfx    r1, r2, #8, #6
+2:  subs    r1, r1, #1
+    bpl     2b
+    subs    r3, r3, #1
+    bne     1b
+    mcr     p15, 0, r5, c7, c11, 1   @ DCCMVAU
+    dsb     ish
+    mcr     p15, 0, r0, c7, c1, 0    @ ICIALLUIS
+    dsb     ish
+    signal  14                       @ hints begins with an even phase
     b       hints
 hints_done:
 
@@ -2249,6 +2292,24 @@ secondary:
     str     r3, [r2, #8]
     cmp     r3, #0
     bne     4b
+    @ Call the branch that CPU 0 changes. It leads to a function that returns 0
+    @ before the first change, and to one that returns 2 after the last.
+    wait_for 12
+    ldr     r6, =SPLIT+1             @ Thumb
+    blx     r6
+    cmp     r0, #0
+    bne     fail
+    signal  13
+4:  blx     r6
+    cmp     r0, #1
+    beq     fail
+    ldr     r0, [r10]
+    cmp     r0, #13
+    beq     4b
+    isb
+    blx     r6
+    cmp     r0, #2
+    bne     fail
     @ Each time that CPU 0 sets another odd phase, be busy for 5 ms and note
     @ the time. Then interrupt CPU 0 if the phase has bit 8, or else set the
     @ next phase.
