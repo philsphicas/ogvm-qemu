@@ -1,0 +1,77 @@
+hw/tpm: clear the memory of the PPI when it is allocated
+
+In the memory of a TPM's Physical Presence Interface (PPI), a guest can ask
+for all of its RAM to be cleared at the next reset. tpm_ppi_reset() does
+that if bit 0 of the byte "movv" is set.
+
+tpm_ppi_init() takes this memory from QEMU's heap and does not clear it, so
+the bit can be set by chance. QEMU then clears the RAM at each reset, also
+at the first one, before the guest runs. The RAM is empty then anyway, but
+the host has to provide all of it at once. With 8 GiB, that took about 14
+seconds, and meanwhile QEMU did not answer on its monitor. In one setup, it
+happened at 4 of 10 starts. The guest could also read what was left there
+from QEMU's heap.
+
+The memory was clear until commit 71e415c8a75c (QEMU 5.0) replaced
+g_malloc0() with qemu_memalign().
+
+Clear it again. In tpm-tis-test, glibc now fills all memory that QEMU
+allocates with 0x01, and the guest's RAM has to survive a reset.
+---
+--- a/hw/tpm/tpm_ppi.c
++++ b/hw/tpm/tpm_ppi.c
+@@ -48,9 +48,10 @@ void tpm_ppi_init(TPMPPI *tpmppi, Memory
+                   hwaddr addr, Object *obj)
+ {
+     size_t host_page_size = qemu_real_host_page_size();
++    size_t size = ROUND_UP(TPM_PPI_ADDR_SIZE, host_page_size);
+ 
+-    tpmppi->buf = qemu_memalign(host_page_size,
+-                                ROUND_UP(TPM_PPI_ADDR_SIZE, host_page_size));
++    tpmppi->buf = qemu_memalign(host_page_size, size);
++    memset(tpmppi->buf, 0, size);
+     memory_region_init_ram_device_ptr(&tpmppi->ram, obj, "tpm-ppi",
+                                       TPM_PPI_ADDR_SIZE, tpmppi->buf);
+     vmstate_register_ram(&tpmppi->ram, DEVICE(obj));
+--- a/tests/qtest/tpm-tis-test.c
++++ b/tests/qtest/tpm-tis-test.c
+@@ -24,6 +24,19 @@
+ 
+ uint64_t tpm_tis_base_addr = TPM_TIS_ADDR_BASE;
+ 
++/*
++ * Memory that QEMU allocates is full of 0x01 here, see main(). If that got
++ * into the PPI, it would ask QEMU to clear the guest's RAM at each reset.
++ */
++static void tpm_tis_test_reset_keeps_ram(const void *data)
++{
++    const uint64_t addr = 0x100000;
++
++    writel(addr, 0x12345678);
++    qtest_system_reset(global_qtest);
++    g_assert_cmphex(readl(addr), ==, 0x12345678);
++}
++
+ int main(int argc, char **argv)
+ {
+     int ret;
+@@ -34,6 +47,9 @@ int main(int argc, char **argv)
+     module_call_init(MODULE_INIT_QOM);
+     g_test_init(&argc, &argv, NULL);
+ 
++    /* glibc fills new memory with the complement of this byte. */
++    g_setenv("MALLOC_PERTURB_", "254", true);
++
+     test.addr = g_new0(SocketAddress, 1);
+     test.addr->type = SOCKET_ADDRESS_TYPE_UNIX;
+     test.addr->u.q_unix.path = g_build_filename(tmp_path, "sock", NULL);
+@@ -67,6 +83,9 @@ int main(int argc, char **argv)
+     qtest_add_data_func("/tpm-tis/test_check_transmit", &test,
+                         tpm_tis_test_check_transmit);
+ 
++    qtest_add_data_func("/tpm-tis/test_reset_keeps_ram", &test,
++                        tpm_tis_test_reset_keeps_ram);
++
+     ret = g_test_run();
+ 
+     qtest_end();

@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-seven patches, built
+ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-eight patches, built
 reproducibly as a portable Linux x86_64 binary archive. ogvm downloads the
 builds it pins, checks them against the SHA256 sums pinned in ogvm and installs
 them at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
@@ -121,6 +121,7 @@ name. Keep the previous build for instances that require that board.
 | 0107 | Interpret new code also after a `fork()`, when neither process may write to its page for a while. |
 | 0108 | Let the interpreter run the Neon instructions that `qemu-user` generates most often for SSE code. |
 | 0109 | Fix an upstream bug, as QEMU 10.1 does: if a vCPU changed a branch while another one was translating it, the guest could run a mix of the old and the new branch. |
+| 0110 | Fix an upstream bug: QEMU did not clear the memory of a TPM's Physical Presence Interface (PPI). What was in it by chance could make QEMU clear all of an x86 guest's RAM at its start and at each reset. With 8 GiB, that took about 14 seconds. |
 
 ### ARM translation tradeoffs
 
@@ -357,10 +358,11 @@ name. Keep the previous build for instances that require that board.
   runs under KVM when a device or a debugger writes to memory whose writes are
   logged.
 - **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037, 0038,
-  0067, 0074, 0085, 0097, 0098, 0103 and 0109 fix. The fix in 0037 is compiled
-  only into `qemu-system-arm`. `qemu-system-x86_64` still has that fault, but
-  only under TCG, not under KVM. It has the fix in 0038 since 0097, and the one
-  in 0031 since 0100.
+  0067, 0074, 0085, 0097, 0098, 0103, 0109 and 0110 fix. The fix in 0037 is
+  compiled only into `qemu-system-arm`. `qemu-system-x86_64` still has that
+  fault, but only under TCG, not under KVM. It has the fix in 0038 since 0097,
+  and the one in 0031 since 0100. 0110 matters only for x86 guests, also under
+  KVM: the TPM of `virt-8.2` has no PPI.
 - **Writes to code.** With 0097, a write to code can still be missed if
   another vCPU translates that code after the store has looked at the TLB, but
   before it writes. These are only a few host instructions, so that hardly
@@ -376,7 +378,7 @@ name. Keep the previous build for instances that require that board.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-9f6843670bce`. The archive's full SHA256 is in
+`10.0.16-8eb58aac42da`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -534,7 +536,7 @@ no helper or QEMU package at all.
 | `qemu.meta` | Upstream QEMU version and tarball SHA256. |
 | `patches/` | The patch series. |
 | `toolchain/Dockerfile` | The pinned toolchain: Ubuntu 22.04 by digest, packages from one dated `snapshot.ubuntu.com` snapshot. |
-| `scripts/build.sh` | Patches, configures, builds, runs the XR17V35x, `fw_cfg-test`, `ahci-test` and ARM `boot-serial-test` qtests and packages the archive, all without network access. |
+| `scripts/build.sh` | Patches, configures, builds, runs the XR17V35x, `fw_cfg-test`, `ahci-test`, `tpm-tis-test` and ARM `boot-serial-test` qtests and packages the archive, all without network access. |
 | `scripts/container-build.sh` | Fetches and verifies the upstream tarball, then runs `build.sh` in the toolchain container. |
 | `scripts/build-id.sh` | Prints the build id. |
 | `scripts/check-portable.sh` | The clean-distribution check described above. |
