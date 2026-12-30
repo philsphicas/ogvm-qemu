@@ -519,15 +519,8 @@ The archive ships what ogvm runs:
 - `qemu-img` and `qemu-io`, with which ogvm creates, checks and edits the
   instances' qcow2 disks.
 
-`qemu-bridge-helper` is not shipped. It attaches a VM to a host bridge, which
-needs `CAP_NET_ADMIN`, so it only works installed setuid root (or with that
-file capability) in a root-owned location, with the bridge ACL in
-`/etc/qemu/bridge.conf`. A copy unpacked into a user's cache can be neither,
-and installing one is the distribution's job. ogvm therefore uses the
-distribution's helper for `--nic bridge:NAME` only; its protocol (pass a TAP
-file descriptor over a socket) is stable across QEMU versions. `--nic
-tap:NAME`, on a persistent TAP the administrator creates for the user, needs
-no helper or QEMU package at all.
+`qemu-bridge-helper`, which attaches a VM to a host bridge, is not shipped. ogvm
+makes the TAP devices of its VMs itself, so QEMU needs no helper for them.
 
 ## Layout
 
@@ -541,7 +534,6 @@ no helper or QEMU package at all.
 | `scripts/build-id.sh` | Prints the build id. |
 | `scripts/check-portable.sh` | The clean-distribution check described above. |
 | `scripts/deps-source.sh` | Fetches the exact Ubuntu sources of the statically linked libraries. |
-| `scripts/local-build.sh` | Builds and installs into ogvm's cache. ogvm's `make qemu` runs it. |
 | `expected.sha256` | The archive the current inputs must reproduce. CI fails on any difference. |
 
 ## Reproducible builds
@@ -589,8 +581,9 @@ CI (`.github/workflows/build.yml`) builds and checks every push. Pushing a
     statically linked libraries;
   - `toolchain-packages.txt`, the toolchain's exact package versions.
 
-ogvm pins the tag, the commit, the build id and the archive's SHA256. The
-archive downloads anonymously from
+In its `internal/assets/assets.txt`, ogvm pins the build id, the URL of the
+archive, which contains the tag, and the SHA256 sums of the archive and of
+`build-manifest.txt`. The archive downloads anonymously from
 `https://github.com/philsphicas/ogvm-qemu/releases/download/<tag>/<asset>`.
 
 ## Changing QEMU
@@ -604,8 +597,23 @@ archive downloads anonymously from
    id and compatibility notes above. Publishing a release and changing
    ogvm's pin are separate steps.
 
-`scripts/local-build.sh` installs a build for local testing. ogvm's `make
-qemu` runs it from the commit that ogvm pins, or from `OGVM_QEMU_DIR`.
+To try a build with ogvm before it is released, unpack it into the asset store
+that ogvm uses for development:
+
+```bash
+id=$(scripts/build-id.sh) store=~/.cache/ogvm/qemu
+mkdir -p $store && chmod u+w $store
+tar -C $store -xzf out/a/ogvm-qemu-$id-linux-x86_64.tar.gz
+mv $store/ogvm-qemu-$id $store/$id && chmod -R a+rX,a-w $store/$id
+sha256sum out/a/ogvm-qemu-$id-linux-x86_64.tar.gz out/a/build-manifest.txt
+```
+
+Then change `internal/assets/assets.txt` in a clone of ogvm: put the build id
+into both `qemu` lines, and the two sums into the one with a URL. The URL can
+stay, because ogvm does not download a build that the store already has. In that
+clone, `make build assets` builds an ogvm that uses this build, and installs the
+other assets. On a host with the tools of ogvm's image, `build/ogvm run DIR`
+then runs a VM with it.
 
 ## License
 
