@@ -1,12 +1,11 @@
 # ogvm-qemu
 
 ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-eight patches, built
-reproducibly as a portable Linux x86_64 binary archive. ogvm downloads the
-builds it pins, checks them against the SHA256 sums pinned in ogvm and installs
-them at `$XDG_DATA_HOME/ogvm/qemu/<build id>/`. It runs every VM and every disk
-image operation with one of them, so hosts need no QEMU packages and nobody has
-to build QEMU to use ogvm. ogvm 0.3.0 uses the build of release `v4` for the
-CM8148, and still QEMU 9.2.4 for the OM22xx.
+reproducibly as a portable Linux x86_64 binary archive. ogvm's container image
+holds the build that ogvm pins, and ogvm checks it against the pinned SHA256
+sums before each run. It runs every VM and every disk image operation with this
+build, so hosts need no QEMU packages and nobody has to build QEMU to use ogvm.
+ogvm 0.5.0 uses the build of release `v8` for both the CM8148 and the OM22xx.
 
 ## Guest compatibility
 
@@ -26,7 +25,7 @@ controller, timers, Ethernet and PCIe devices, SPI/TPM transport, SD card
 changes and DACR shortcuts (0002-0016) were for the old stock-kernel boot
 path. Neither guest above needs them. A CM8100 stock kernel that expects
 the Armada hardware will not boot on `virt` just by changing the machine
-name. Keep the previous build for instances that require that board.
+name. The last build with that board is `9.2.4-4c3e68a5c561`, of release `v3`.
 
 ## Patches
 
@@ -388,10 +387,11 @@ binaries (`scripts/build-id.sh`):
 - `scripts/build.sh`;
 - `toolchain/Dockerfile`.
 
-ogvm instances pin a build id, and a published archive is a function of the
-id's inputs only (see [Reproducible builds](#reproducible-builds)), so an id
-names exactly one set of binaries. Changing any input gives a new id. Builds
-installed under an id are never replaced.
+ogvm pins a build id and runs each VM on that build, whatever it used before. A
+published archive is a function of the id's inputs only (see
+[Reproducible builds](#reproducible-builds)), so an id names exactly one set of
+binaries. Changing any input gives a new id. Builds installed under an id are
+never replaced.
 
 ## Portability
 
