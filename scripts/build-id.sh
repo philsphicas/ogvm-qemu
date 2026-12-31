@@ -2,8 +2,8 @@
 # Print the build id: <QEMU version>-<12 hex digits>. The digits are the
 # start of a SHA256 over every input that determines the binaries: the
 # upstream release (qemu.meta), the patch series, the build script and the
-# toolchain definition. Instances pin this id, and ogvm installs each build at
-#   $XDG_DATA_HOME/ogvm/qemu/<build id>/
+# toolchain definition. ogvm pins this id and keeps the build in its asset
+# store, as qemu/<build id>/.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
