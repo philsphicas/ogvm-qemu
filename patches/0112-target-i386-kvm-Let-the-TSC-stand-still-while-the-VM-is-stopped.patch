@@ -1,0 +1,175 @@
+target/i386/kvm: let the TSC stand still while the VM is stopped
+
+While the VM is stopped, QEMU's timers stand still, and so does kvmclock. But
+under KVM, the TSC keeps counting. A guest that tells the time by it, such as
+Linux without support for KVM guests, sees the whole stop pass at once when
+the VM runs again.
+
+Many of its timers then expire together, also those for requests that a
+device had no time to answer, and Linux reports RCU stalls. After a stop of a
+few tenths of a second, Linux also finds that the TSC and QEMU's HPET, which
+stood still, are apart. It then gives up the TSC and takes the HPET until its
+next boot, which makes the guest slow: each look at the time leaves it.
+
+Let the TSC stand still, too. When the VM stops, read the TSC. When it runs
+again, move the TSC of each vCPU back by as much as it has counted since,
+with KVM_VCPU_TSC_OFFSET. That needs Linux 5.16; on older hosts, the TSC goes
+on as before. All vCPUs move by the same amount, or none does, so they stay in
+step. After a reset or a snapshot that was loaded while the VM was stopped,
+env->tsc is what was written then, so only the time since that is taken back.
+
+QEMU reads the TSC after kvmclock's handler has run. If the host stalls in
+that, the guest sees the stall pass, as if it had still run. That does no
+harm.
+
+This does not cover a snapshot that is loaded at the start, with -S -loadvm:
+its TSC counts until the VM runs for the first time.
+
+KVM has set the timer for the TSC deadline of each local APIC by the old
+offset, so its interrupt can come too early after a stop. Linux then finds
+that nothing is due yet, and sets the timer again.
+
+The guest's clock is behind by the length of the stop afterwards, as it is
+with kvmclock or the HPET, until NTP or the like corrects it.
+
+Tested with a small Linux guest with four vCPUs on a nested AMD host. After
+stops of 3 and 20 seconds, its clock went on where it had stood. After each of
+60 stops of 20 to 700 ms, all vCPUs had the same offset, and meanwhile the
+time never went back from one vCPU to the next, in more than 100 million
+readings each with Linux 6.18 and 6.6. A stop of 0.3 seconds made Linux 6.18
+give up the TSC without this patch. With it, Linux kept the TSC through seven
+such stops. The guest also booted after a reset while the VM was stopped, and
+after one while it ran. When KVM seemed to refuse to move the TSC of the
+second vCPU, QEMU put them all back and printed a warning.
+---
+--- a/target/i386/kvm/kvm.c
++++ b/target/i386/kvm/kvm.c
+@@ -835,6 +835,117 @@ static void kvm_queue_exception(CPUX86State *env,
+     }
+ }
+ 
++typedef struct KVMTSCAccess {
++    unsigned long request;
++    uint64_t value;
++    int ret;
++} KVMTSCAccess;
++
++static void do_kvm_access_tsc(CPUState *cs, run_on_cpu_data arg)
++{
++    KVMTSCAccess *tsc = arg.host_ptr;
++    struct kvm_device_attr offset = {
++        .group = KVM_VCPU_TSC_CTRL,
++        .attr = KVM_VCPU_TSC_OFFSET,
++        .addr = (uintptr_t)&tsc->value,
++    };
++
++    if (tsc->request == KVM_GET_MSRS) {
++        tsc->ret = kvm_get_one_msr(X86_CPU(cs), MSR_IA32_TSC, &tsc->value);
++    } else {
++        tsc->ret = kvm_vcpu_ioctl(cs, tsc->request, &offset);
++    }
++}
++
++/*
++ * Reads a vCPU's TSC (KVM_GET_MSRS), or gets or sets its offset from the
++ * host's (KVM_GET_DEVICE_ATTR, KVM_SET_DEVICE_ATTR).
++ */
++static int kvm_access_tsc(CPUState *cs, unsigned long request, uint64_t *value)
++{
++    KVMTSCAccess tsc = { .request = request, .value = *value };
++
++    run_on_cpu(cs, do_kvm_access_tsc, RUN_ON_CPU_HOST_PTR(&tsc));
++    *value = tsc.value;
++    return MIN(tsc.ret, 0);
++}
++
++/* Moves the TSCs of all vCPUs back by the same amount, or none of them. */
++static int kvm_move_tscs_back(uint64_t amount)
++{
++    g_autofree uint64_t *offset = NULL;
++    CPUState *cs;
++    uint64_t moved;
++    int i = 0, ret = 0;
++
++    CPU_FOREACH(cs) {
++        i++;
++    }
++    offset = g_new0(uint64_t, i);
++    i = 0;
++    CPU_FOREACH(cs) {
++        ret = kvm_access_tsc(cs, KVM_GET_DEVICE_ATTR, &offset[i++]);
++        if (ret < 0) {
++            return ret;
++        }
++    }
++    i = 0;
++    CPU_FOREACH(cs) {
++        moved = offset[i++] - amount;
++        ret = kvm_access_tsc(cs, KVM_SET_DEVICE_ATTR, &moved);
++        if (ret < 0) {
++            break;
++        }
++    }
++    if (ret < 0) {
++        /*
++         * Put them all back, not only those that moved: KVM only knows that
++         * they are in step if it has set all to the same offset in a row. It
++         * had these offsets before, so it has no reason to refuse them now.
++         */
++        i = 0;
++        CPU_FOREACH(cs) {
++            kvm_access_tsc(cs, KVM_SET_DEVICE_ATTR, &offset[i++]);
++        }
++    }
++    return ret;
++}
++
++/*
++ * Under KVM, the TSC keeps counting while the VM is stopped, unlike QEMU's
++ * timers and kvmclock. A guest that tells the time by it would see the whole
++ * stop pass at once when it runs again. So move the TSCs of all vCPUs back by
++ * as much as they have counted since the stop, or since they were last set.
++ *
++ * All TSCs are in step, so that of the first vCPU stands for all. If anything
++ * fails, they all go on: a jump of the time is better than TSCs that differ.
++ */
++static void kvm_tsc_vm_state_change(void *opaque, bool running, RunState state)
++{
++    static bool stopped;
++    CPUX86State *env;
++    uint64_t tsc = 0;
++    int ret;
++
++    if (!first_cpu || (running && !stopped)) {
++        return;
++    }
++    env = &X86_CPU(first_cpu)->env;
++    ret = kvm_access_tsc(first_cpu, KVM_GET_MSRS, &tsc);
++    stopped = !running && ret == 0;
++    if (stopped) {
++        /* A reset, or a snapshot that is loaded now, sets env->tsc anew. */
++        env->tsc = tsc;
++        env->tsc_valid = true;
++    } else if (ret == 0) {
++        ret = kvm_move_tscs_back(tsc - env->tsc);
++    }
++    if (ret < 0) {
++        warn_report("kvm: the TSC goes on while the VM is stopped: %s",
++                    strerror(-ret));
++    }
++}
++
+ static void cpu_update_state(void *opaque, bool running, RunState state)
+ {
+     CPUX86State *env = opaque;
+@@ -3258,6 +3369,10 @@ int kvm_arch_init(MachineState *ms, KVMState *s)
+ 
+     hv_vpindex_settable = kvm_check_extension(s, KVM_CAP_HYPERV_VP_INDEX);
+ 
++    if (kvm_check_extension(s, KVM_CAP_VCPU_ATTRIBUTES) > 0) {
++        qemu_add_vm_change_state_handler(kvm_tsc_vm_state_change, NULL);
++    }
++
+     ret = kvm_vm_enable_exception_payload(s);
+     if (ret < 0) {
+         return ret;

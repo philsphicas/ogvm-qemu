@@ -55,6 +55,15 @@
     bne     fail
     .endm
 
+    @ Change the first \n registers.
+    .macro  busy n
+    .irp    i, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
+    .if     \i < \n
+    add     r\i, r\i, #1
+    .endif
+    .endr
+    .endm
+
     .macro signal phase
     dmb     ish
     mov     r0, #\phase
@@ -1745,6 +1754,46 @@ program_done:
     ldr     r0, =0x9003ef6d
     cmp     r7, r0
     bne     fail
+
+    @ Do ADCS and SBCS in blocks that need their operands and up to ten more
+    @ registers again after that. If the host has no register left, it keeps
+    @ parts of the flags in memory.
+    mov     r11, #32
+2:
+    .irp    n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+    mov     r10, #0
+    mvn     r12, #0x80000000
+    isb
+    busy    \n
+    cmp     r10, r10
+    adcs    lr, r12, r10
+    busy    \n
+    add     r10, r10, #1
+    add     r12, r12, #1
+    mrs     lr, cpsr
+    lsr     lr, lr, #28
+    cmp     lr, #9                   @ N and V
+    bne     fail
+    mov     r10, #0                  @ r12 is 0x80000000
+    isb
+    busy    \n
+    cmn     r10, r10
+    sbcs    lr, r12, r10
+    busy    \n
+    add     r10, r10, #1
+    add     r12, r12, #1
+    mrs     lr, cpsr
+    lsr     lr, lr, #28
+    cmp     lr, #3                   @ C and V
+    bne     fail
+    .endr
+    subs    r11, r11, #1
+    bne     2b
+    ldr     r10, =phase
+    mov     r11, #UART
+    b       1f
+    .ltorg
+1:
 
     @ Take each of five conditional branches in a row, and none of them.
     mov     r6, #4

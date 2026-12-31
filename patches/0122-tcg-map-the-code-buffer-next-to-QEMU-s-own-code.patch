@@ -1,0 +1,86 @@
+tcg: map the code buffer next to QEMU's own code
+
+On Linux, the code buffer is usually more than 2 GiB away from QEMU's own
+code. So when translated code calls a C function, it has to load the address
+from memory. The CPU remembers where a call goes, but translated code has far
+more calls than it can remember. Then it waits for that load, which is often
+not in the cache either.
+
+Map the buffer directly below the executable, where there is nothing else on
+x86-64, and the pool for cold parts below that. Then nearly all calls are
+direct. If there is something, or if the buffer is larger than 1 GiB, take any
+address as before.
+---
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -572,6 +572,28 @@ size_t tcg_cold_size(void)
+     return cold.used * COLD_CHUNK;
+ }
+ 
++/* The linker defines this. */
++extern const char __executable_start[];
++
++/* Map @size bytes that end at @end, or return MAP_FAILED if that is in use. */
++static void *mmap_below(void *end, size_t size, int prot, int flags)
++{
++#ifdef MAP_FIXED_NOREPLACE
++    void *want = end - size, *p;
++
++    if ((uintptr_t)end <= size + GiB) {
++        return MAP_FAILED;
++    }
++    p = mmap(want, size, prot, flags | MAP_FIXED_NOREPLACE, -1, 0);
++    if (p == MAP_FAILED || p == want) {
++        return p;
++    }
++    /* Before Linux 4.17, the address is only a hint. */
++    munmap(p, size);
++#endif
++    return MAP_FAILED;
++}
++
+ /* Call as soon as code_gen_buffer is mapped: the pool must be next to it. */
+ static void tcg_cold_init(unsigned max_cpus)
+ {
+@@ -584,8 +606,12 @@ static void tcg_cold_init(unsigned max_cpus)
+         region.total_size / tcg_n_regions(region.total_size, max_cpus) < MiB) {
+         return;
+     }
+-    p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    p = mmap_below(code, size, PROT_READ | PROT_WRITE | PROT_EXEC,
++                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE);
++    if (p == MAP_FAILED) {
++        p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
++                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    }
+     if (p == MAP_FAILED) {
+         warn_report("cannot map a pool for the cold parts of blocks");
+         return;
+@@ -711,9 +737,24 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
+ static int alloc_code_gen_buffer_anon(size_t size, int prot,
+                                       int flags, Error **errp)
+ {
+-    void *buf;
++    void *buf = MAP_FAILED;
+ 
+-    buf = mmap(NULL, size, prot, flags, -1, 0);
++#if defined(TCG_COLD_PARTS) && defined(CONFIG_LINUX)
++    /*
++     * If a helper is less than 2 GiB away, translated code can call it
++     * directly. Otherwise it has to load the address, and until it has it,
++     * the CPU often does not know where to go on. Below the executable there
++     * is room. The heap is above it.
++     */
++    if (size <= GiB) {
++        buf = mmap_below((void *)QEMU_ALIGN_DOWN((uintptr_t)__executable_start -
++                                                 16 * MiB, 2 * MiB),
++                         size, prot, flags);
++    }
++#endif
++    if (buf == MAP_FAILED) {
++        buf = mmap(NULL, size, prot, flags, -1, 0);
++    }
+     if (buf == MAP_FAILED) {
+         error_setg_errno(errp, errno,
+                          "allocate %zu bytes for jit buffer", size);

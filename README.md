@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-eight patches, built
+ogvm's QEMU: upstream QEMU 10.0.16 plus ninety-four patches, built
 reproducibly as a portable Linux x86_64 binary archive. ogvm's container image
 holds the build that ogvm pins, and ogvm checks it against the pinned SHA256
 sums before each run. It runs every VM and every disk image operation with this
@@ -121,6 +121,12 @@ name. The last build with that board is `9.2.4-4c3e68a5c561`, of release `v3`.
 | 0108 | Let the interpreter run the Neon instructions that `qemu-user` generates most often for SSE code. |
 | 0109 | Fix an upstream bug, as QEMU 10.1 does: if a vCPU changed a branch while another one was translating it, the guest could run a mix of the old and the new branch. |
 | 0110 | Fix an upstream bug: QEMU did not clear the memory of a TPM's Physical Presence Interface (PPI). What was in it by chance could make QEMU clear all of an x86 guest's RAM at its start and at each reset. With 8 GiB, that took about 14 seconds. |
+| 0111 | Fix an upstream bug: at the start or a reset, QEMU could give the vCPUs of an x86 guest under KVM different time stamp counters (TSCs) if the host stalled for a second or more just then. The guest's time then jumped back and forth. |
+| 0112 | Let the TSC of an x86 guest under KVM stand still while QEMU has stopped the VM, as QEMU's timers do. Otherwise, a guest that tells the time by it sees the whole stop pass at once when it runs again. |
+| 0120 | Get huge pages for the RAM of a guest and for translated code even if the host has them turned off. See [Huge pages](#huge-pages). |
+| 0121 | Read the C and V flags of an ARM guest as one byte each, which is how the host's CPU stores them. If a block read four, the CPU had to wait for the store. |
+| 0122 | Put the code buffer next to QEMU's own code, so that translated code can call C functions directly instead of loading their addresses first. |
+| 0123 | If the TLB of 0078 has no entry for an access, load what is needed for that into the host's cache at once, instead of one after the other. |
 
 ### ARM translation tradeoffs
 
@@ -169,6 +175,11 @@ name. The last build with that board is `9.2.4-4c3e68a5c561`, of release `v3`.
   it looks at registers in the CPU state, or can raise an exception, it must
   not have `TCG_CALL_NO_RWG`, and in the second case also not
   `TCG_CALL_NO_SIDE_EFFECTS`. 0085 corrects two that had the first of these.
+- **Calls of C functions.** With 0122, the code buffer is directly below QEMU's
+  own code. The place of both is still random, but whoever knows where one of
+  them is also knows roughly where the other one is. If something else is there,
+  or if `tb-size` is more than 1024, the buffer goes to any other place, as
+  before. This also applies to x86 guests under TCG.
 - **Floating-point unit.** Linux switches VFP off when it switches to another
   thread, and on again when that thread first uses it. Upstream QEMU
   translates a block separately for both states, whether it uses VFP or not.
@@ -357,11 +368,20 @@ name. The last build with that board is `9.2.4-4c3e68a5c561`, of release `v3`.
   runs under KVM when a device or a debugger writes to memory whose writes are
   logged.
 - **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037, 0038,
-  0067, 0074, 0085, 0097, 0098, 0103, 0109 and 0110 fix. The fix in 0037 is
+  0067, 0074, 0085, 0097, 0098, 0103 and 0109 to 0111 fix. The fix in 0037 is
   compiled only into `qemu-system-arm`. `qemu-system-x86_64` still has that
   fault, but only under TCG, not under KVM. It has the fix in 0038 since 0097,
-  and the one in 0031 since 0100. 0110 matters only for x86 guests, also under
-  KVM: the TPM of `virt-8.2` has no PPI.
+  and the one in 0031 since 0100. 0110 and 0111 matter only for x86 guests,
+  0110 also under KVM and 0111 only there: the TPM of `virt-8.2` has no PPI,
+  and an ARM CPU no TSC.
+- **Time during a stop.** Since 0112, the clocks by which an x86 guest usually
+  tells the time stand still while the VM is stopped. Only the real-time clock
+  (RTC) goes on. So the guest's time is behind by the length of the stop
+  afterwards, until NTP or the like corrects it. For the TSC, that needs Linux
+  5.16 or later on the host. On older hosts, it goes on, and the guest sees the
+  stop pass at once. So does a guest that waits after an incoming migration, or
+  whose snapshot is loaded at the start with `-S -loadvm`, for the time until it
+  runs.
 - **Writes to code.** With 0097, a write to code can still be missed if
   another vCPU translates that code after the store has looked at the TLB, but
   before it writes. These are only a few host instructions, so that hardly
@@ -374,10 +394,82 @@ name. The last build with that board is `9.2.4-4c3e68a5c561`, of release `v3`.
   has this fault, too, but only if the page already has another block. Since
   0097, the first one is enough.
 
+## Huge pages
+
+QEMU wants to have the RAM of a guest, and the code that it has translated, in
+pages of 2 MiB instead of 4 KiB. Then the host's CPU has to look up far less
+often where a page is. That matters most if the host is a VM itself, because
+each lookup takes longer there.
+
+Linux gives huge pages to a program that asks for them, unless they are turned
+off. Any privileged program can do that for the whole host, and **containers
+with Arista cEOS do it whenever they start**: they write `never` to
+`/sys/kernel/mm/transparent_hugepage/enabled`. In a lab with cEOS, this makes
+all other VMs slower.
+
+**So this build gets huge pages even where they are turned off.** While the
+setting is `never`, a thread of QEMU moves memory that is in use into huge
+pages (0120). It uses `MADV_COLLAPSE`, which Linux has since 6.1 and which does
+not depend on the setting. With `madvise` or `always`, QEMU only asks for huge
+pages, as before.
+
+This is how long ogvm's VMs took, in seconds, on a PC that has huge pages turned
+off (`never`): first with the build of `v8`, then with this one. On the busy PC,
+it was an earlier state of the patches.
+
+| | Busy PC | Quiet PC |
+|---|---:|---:|
+| OM2248-10G, first setup | 640 → 404 | 445 → 264 |
+| OM2248-10G, start after that | 132 → 94 | 72 → 68 |
+| OM2248-10G, eight everyday commands | 30 → 18 | 10.0 → 5.0 |
+| CM8148-10G, first setup | 305 → 303 | 242 → 231 |
+| CM8148-10G, start after that | 62 → 58 | 56 → 52 |
+| CM8148-10G, eight everyday commands | 5.1 → 4.5 | 4.8 → 4.1 |
+
+These are means of two to eight pairs of VMs with firmware 26.11.1. On the busy
+PC, other VMs and builds ran at the same time. On the quiet PC, the starts and
+the CM8148-10G's first setups are too close together to be sure of a difference.
+There, about 48 s of the gain in the OM2248-10G's first setup come from ogvm's
+new settings for its clock. For the CM8148-10G, 0121 to 0123 count as well: with
+0120 alone, its commands took 4.7 s on the busy PC.
+
+**With `madvise`, the gain is small,** because the memory is in huge pages anyway.
+In single runs on the quiet PC, an OM2248-10G started in 49 s with the build of
+`v8` and in 50 s with this one, and the commands took 5.3 and 4.7 s.
+
+All of this was on WSL 2, where KVM itself runs in a VM. An OM22xx probably gains
+less where it does not.
+
+This is what it costs:
+
+- **Memory.** Linux makes a huge page even if not all of its 2 MiB are in use. In
+  these VMs, that took 2 to 4% more than without huge pages. After an hour of
+  idling, a CM8148-10G used 2,459 MB and an OM2248-10G 1,878 MB. With
+  `madvise`, it would have been about the same.
+- **Other VMs.** Linux may move memory to make huge pages. On WSL 2, this
+  temporarily slowed other KVM guests that have no huge pages, for example those
+  of an older ogvm.
+- **CPU time.** The thread needed 5 to 10 seconds for each start. It has a lower
+  priority than the rest of QEMU, and rests three times as long as it works. In a
+  VM that is idle, it looks for new memory every 32 seconds.
+
+**With fragmented memory, there is no gain:** if the host has no free huge
+pages, a VM is as slow as without this. That can last for minutes, above all if
+most of the memory holds cached files. The thread keeps trying, at least every
+32 seconds, and goes on as soon as the kernel has free huge pages again.
+
+The thread does nothing if the host merges equal pages of its VMs (KSM), because
+huge pages would undo that. It also leaves memory alone that is shared or comes
+from a file.
+
+**To prevent it for a VM**, set `QEMU_HUGE_PAGES=host` in the environment of
+QEMU. Then only the setting of the host counts. ogvm passes its environment on,
+so for a VM in a container, add `-e QEMU_HUGE_PAGES=host` to `docker run`.
+
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-8eb58aac42da`. The archive's full SHA256 is in
+`10.0.16-71b08ea5a7a0`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -471,10 +563,11 @@ packages:
   time read, written and executed from both privilege levels. The guest also
   accesses the registers of user mode from FIQ and supervisor mode, makes a
   system call in an IT block, and moves pairs of words that are not at a
-  multiple of 8. A load faults far into a long block. The guest also stores
-  words at any address around the end of a page, writes to a page with code
-  through three addresses, also with `STREX`, and lets the two CPUs wait for an
-  interrupt from each other 200 times. After that, both add to the same number
+  multiple of 8. A load faults far into a long block. `ADCS` and `SBCS` set the
+  flags in blocks that need more registers than the host has. The guest also
+  stores words at any address around the end of a page, writes to a page with
+  code through three addresses, also with `STREX`, and lets the two CPUs wait for
+  an interrupt from each other 200 times. After that, both add to the same number
   at the same time. CPU 0 overwrites an instruction 1,152 times while CPU 1
   runs it. Each time, once the cache maintenance is complete, CPU 1 has to run
   the new one. At first, a function returns to this instruction. Later, its
@@ -509,7 +602,9 @@ packages:
   instructions have to be undefined in ARM and Thumb state, and their
   neighbors still have to work;
 - it boots a [Cortex-M3 guest](tests/arm-m.s) on `mps2-an385`. It traps
-  divisions by zero, and checks the registers that the exception saves.
+  divisions by zero, and checks the registers that the exception saves;
+- if the host has huge pages turned off, it checks that both programs get some
+  all the same, but none with `QEMU_HUGE_PAGES=host`.
 
 The archive ships what ogvm runs:
 
@@ -533,6 +628,7 @@ makes the TAP devices of its VMs itself, so QEMU needs no helper for them.
 | `scripts/container-build.sh` | Fetches and verifies the upstream tarball, then runs `build.sh` in the toolchain container. |
 | `scripts/build-id.sh` | Prints the build id. |
 | `scripts/check-portable.sh` | The clean-distribution check described above. |
+| `scripts/check-tsc.sh` | Checks under KVM, with `tests/kvm-tsc.c`, that the vCPUs of an x86 guest have the same TSC after a start or a reset, and that it stands still while the VM is stopped. |
 | `scripts/deps-source.sh` | Fetches the exact Ubuntu sources of the statically linked libraries. |
 | `expected.sha256` | The archive the current inputs must reproduce. CI fails on any difference. |
 
@@ -553,6 +649,7 @@ guest OS nor appliance firmware is needed.
 scripts/container-build.sh out
 (cd out && sha256sum -c ../expected.sha256)
 scripts/check-portable.sh out
+scripts/check-tsc.sh out
 ```
 
 The build uses all visible CPUs by default. To limit parallelism and
@@ -592,7 +689,7 @@ archive, which contains the tag, and the SHA256 sums of the archive and of
    `scripts/build-id.sh` then prints a new id.
 2. Build twice and check that the archives match: `scripts/container-build.sh
    out/a` and `out/b`.
-3. Run `scripts/check-portable.sh out/a`.
+3. Run `scripts/check-portable.sh out/a` and `scripts/check-tsc.sh out/a`.
 4. Record the archive's SHA256 in `expected.sha256` and update the build
    id and compatibility notes above. Publishing a release and changing
    ogvm's pin are separate steps.

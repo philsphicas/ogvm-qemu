@@ -1,0 +1,52 @@
+accel/tcg: prefetch what a miss in the flat TLB needs
+
+After a miss, the data are rarely in the cache, and neither are the dirty bits
+of the page or the note about which virtual page stores to it. The slow path
+got one after the other, because nothing after taking the lock starts before
+that has finished. Ask for all of them as soon as the page is known.
+---
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -2539,6 +2539,18 @@ static void *flat_lookup(CPUState *cpu, int mmu_idx, vaddr addr, MemOp memop,
+         return NULL;
+     }
+ 
++    /*
++     * The cache rarely has the data or what is needed to make the entry. Get
++     * all of that at once, because nothing goes ahead of taking the lock.
++     */
++    __builtin_prefetch(flat_ram.host + ofs);
++    if (full.prot & PAGE_WRITE) {
++        cpu_physical_memory_prefetch_dirty(flat_ram.addr + ofs);
++        __builtin_prefetch(&flat_owner(cpu)->flat_log[level]->
++                           stored_by[ofs >> 12], 1);
++    }
++    __builtin_prefetch(&flat->store[page], 1);
++
+     /* As in tlb_set_page_full(). */
+     qemu_spin_lock(&tlb->c.lock);
+     store = (full.prot & PAGE_WRITE) &&
+--- a/include/exec/ram_addr.h
++++ b/include/exec/ram_addr.h
+@@ -242,6 +242,21 @@ static inline bool cpu_physical_memory_get_dirty_flag(ram_addr_t addr,
+     return cpu_physical_memory_get_dirty(addr, 1, client);
+ }
+ 
++/* cpu_physical_memory_is_clean(@addr) comes soon: get what it needs. */
++static inline void cpu_physical_memory_prefetch_dirty(ram_addr_t addr)
++{
++    unsigned long page = addr >> TARGET_PAGE_BITS;
++    unsigned long idx = page / DIRTY_MEMORY_BLOCK_SIZE;
++    unsigned long offset = page % DIRTY_MEMORY_BLOCK_SIZE;
++
++    RCU_READ_LOCK_GUARD();
++
++    for (unsigned int client = 0; client < DIRTY_MEMORY_NUM; client++) {
++        __builtin_prefetch(&qatomic_rcu_read(&ram_list.dirty_memory[client])
++                           ->blocks[idx][BIT_WORD(offset)]);
++    }
++}
++
+ /*
+  * Equivalent to !(VGA && CODE && MIGRATION) dirty for the single page
+  * containing @addr, under one RCU section and without three bitmap scans.

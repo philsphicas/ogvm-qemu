@@ -13,6 +13,8 @@
 #   - runs the ARM test on virt-8.2 with MTTCG and two fallback modes, and its
 #     Hyp mode stage;
 #   - runs the Cortex-M test on mps2-an385;
+#   - if the host has huge pages turned off, checks that both programs get some
+#     all the same, unless QEMU_HUGE_PAGES=host is set;
 #   - runs qemu-img and qemu-io as ogvm does: convert a raw image to qcow2,
 #     check it, read its info, copy it back out with dd and write to it.
 # With /dev/kvm available it also boots under KVM.
@@ -100,7 +102,49 @@ echo "arm: virt-8.2, cortex-a15 without SDIV, UDIV and VFPv4"
 run_arm -M virt-8.2,highmem=off -cpu cortex-a15,idiv=off,vfpv4=off -m 128 -nodefaults -kernel /qemu/arm-cpu.elf
 echo "arm: mps2-an385, cortex-m3"
 run_arm -M mps2-an385 -monitor none -kernel /qemu/arm-m.elf
+# Prints the number after $1 in file $2.
+number() { grep "^$1" $2 | tr -dc 0-9; }
+# How many MB does $program have in huge pages after up to $1 seconds, or as
+# soon as it has 32? The loader puts 64 MB into the RAM, and the VM is paused.
+huge() {
+	$program -m 256 -display none -nodefaults -S 2>/dev/null &
+	pid=$!
+	for i in $(seq $1); do
+		sleep 1
+		mb=$(($(number AnonHugePages: /proc/$pid/smaps_rollup) / 1024))
+		[ $mb -lt 32 ] || break
+	done
+	kill $pid
+	wait $pid || true
+}
+for program in ${HUGE:+"$x86 -M pc-q35-8.2 -accel tcg -device loader,file=raw,addr=0x1000000,force-raw=on" \
+	"$arm -M virt-8.2,highmem=off -cpu cortex-a15 -device loader,file=raw,addr=0x44000000,force-raw=on"}; do
+	failed=$(number thp_collapse_alloc_failed /proc/vmstat)
+	huge 60
+	if [ $mb -ge 32 ]; then
+		echo "huge pages: $mb MB, although the host has them turned off"
+	elif [ $(number thp_collapse_alloc_failed /proc/vmstat) -gt $failed ]; then
+		echo "huge pages: not checked, because the host has none left"
+	else
+		echo "expected some huge pages, but got $mb MB" >&2; exit 1
+	fi
+	export QEMU_HUGE_PAGES=host
+	huge 5
+	unset QEMU_HUGE_PAGES
+	[ $mb -eq 0 ] || { echo "$mb MB in huge pages despite QEMU_HUGE_PAGES=host" >&2; exit 1; }
+done
 '
+# Linux has MADV_COLLAPSE since 6.1.
+huge=
+if ! grep -q "\[never\]" /sys/kernel/mm/transparent_hugepage/enabled; then
+	echo "huge pages: not checked, because they are not turned off on this host"
+elif [ "$(printf "6.1\n%s\n" "$(uname -r)" | sort -V | head -1)" != 6.1 ]; then
+	echo "huge pages: not checked, because Linux is older than 6.1"
+elif grep -qs "^1" /sys/kernel/mm/ksm/run; then
+	echo "huge pages: not checked, because this host merges equal pages (KSM)"
+else
+	huge=1
+fi
 cpuset=()
 [ -z "${OGVM_QEMU_CPUSET:-}" ] || cpuset=(--cpuset-cpus "$OGVM_QEMU_CPUSET")
 for image in "${images[@]}"; do
@@ -108,5 +152,5 @@ for image in "${images[@]}"; do
 	accels=
 	[ ${#kvm[@]} -gt 0 ] && accels=kvm
 	"$runtime" run --rm --network=none --user 65534:65534 "${cpuset[@]}" "${kvm[@]}" ${kvm:+--group-add "$(stat -c %g /dev/kvm)"} \
-		-e ACCELS="$accels" -v "$extracted:/qemu:ro" "$image" sh -c "$check"
+		-e ACCELS="$accels" -e HUGE="$huge" -v "$extracted:/qemu:ro" "$image" sh -c "$check"
 done

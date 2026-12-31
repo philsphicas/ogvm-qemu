@@ -1,0 +1,68 @@
+target/i386: give all vCPUs the same TSC at a reset
+
+A reset writes 1 to the TSC of each vCPU. KVM does not take that literally: if
+the last write to the TSC of a vCPU was less than a second ago, it takes the
+difference for the time that QEMU needed, and gives the vCPU the same TSC
+offset as the last one. But if the host stalls for longer between two vCPUs,
+the TSC really starts at 1 again. It then stays behind the others by that time
+until the next reset.
+
+Linux does not notice that if it trusts the TSC, either because it was told
+to with tsc=reliable, or because the CPU has an invariant TSC and
+TSC_ADJUST. It then only compares TSC_ADJUST between the CPUs of a package,
+and that is 0 on all of them. The guest's time goes back whenever a program
+moves to such a vCPU.
+
+QEMU writes 1 since commit 5286c3662294 ("target/i386: properly reset TSC on
+reset"), because KVM takes 0 for the TSC of a new vCPU, and gives it the TSC
+of the others. For all vCPUs but the first, that is just what is needed. A
+reset writes the registers of the first one first. So let that one start at 1,
+and write 0 to the others.
+
+Do the same for vCPUs that were unplugged, which QEMU keeps for later. A reset
+writes their TSCs right after that of the first vCPU. After a stall in
+between, the vCPUs in use got in step with the unplugged one, but not with the
+first.
+
+With a delay of 1.5 seconds before the write for the last of four vCPUs, its
+TSC was 1.56 seconds behind after the start, and 1.50 seconds after a reset of
+the running VM. In a Linux guest with tsc=reliable that read the time on its
+vCPUs in turn, it went back in 8.5 of 25.7 million readings. With this patch,
+all four vCPUs had the same offset after the start and after resets of the
+running and of the stopped VM, and the time never went back, in 37 million
+readings. The same delay before the write for an unplugged vCPU left the first
+one 1.5 seconds apart from the others, and no longer does. Such a delay is
+rare: in 100 starts on a busy host, two of these writes were at most 8 ms
+apart.
+---
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -7563,9 +7563,15 @@ static void x86_cpu_reset_hold(Object *obj, ResetType type)
+         /*
+          * KVM handles TSC = 0 specially and thinks we are hot-plugging
+          * a new CPU, use 1 instead to force a reset.
++         *
++         * But only for the first vCPU. KVM puts another one in step with it
++         * if its TSC is set less than a second later. If the host stalls for
++         * longer in between, a vCPU that gets 1, too, stays behind for good.
++         * With 0, KVM puts it in step however long that took, and a reset
++         * writes the registers of the first vCPU first.
+          */
+         if (env->tsc != 0) {
+-            env->tsc = 1;
++            env->tsc = cs == first_cpu;
+         }
+     } else {
+         env->tsc = 0;
+--- a/target/i386/kvm/kvm.c
++++ b/target/i386/kvm/kvm.c
+@@ -2435,7 +2435,8 @@ void kvm_arch_reset_parked_vcpu(unsigned long vcpu_id, int kvm_fd)
+ 
+     msrs = g_malloc0(sizeof(*msrs) + sizeof(msrs->entries[0]));
+     msrs->entries[0].index = MSR_IA32_TSC;
+-    msrs->entries[0].data = 1; /* match the value in x86_cpu_reset() */
++    /* Like any vCPU but the first, see x86_cpu_reset_hold(). */
++    msrs->entries[0].data = 0;
+     msrs->nmsrs++;
+ 
+     if (ioctl(kvm_fd, KVM_SET_MSRS, msrs) != 1) {
