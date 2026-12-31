@@ -21,7 +21,10 @@ jobs:
       - name: Check the build reproduces the recorded hash
         run: cd out && sha256sum -c ../expected.sha256
       - name: Check it runs on clean distributions
-        run: scripts/check-portable.sh out
+        run: |
+          # One of the checks is for hosts that have huge pages turned off.
+          echo never | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          scripts/check-portable.sh out
       - name: Check the time stamp counters of a guest under KVM
         run: |
           sudo chmod 0666 /dev/kvm

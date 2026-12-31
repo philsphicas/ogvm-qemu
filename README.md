@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus ninety patches, built
+ogvm's QEMU: upstream QEMU 10.0.16 plus ninety-one patches, built
 reproducibly as a portable Linux x86_64 binary archive. ogvm's container image
 holds the build that ogvm pins, and ogvm checks it against the pinned SHA256
 sums before each run. It runs every VM and every disk image operation with this
@@ -123,6 +123,7 @@ name. The last build with that board is `9.2.4-4c3e68a5c561`, of release `v3`.
 | 0110 | Fix an upstream bug: QEMU did not clear the memory of a TPM's Physical Presence Interface (PPI). What was in it by chance could make QEMU clear all of an x86 guest's RAM at its start and at each reset. With 8 GiB, that took about 14 seconds. |
 | 0111 | Fix an upstream bug: at the start or a reset, QEMU could give the vCPUs of an x86 guest under KVM different time stamp counters (TSCs) if the host stalled for a second or more just then. The guest's time then jumped back and forth. |
 | 0112 | Let the TSC of an x86 guest under KVM stand still while QEMU has stopped the VM, as QEMU's timers do. Otherwise, a guest that tells the time by it sees the whole stop pass at once when it runs again. |
+| 0120 | Get huge pages for the RAM of a guest and for translated code even if the host has them turned off. See [Huge pages](#huge-pages). |
 
 ### ARM translation tradeoffs
 
@@ -385,10 +386,70 @@ name. The last build with that board is `9.2.4-4c3e68a5c561`, of release `v3`.
   has this fault, too, but only if the page already has another block. Since
   0097, the first one is enough.
 
+## Huge pages
+
+QEMU wants to have the RAM of a guest, and the code that it has translated, in
+pages of 2 MiB instead of 4 KiB. Then the host's CPU has to look up far less
+often where a page is. That matters most if the host is a VM itself, because
+each lookup takes longer there.
+
+Linux gives huge pages to a program that asks for them, unless they are turned
+off. Any privileged program can do that for the whole host, and **containers
+with Arista cEOS do it whenever they start**: they write `never` to
+`/sys/kernel/mm/transparent_hugepage/enabled`. In a lab with cEOS, this makes
+all other VMs slower.
+
+**So this build gets huge pages even where they are turned off.** While the
+setting is `never`, a thread of QEMU moves memory that is in use into huge
+pages (0120). It uses `MADV_COLLAPSE`, which Linux has since 6.1 and which does
+not depend on the setting. With `madvise` or `always`, QEMU only asks for huge
+pages, as before.
+
+This is how long ogvm's VMs took with the build of `v8` and with an earlier state
+of 0120 alone, on a busy PC that has huge pages turned off (`never`):
+
+| | Seconds |
+|---|---:|
+| OM2248-10G, first setup | 640 → 404 |
+| OM2248-10G, start after that | 132 → 94 |
+| OM2248-10G, eight everyday commands | 30 → 18 |
+| CM8148-10G, start | 61 → 58 |
+| CM8148-10G, eight everyday commands | 5.2 → 4.7 |
+
+These are means of three to eight pairs of VMs with firmware 26.11.1. It was on
+WSL 2, where KVM itself runs in a VM. An OM22xx probably gains less where it does
+not.
+
+This is what it costs:
+
+- **Memory.** Linux makes a huge page even if not all of its 2 MiB are in use. In
+  these VMs, that took 2 to 4% more than without huge pages. After an hour of
+  idling, a CM8148-10G used 2,459 MB and an OM2248-10G 1,878 MB. With
+  `madvise`, it would have been about the same.
+- **Other VMs.** Linux may move memory to make huge pages. On WSL 2, this
+  temporarily slowed other KVM guests that have no huge pages, for example those
+  of an older ogvm.
+- **CPU time.** The thread needed 5 to 10 seconds for each start. It has a lower
+  priority than the rest of QEMU, and rests three times as long as it works. In a
+  VM that is idle, it looks for new memory every 32 seconds.
+
+**With fragmented memory, there is no gain:** if the host has no free huge
+pages, a VM is as slow as without this. That can last for minutes, above all if
+most of the memory holds cached files. The thread keeps trying, at least every
+32 seconds, and goes on as soon as the kernel has free huge pages again.
+
+The thread does nothing if the host merges equal pages of its VMs (KSM), because
+huge pages would undo that. It also leaves memory alone that is shared or comes
+from a file.
+
+**To prevent it for a VM**, set `QEMU_HUGE_PAGES=host` in the environment of
+QEMU. Then only the setting of the host counts. ogvm passes its environment on,
+so for a VM in a container, add `-e QEMU_HUGE_PAGES=host` to `docker run`.
+
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-a2ecbd7cdea2`. The archive's full SHA256 is in
+`10.0.16-3fe628f7cac8`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -520,7 +581,9 @@ packages:
   instructions have to be undefined in ARM and Thumb state, and their
   neighbors still have to work;
 - it boots a [Cortex-M3 guest](tests/arm-m.s) on `mps2-an385`. It traps
-  divisions by zero, and checks the registers that the exception saves.
+  divisions by zero, and checks the registers that the exception saves;
+- if the host has huge pages turned off, it checks that both programs get some
+  all the same, but none with `QEMU_HUGE_PAGES=host`.
 
 The archive ships what ogvm runs:
 

@@ -1,0 +1,454 @@
+system: get huge pages even if the host has them turned off
+
+QEMU asks for transparent huge pages with MADV_HUGEPAGE, for the RAM of the
+guest and for code that TCG has translated. The kernel ignores that if
+/sys/kernel/mm/transparent_hugepage/enabled says "never". Any privileged
+program can set that for the whole host, and a container with Arista cEOS
+does so whenever it starts. With 4 KiB pages, the host CPU misses in its TLB
+far more often, and each miss takes longer if KVM runs in a VM itself.
+
+MADV_COLLAPSE does not depend on this setting. It moves what is in use of a
+2 MiB area into one huge page. As long as the setting is "never", let a
+thread do that for all memory that should have huge pages. It begins with the
+smallest areas, because the TLB and the translated code are used far more than
+most of the RAM.
+
+The vCPUs go first, but the thread does not have the lowest priority. With
+that, it got much less done on a busy host, and guests even started more slowly
+than without it, probably because it had to wait for a CPU while it held a lock
+that the vCPUs needed.
+
+After each huge page, the thread rests three times as long as that has taken.
+That is longer on a busy host, so that it takes less from the vCPUs there. If a
+pass over the memory has made any huge pages, the next one comes after a
+second, and otherwise after twice the time as before, up to 32 seconds. A pass
+ends as soon as the host has no huge page left, or the cgroup has reached its
+limit, because the kernel can spend hundreds of milliseconds on an attempt
+then, in vain.
+
+An area that nobody has used yet stays as it is. So the VM needs about as much
+memory as with "madvise", where the first use of an area takes a whole huge
+page. The thread asks mincore() whether an area is in use. MADV_COLLAPSE would
+tell that, too, but it first waits until all CPUs have emptied their lists of
+new pages. For 8 GiB, that took up to six seconds on a busy host.
+
+Only do this for private memory that QEMU has allocated itself. Shared memory
+has a setting of its own, which is normally "never", and would take more
+memory than that allows. Memory from elsewhere (RAM_PREALLOC) can be unmapped
+while the thread still looks at it, for example by VFIO.
+
+With "madvise" or "always", the thread only looks at the setting. It also
+leaves the memory alone while the host merges equal pages (KSM), because huge
+pages would undo that. It ends if Linux does not have MADV_COLLAPSE, as before
+6.1, or if huge pages are forbidden for the process. QEMU_HUGE_PAGES=host in
+the environment leaves everything to the setting.
+---
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -51,9 +51,9 @@
+ #ifdef ARM_TCG_FLAT_TLB
+ #include <sys/syscall.h>
+ #include "qemu/bitops.h"
+-#include "qemu/madvise.h"
+ #include "qemu/memalign.h"
+ #include "qemu/units.h"
++#include "system/huge-pages.h"
+ #endif
+ 
+ /* DEBUG defines, enable DEBUG_TLB_LOG to log to the CPU_LOG_MMU target */
+@@ -296,7 +296,10 @@ typedef struct ARMFlatOwner {
+ 
+ static void arm_flat_owner_free(void *obj)
+ {
+-    qemu_vfree(container_of((ARMCPU *)obj, ARMFlatOwner, cpu));
++    ARMFlatOwner *owner = container_of((ARMCPU *)obj, ARMFlatOwner, cpu);
++
++    qemu_forget_huge_pages(owner, offsetof(ARMFlatOwner, cpu));
++    qemu_vfree(owner);
+ }
+ 
+ Object *arm_tcg_new_virt_a15(void)
+@@ -311,8 +314,7 @@ Object *arm_tcg_new_virt_a15(void)
+     QEMU_BUILD_BUG_ON(__alignof__(ARMFlatOwner) > 2 * MiB);
+ 
+     owner = qemu_try_memalign(2 * MiB, sizeof(*owner));
+-    if (!owner || qemu_madvise(owner, offsetof(ARMFlatOwner, cpu),
+-                               QEMU_MADV_HUGEPAGE)) {
++    if (!owner || qemu_want_huge_pages(owner, offsetof(ARMFlatOwner, cpu))) {
+         qemu_vfree(owner);
+         warn_report("Cannot allocate ARM flat TLB; using the dynamic TLB");
+         return object_new(type);
+--- /dev/null
++++ b/include/system/huge-pages.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Huge pages, also on a host that has them turned off
++ */
++#ifndef SYSTEM_HUGE_PAGES_H
++#define SYSTEM_HUGE_PAGES_H
++
++/**
++ * qemu_want_huge_pages: ask for huge pages
++ * @addr: start of the memory, which has to be private and not from a file
++ * @len: its size
++ *
++ * Do as qemu_madvise(QEMU_MADV_HUGEPAGE), with the same result. If the host
++ * has transparent huge pages turned off, get them all the same, but later and
++ * only for memory that is in use. Call qemu_forget_huge_pages() before the
++ * memory is unmapped.
++ *
++ * Shared memory has a setting of its own, which is normally "never". So it
++ * would take more memory than that setting allows.
++ */
++int qemu_want_huge_pages(void *addr, size_t len);
++
++/* What is in this memory need not be in huge pages any more. */
++void qemu_forget_huge_pages(void *addr, size_t len);
++
++#endif
+--- /dev/null
++++ b/system/huge-pages.c
+@@ -0,0 +1,246 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Huge pages on a host that has them turned off
++ *
++ * With 4 KiB pages, the host CPU spends a lot of time on misses in its TLB. So
++ * QEMU asks for huge pages with MADV_HUGEPAGE, for the RAM of the guest and for
++ * code that TCG has translated. The kernel ignores that if its setting says
++ * "never", and any privileged program can change that for the whole host. A
++ * container with Arista cEOS does so whenever it starts.
++ *
++ * MADV_COLLAPSE does not depend on the setting. It moves what is in use of a
++ * 2 MiB area into one huge page. As long as the setting is "never", a thread
++ * does this every now and then. Areas that nobody has used yet stay as they
++ * are, so that the guest does not need much more memory.
++ *
++ * QEMU_HUGE_PAGES=host in the environment leaves all of this to the setting.
++ */
++#include "qemu/osdep.h"
++#include "qemu/madvise.h"
++#include "system/huge-pages.h"
++
++#ifdef CONFIG_LINUX
++#include "qemu/bitmap.h"
++#include "qemu/lockable.h"
++#include "qemu/thread.h"
++#include "qemu/units.h"
++#include <sys/mman.h>
++#include <sys/resource.h>
++
++#ifndef MADV_COLLAPSE
++#define MADV_COLLAPSE   25              /* since Linux 6.1 */
++#endif
++
++#define SETTING         "/sys/kernel/mm/transparent_hugepage/enabled"
++#define KSM             "/sys/kernel/mm/ksm/run"
++/* Where they are larger, collapse_works() returns false. */
++#define HUGE_PAGE       (2 * MiB)
++
++/*
++ * Let the vCPUs go first, but not by far. With the lowest priority, the thread
++ * got much less done on a busy host, and guests even started more slowly than
++ * without it. It probably had to wait for a CPU while it held a lock of the
++ * kernel that the vCPUs needed.
++ */
++#define NICE            5
++
++/* The longest time between two passes, in seconds */
++#define MAX_WAIT        32
++
++typedef struct HugeRange {
++    char *start;
++    unsigned long n;                    /* in huge pages */
++    /* A bit for each. If the kernel splits one again, it stays like that. */
++    unsigned long *done;
++} HugeRange;
++
++static QemuMutex ranges_lock;
++static GArray *ranges;
++
++static void __attribute__((__constructor__)) huge_pages_init(void)
++{
++    qemu_mutex_init(&ranges_lock);
++}
++
++/*
++ * Are huge pages turned off? If the host merges equal pages of its VMs (KSM),
++ * leave it at that: huge pages would undo it, and take more memory.
++ */
++static bool turned_off(void)
++{
++    g_autofree char *val = NULL;
++    g_autofree char *ksm = NULL;
++
++    return g_file_get_contents(SETTING, &val, NULL, NULL) &&
++           strstr(val, "[never]") &&
++           !(g_file_get_contents(KSM, &ksm, NULL, NULL) && ksm[0] == '1');
++}
++
++/* Is it there, and allowed for this process? See PR_SET_THP_DISABLE. */
++static bool collapse_works(void)
++{
++    char *map = mmap(NULL, 2 * HUGE_PAGE, PROT_READ | PROT_WRITE,
++                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    char *page = QEMU_ALIGN_PTR_UP(map, HUGE_PAGE);
++    bool ret;
++
++    if (map == MAP_FAILED) {
++        return false;
++    }
++    *page = 1;
++    ret = madvise(page, HUGE_PAGE, MADV_COLLAPSE) == 0 || errno != EINVAL;
++    munmap(map, 2 * HUGE_PAGE);
++    return ret;
++}
++
++/*
++ * Is anything of this area in use? MADV_COLLAPSE would find that out as well.
++ * But first, it makes all CPUs empty their lists of new pages, and waits for
++ * them. On a busy host, that takes a millisecond on average, for each of the
++ * thousands of areas that a guest has never used.
++ */
++static bool in_use(char *area)
++{
++    unsigned char vec[HUGE_PAGE / (4 * KiB)];
++
++    if (mincore(area, HUGE_PAGE, vec)) {
++        return false;
++    }
++    for (size_t i = 0; i < sizeof(vec); i++) {
++        if (vec[i] & 1) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/*
++ * Go through all ranges once. Return true if that has made any huge pages.
++ *
++ * If the memory of the host is fragmented, the kernel can spend hundreds of
++ * milliseconds on a huge page that it does not get in the end, and the next
++ * one is not likely to go better. The same is true for a cgroup that has
++ * reached its limit. So give up then.
++ */
++static bool collapse_ranges(void)
++{
++    unsigned long page = 0;
++    bool done = false;
++
++    for (unsigned i = 0;;) {
++        int64_t time = 0;
++        int err = 0;
++
++        WITH_QEMU_LOCK_GUARD(&ranges_lock) {
++            HugeRange *r;
++
++            if (i >= ranges->len) {
++                return done;
++            }
++            r = &g_array_index(ranges, HugeRange, i);
++            page = find_next_zero_bit(r->done, r->n, page);
++            if (page < r->n) {
++                char *area = r->start + page * HUGE_PAGE;
++
++                if (in_use(area)) {
++                    time = g_get_monotonic_time();
++                    err = madvise(area, HUGE_PAGE, MADV_COLLAPSE) ? errno : 0;
++                    time = g_get_monotonic_time() - time;
++                    if (!err) {
++                        set_bit(page, r->done);
++                        done = true;
++                    }
++                }
++                page++;
++            } else {
++                page = 0;
++                i++;
++            }
++        }
++        if (err == ENOMEM || err == EBUSY) {
++            return done;
++        }
++        if (time) {
++            /* On a busy host, this has taken longer. So rest longer, too. */
++            g_usleep(3 * time);
++        }
++    }
++}
++
++static void *huge_pages_thread(void *opaque)
++{
++    const int tid = qemu_get_thread_id();
++    bool works = false;
++    unsigned wait = 1;
++
++    setpriority(PRIO_PROCESS, tid, getpriority(PRIO_PROCESS, tid) + NICE);
++    for (;;) {
++        bool done = false;
++
++        if (turned_off()) {
++            works = works || collapse_works();
++            if (!works) {
++                return NULL;
++            }
++            done = collapse_ranges();
++        }
++        /* A guest needs most of its memory when it starts. */
++        wait = done ? 1 : MIN(2 * wait, MAX_WAIT);
++        g_usleep(wait * G_USEC_PER_SEC);
++    }
++}
++
++static void note_range(void *addr, size_t len)
++{
++    HugeRange r = { .start = QEMU_ALIGN_PTR_UP((char *)addr, HUGE_PAGE) };
++    char *end = QEMU_ALIGN_PTR_DOWN((char *)addr + len, HUGE_PAGE);
++    QemuThread thread;
++    unsigned i = 0;
++
++    if (r.start >= end || !g_strcmp0(getenv("QEMU_HUGE_PAGES"), "host")) {
++        return;
++    }
++    r.n = (end - r.start) / HUGE_PAGE;
++    r.done = bitmap_new(r.n);
++    QEMU_LOCK_GUARD(&ranges_lock);
++    if (!ranges) {
++        ranges = g_array_new(false, false, sizeof(HugeRange));
++        qemu_thread_create(&thread, "huge-pages", huge_pages_thread, NULL,
++                           QEMU_THREAD_DETACHED);
++    }
++    /* Smaller ones first: the TLB and the code are used more than most RAM. */
++    while (i < ranges->len && g_array_index(ranges, HugeRange, i).n <= r.n) {
++        i++;
++    }
++    g_array_insert_val(ranges, i, r);
++}
++
++void qemu_forget_huge_pages(void *addr, size_t len)
++{
++    QEMU_LOCK_GUARD(&ranges_lock);
++    for (unsigned i = ranges ? ranges->len : 0; i-- > 0;) {
++        HugeRange *r = &g_array_index(ranges, HugeRange, i);
++
++        if (r->start >= (char *)addr && r->start < (char *)addr + len) {
++            g_free(r->done);
++            g_array_remove_index(ranges, i);
++        }
++    }
++}
++#else
++void qemu_forget_huge_pages(void *addr, size_t len)
++{
++}
++#endif
++
++int qemu_want_huge_pages(void *addr, size_t len)
++{
++    int ret = qemu_madvise(addr, len, QEMU_MADV_HUGEPAGE);
++
++#ifdef CONFIG_LINUX
++    if (ret == 0) {
++        note_range(addr, len);
++    }
++#endif
++    return ret;
++}
+--- a/system/meson.build
++++ b/system/meson.build
+@@ -15,6 +15,7 @@ system_ss.add(files(
+   'dirtylimit.c',
+   'dma-helpers.c',
+   'globals.c',
++  'huge-pages.c',
+   'memory_mapping.c',
+   'qdev-monitor.c',
+   'qtest.c',
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -39,6 +39,7 @@
+ #include "hw/qdev-core.h"
+ #include "hw/qdev-properties.h"
+ #include "hw/boards.h"
++#include "system/huge-pages.h"
+ #include "system/xen.h"
+ #include "system/kvm.h"
+ #include "system/tcg.h"
+@@ -1946,7 +1947,13 @@ static void ram_block_add(RAMBlock *new_block, Error **errp)
+ 
+     if (new_block->host) {
+         qemu_ram_setup_dump(new_block->host, new_block->max_length);
+-        qemu_madvise(new_block->host, new_block->max_length, QEMU_MADV_HUGEPAGE);
++        if (new_block->fd < 0 &&
++            !(new_block->flags & (RAM_SHARED | RAM_PREALLOC))) {
++            qemu_want_huge_pages(new_block->host, new_block->max_length);
++        } else {
++            qemu_madvise(new_block->host, new_block->max_length,
++                         QEMU_MADV_HUGEPAGE);
++        }
+         /*
+          * MADV_DONTFORK is also needed by KVM in absence of synchronous MMU
+          * Configure it unless the machine is a qtest server, in which case
+@@ -2273,6 +2280,7 @@ void qemu_ram_free(RAMBlock *block)
+     if (block->host) {
+         ram_block_notify_remove(block->host, block->used_length,
+                                 block->max_length);
++        qemu_forget_huge_pages(block->host, block->max_length);
+     }
+ 
+     qemu_mutex_lock_ramlist();
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -35,6 +35,9 @@
+ #include "tcg/cold.h"
+ #include "exec/translation-block.h"
+ #include "tcg-internal.h"
++#ifndef CONFIG_USER_ONLY
++#include "system/huge-pages.h"
++#endif
+ #include "host/cpuinfo.h"
+ 
+ 
+@@ -511,6 +514,15 @@ static size_t tcg_n_regions(size_t tb_size, unsigned max_cpus)
+ #endif
+ }
+ 
++static void want_huge_pages(void *p, size_t size)
++{
++#ifdef CONFIG_USER_ONLY
++    qemu_madvise(p, size, QEMU_MADV_HUGEPAGE);
++#else
++    qemu_want_huge_pages(p, size);
++#endif
++}
++
+ #ifdef TCG_COLD_PARTS
+ bool tcg_cold_in_use(void)
+ {
+@@ -593,7 +605,7 @@ static void tcg_cold_init(unsigned max_cpus)
+     }
+     cold.end = p + size;
+     cold.n = n;
+-    qemu_madvise(p, size, QEMU_MADV_HUGEPAGE);
++    want_huge_pages(p, size);
+ }
+ #endif
+ 
+@@ -924,10 +936,14 @@ void tcg_region_init(size_t tb_size, int splitwx, unsigned max_cpus)
+ #endif
+ 
+     /* Request large pages for the buffer and the splitwx.  */
+-    qemu_madvise(region.start_aligned, region.total_size, QEMU_MADV_HUGEPAGE);
+     if (tcg_splitwx_diff) {
++        /* Both are shared memory. */
++        qemu_madvise(region.start_aligned, region.total_size,
++                     QEMU_MADV_HUGEPAGE);
+         qemu_madvise(region.start_aligned + tcg_splitwx_diff,
+                      region.total_size, QEMU_MADV_HUGEPAGE);
++    } else {
++        want_huge_pages(region.start_aligned, region.total_size);
+     }
+ 
+     /*
