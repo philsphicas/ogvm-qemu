@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus eighty-eight patches, built
+ogvm's QEMU: upstream QEMU 10.0.16 plus ninety patches, built
 reproducibly as a portable Linux x86_64 binary archive. ogvm's container image
 holds the build that ogvm pins, and ogvm checks it against the pinned SHA256
 sums before each run. It runs every VM and every disk image operation with this
@@ -121,6 +121,8 @@ name. The last build with that board is `9.2.4-4c3e68a5c561`, of release `v3`.
 | 0108 | Let the interpreter run the Neon instructions that `qemu-user` generates most often for SSE code. |
 | 0109 | Fix an upstream bug, as QEMU 10.1 does: if a vCPU changed a branch while another one was translating it, the guest could run a mix of the old and the new branch. |
 | 0110 | Fix an upstream bug: QEMU did not clear the memory of a TPM's Physical Presence Interface (PPI). What was in it by chance could make QEMU clear all of an x86 guest's RAM at its start and at each reset. With 8 GiB, that took about 14 seconds. |
+| 0111 | Fix an upstream bug: at the start or a reset, QEMU could give the vCPUs of an x86 guest under KVM different time stamp counters (TSCs) if the host stalled for a second or more just then. The guest's time then jumped back and forth. |
+| 0112 | Let the TSC of an x86 guest under KVM stand still while QEMU has stopped the VM, as QEMU's timers do. Otherwise, a guest that tells the time by it sees the whole stop pass at once when it runs again. |
 
 ### ARM translation tradeoffs
 
@@ -357,11 +359,20 @@ name. The last build with that board is `9.2.4-4c3e68a5c561`, of release `v3`.
   runs under KVM when a device or a debugger writes to memory whose writes are
   logged.
 - **Upstream bugs.** QEMU 10.0.16 has the faults that 0031 to 0033, 0037, 0038,
-  0067, 0074, 0085, 0097, 0098, 0103, 0109 and 0110 fix. The fix in 0037 is
+  0067, 0074, 0085, 0097, 0098, 0103 and 0109 to 0111 fix. The fix in 0037 is
   compiled only into `qemu-system-arm`. `qemu-system-x86_64` still has that
   fault, but only under TCG, not under KVM. It has the fix in 0038 since 0097,
-  and the one in 0031 since 0100. 0110 matters only for x86 guests, also under
-  KVM: the TPM of `virt-8.2` has no PPI.
+  and the one in 0031 since 0100. 0110 and 0111 matter only for x86 guests,
+  0110 also under KVM and 0111 only there: the TPM of `virt-8.2` has no PPI,
+  and an ARM CPU no TSC.
+- **Time during a stop.** Since 0112, the clocks by which an x86 guest usually
+  tells the time stand still while the VM is stopped. Only the real-time clock
+  (RTC) goes on. So the guest's time is behind by the length of the stop
+  afterwards, until NTP or the like corrects it. For the TSC, that needs Linux
+  5.16 or later on the host. On older hosts, it goes on, and the guest sees the
+  stop pass at once. So does a guest that waits after an incoming migration, or
+  whose snapshot is loaded at the start with `-S -loadvm`, for the time until it
+  runs.
 - **Writes to code.** With 0097, a write to code can still be missed if
   another vCPU translates that code after the store has looked at the TLB, but
   before it writes. These are only a few host instructions, so that hardly
@@ -377,7 +388,7 @@ name. The last build with that board is `9.2.4-4c3e68a5c561`, of release `v3`.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-8eb58aac42da`. The archive's full SHA256 is in
+`10.0.16-a2ecbd7cdea2`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -533,6 +544,7 @@ makes the TAP devices of its VMs itself, so QEMU needs no helper for them.
 | `scripts/container-build.sh` | Fetches and verifies the upstream tarball, then runs `build.sh` in the toolchain container. |
 | `scripts/build-id.sh` | Prints the build id. |
 | `scripts/check-portable.sh` | The clean-distribution check described above. |
+| `scripts/check-tsc.sh` | Checks under KVM, with `tests/kvm-tsc.c`, that the vCPUs of an x86 guest have the same TSC after a start or a reset, and that it stands still while the VM is stopped. |
 | `scripts/deps-source.sh` | Fetches the exact Ubuntu sources of the statically linked libraries. |
 | `expected.sha256` | The archive the current inputs must reproduce. CI fails on any difference. |
 
@@ -553,6 +565,7 @@ guest OS nor appliance firmware is needed.
 scripts/container-build.sh out
 (cd out && sha256sum -c ../expected.sha256)
 scripts/check-portable.sh out
+scripts/check-tsc.sh out
 ```
 
 The build uses all visible CPUs by default. To limit parallelism and
@@ -592,7 +605,7 @@ archive, which contains the tag, and the SHA256 sums of the archive and of
    `scripts/build-id.sh` then prints a new id.
 2. Build twice and check that the archives match: `scripts/container-build.sh
    out/a` and `out/b`.
-3. Run `scripts/check-portable.sh out/a`.
+3. Run `scripts/check-portable.sh out/a` and `scripts/check-tsc.sh out/a`.
 4. Record the archive's SHA256 in `expected.sha256` and update the build
    id and compatibility notes above. Publishing a release and changing
    ogvm's pin are separate steps.
