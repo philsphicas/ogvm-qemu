@@ -1,6 +1,6 @@
 # ogvm-qemu
 
-ogvm's QEMU: upstream QEMU 10.0.16 plus ninety-one patches, built
+ogvm's QEMU: upstream QEMU 10.0.16 plus ninety-four patches, built
 reproducibly as a portable Linux x86_64 binary archive. ogvm's container image
 holds the build that ogvm pins, and ogvm checks it against the pinned SHA256
 sums before each run. It runs every VM and every disk image operation with this
@@ -124,6 +124,9 @@ name. The last build with that board is `9.2.4-4c3e68a5c561`, of release `v3`.
 | 0111 | Fix an upstream bug: at the start or a reset, QEMU could give the vCPUs of an x86 guest under KVM different time stamp counters (TSCs) if the host stalled for a second or more just then. The guest's time then jumped back and forth. |
 | 0112 | Let the TSC of an x86 guest under KVM stand still while QEMU has stopped the VM, as QEMU's timers do. Otherwise, a guest that tells the time by it sees the whole stop pass at once when it runs again. |
 | 0120 | Get huge pages for the RAM of a guest and for translated code even if the host has them turned off. See [Huge pages](#huge-pages). |
+| 0121 | Read the C and V flags of an ARM guest as one byte each, which is how the host's CPU stores them. If a block read four, the CPU had to wait for the store. |
+| 0122 | Put the code buffer next to QEMU's own code, so that translated code can call C functions directly instead of loading their addresses first. |
+| 0123 | If the TLB of 0078 has no entry for an access, load what is needed for that into the host's cache at once, instead of one after the other. |
 
 ### ARM translation tradeoffs
 
@@ -172,6 +175,11 @@ name. The last build with that board is `9.2.4-4c3e68a5c561`, of release `v3`.
   it looks at registers in the CPU state, or can raise an exception, it must
   not have `TCG_CALL_NO_RWG`, and in the second case also not
   `TCG_CALL_NO_SIDE_EFFECTS`. 0085 corrects two that had the first of these.
+- **Calls of C functions.** With 0122, the code buffer is directly below QEMU's
+  own code. The place of both is still random, but whoever knows where one of
+  them is also knows roughly where the other one is. If something else is there,
+  or if `tb-size` is more than 1024, the buffer goes to any other place, as
+  before. This also applies to x86 guests under TCG.
 - **Floating-point unit.** Linux switches VFP off when it switches to another
   thread, and on again when that thread first uses it. Upstream QEMU
   translates a block separately for both states, whether it uses VFP or not.
@@ -405,20 +413,32 @@ pages (0120). It uses `MADV_COLLAPSE`, which Linux has since 6.1 and which does
 not depend on the setting. With `madvise` or `always`, QEMU only asks for huge
 pages, as before.
 
-This is how long ogvm's VMs took with the build of `v8` and with an earlier state
-of 0120 alone, on a busy PC that has huge pages turned off (`never`):
+This is how long ogvm's VMs took, in seconds, on a PC that has huge pages turned
+off (`never`): first with the build of `v8`, then with this one. On the busy PC,
+it was an earlier state of the patches.
 
-| | Seconds |
-|---|---:|
-| OM2248-10G, first setup | 640 → 404 |
-| OM2248-10G, start after that | 132 → 94 |
-| OM2248-10G, eight everyday commands | 30 → 18 |
-| CM8148-10G, start | 61 → 58 |
-| CM8148-10G, eight everyday commands | 5.2 → 4.7 |
+| | Busy PC | Quiet PC |
+|---|---:|---:|
+| OM2248-10G, first setup | 640 → 404 | 445 → 264 |
+| OM2248-10G, start after that | 132 → 94 | 72 → 68 |
+| OM2248-10G, eight everyday commands | 30 → 18 | 10.0 → 5.0 |
+| CM8148-10G, first setup | 305 → 303 | 242 → 231 |
+| CM8148-10G, start after that | 62 → 58 | 56 → 52 |
+| CM8148-10G, eight everyday commands | 5.1 → 4.5 | 4.8 → 4.1 |
 
-These are means of three to eight pairs of VMs with firmware 26.11.1. It was on
-WSL 2, where KVM itself runs in a VM. An OM22xx probably gains less where it does
-not.
+These are means of two to eight pairs of VMs with firmware 26.11.1. On the busy
+PC, other VMs and builds ran at the same time. On the quiet PC, the starts and
+the CM8148-10G's first setups are too close together to be sure of a difference.
+There, about 48 s of the gain in the OM2248-10G's first setup come from ogvm's
+new settings for its clock. For the CM8148-10G, 0121 to 0123 count as well: with
+0120 alone, its commands took 4.7 s on the busy PC.
+
+**With `madvise`, the gain is small,** because the memory is in huge pages anyway.
+In single runs on the quiet PC, an OM2248-10G started in 49 s with the build of
+`v8` and in 50 s with this one, and the commands took 5.3 and 4.7 s.
+
+All of this was on WSL 2, where KVM itself runs in a VM. An OM22xx probably gains
+less where it does not.
 
 This is what it costs:
 
@@ -449,7 +469,7 @@ so for a VM in a container, add `-e QEMU_HUGE_PAGES=host` to `docker run`.
 ## Build id
 
 A build id is `<QEMU version>-<12 hex digits>`. These inputs give
-`10.0.16-3fe628f7cac8`. The archive's full SHA256 is in
+`10.0.16-71b08ea5a7a0`. The archive's full SHA256 is in
 [`expected.sha256`](expected.sha256), not in the build id.
 The digits are the start of a SHA256 over everything that determines the
 binaries (`scripts/build-id.sh`):
@@ -543,10 +563,11 @@ packages:
   time read, written and executed from both privilege levels. The guest also
   accesses the registers of user mode from FIQ and supervisor mode, makes a
   system call in an IT block, and moves pairs of words that are not at a
-  multiple of 8. A load faults far into a long block. The guest also stores
-  words at any address around the end of a page, writes to a page with code
-  through three addresses, also with `STREX`, and lets the two CPUs wait for an
-  interrupt from each other 200 times. After that, both add to the same number
+  multiple of 8. A load faults far into a long block. `ADCS` and `SBCS` set the
+  flags in blocks that need more registers than the host has. The guest also
+  stores words at any address around the end of a page, writes to a page with
+  code through three addresses, also with `STREX`, and lets the two CPUs wait for
+  an interrupt from each other 200 times. After that, both add to the same number
   at the same time. CPU 0 overwrites an instruction 1,152 times while CPU 1
   runs it. Each time, once the cache maintenance is complete, CPU 1 has to run
   the new one. At first, a function returns to this instruction. Later, its
